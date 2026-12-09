@@ -11,10 +11,12 @@ import {
   isCellHidden,
   isFenceClose,
   makeCellId,
+  makeIncludeSlotId,
   makeRegionId,
   normalizeLineEndings,
   parseExecutableFenceLang,
   parseFenceOpen,
+  parseIncludeDirective,
   scanInlineExecutions,
   splitByIncludes,
 } from "@prozen/shared";
@@ -25,6 +27,8 @@ export interface ShadowBuildResult {
   rootRelFile: string;
   docDir: string;
   projectDir: string;
+  /** Primary HTML-compatible format key from root YAML (e.g., "report-theme-html" or "html") */
+  targetFormat: string;
   /** Absolute paths of all watched files (.qmd, .bib, .css, .scss) */
   watchedFiles: string[];
   watchedQmdFiles: string[];
@@ -57,11 +61,15 @@ export function toPosixRel(fromDir: string, absPath: string): string {
  */
 export function findProjectDir(docDir: string): string {
   let cur = resolve(docDir);
+  let extFallback: string | null = null;
   let gitFallback: string | null = null;
 
   while (true) {
     if (existsSync(join(cur, "_quarto.yml")) || existsSync(join(cur, "_quarto.yaml"))) {
       return cur;
+    }
+    if (!extFallback && existsSync(join(cur, "_extensions"))) {
+      extFallback = cur;
     }
     if (!gitFallback && existsSync(join(cur, ".git"))) {
       gitFallback = cur;
@@ -71,7 +79,7 @@ export function findProjectDir(docDir: string): string {
     cur = parent;
   }
 
-  return gitFallback ?? resolve(docDir);
+  return extFallback ?? gitFallback ?? resolve(docDir);
 }
 
 function asStringArray(value: unknown): string[] {
@@ -82,21 +90,36 @@ function asStringArray(value: unknown): string[] {
   return [];
 }
 
-function extractYamlResourcePaths(yamlText: string): { bibs: string[]; css: string[] } {
+function extractYamlResourcePaths(yamlText: string): {
+  bibs: string[];
+  css: string[];
+  htmlFormat: string | null;
+} {
   const bibs: string[] = [];
   const css: string[] = [];
-  if (!yamlText.trim()) return { bibs, css };
+  let htmlFormat: string | null = null;
+  if (!yamlText.trim()) return { bibs, css, htmlFormat };
 
   try {
     const parsed = YAML.parse(yamlText) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== "object") return { bibs, css };
+    if (!parsed || typeof parsed !== "object") return { bibs, css, htmlFormat };
 
     bibs.push(...asStringArray(parsed.bibliography));
     css.push(...asStringArray(parsed.css));
 
     const format = parsed.format;
-    if (format && typeof format === "object") {
-      for (const fmtVal of Object.values(format as Record<string, unknown>)) {
+    if (typeof format === "string") {
+      if (format === "html" || format.endsWith("-html") || format === "revealjs") {
+        htmlFormat = format;
+      }
+    } else if (format && typeof format === "object") {
+      for (const [fmtKey, fmtVal] of Object.entries(format as Record<string, unknown>)) {
+        if (
+          !htmlFormat &&
+          (fmtKey === "html" || fmtKey.endsWith("-html") || fmtKey === "revealjs" || fmtKey.endsWith("-revealjs"))
+        ) {
+          htmlFormat = fmtKey;
+        }
         if (fmtVal && typeof fmtVal === "object") {
           const rec = fmtVal as Record<string, unknown>;
           bibs.push(...asStringArray(rec.bibliography));
@@ -113,7 +136,7 @@ function extractYamlResourcePaths(yamlText: string): { bibs: string[]; css: stri
     // Malformed YAML frontmatter shouldn't crash discovery; Quarto itself will report syntax errors.
   }
 
-  return { bibs, css };
+  return { bibs, css, htmlFormat };
 }
 
 function escapeCommentAttr(val: string): string {
@@ -154,6 +177,7 @@ export function instrumentProseChunk(
   cellOccurrences: Map<string, number>,
   cellsOut: Record<string, CellInfo>,
   inlineSources: Record<string, string>,
+  expandEmbeddedInclude?: (targetPath: string, line: number) => string,
 ): string {
   const lines = normalizeLineEndings(chunkContent).split("\n");
   const outParts: string[] = [];
@@ -222,6 +246,24 @@ export function instrumentProseChunk(
       continue;
     }
 
+    // Handle `{{< include ... >}}` nested inside an open fenced div (`::: {#fig-...}`)
+    // by expanding it inside a preserved cell slot so the outer region stays balanced.
+    if (expandEmbeddedInclude) {
+      const incTarget = parseIncludeDirective(line);
+      if (incTarget !== null) {
+        flushProse();
+        const slotId = makeIncludeSlotId(incTarget);
+        const expanded = expandEmbeddedInclude(incTarget, i + 1);
+        outParts.push(
+          makeRawHtmlBlock(`${MARKERS.cellStartPrefix} id="${slotId}"`) +
+            expanded +
+            makeRawHtmlBlock(`${MARKERS.cellEndPrefix} id="${slotId}"`),
+        );
+        i++;
+        continue;
+      }
+    }
+
     proseBuf.push(line);
     i++;
   }
@@ -268,6 +310,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
   }
 
   let rootFrontmatterRaw: string | null = null;
+  let targetFormat = "html";
   const activeStack = new Set<string>();
 
   function resolveIncludeTarget(currentFile: string, targetPath: string): string {
@@ -297,7 +340,12 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     return fromDoc;
   }
 
-  function expandFile(absPath: string, isRoot: boolean, includedFrom?: { file: string; line: number }): string {
+  function expandFile(
+    absPath: string,
+    isRoot: boolean,
+    includedFrom?: { file: string; line: number },
+    wrapRegions = true,
+  ): string {
     const canonical = resolve(absPath);
     if (activeStack.has(canonical)) {
       throw new Error(`Circular {{< include >}} detected involving: ${canonical}`);
@@ -315,10 +363,13 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     const { frontmatter, chunks } = splitByIncludes(raw, true);
 
     if (frontmatter) {
+      const { bibs, css, htmlFormat } = extractYamlResourcePaths(frontmatter.yaml);
       if (isRoot) {
         rootFrontmatterRaw = `---\n${frontmatter.yaml}\n---\n`;
+        if (htmlFormat) {
+          targetFormat = htmlFormat;
+        }
       }
-      const { bibs, css } = extractYamlResourcePaths(frontmatter.yaml);
       const baseDir = dirname(canonical);
       for (const b of bibs) {
         const resolvedBib = b.startsWith("/")
@@ -338,38 +389,50 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
       }
     }
 
-    const fileRegions = (regions[relFile] ??= []);
+    const fileRegions = wrapRegions ? (regions[relFile] ??= []) : [];
     const cellOccurrences = new Map<string, number>();
     const pieces: string[] = [];
 
     for (const chunk of chunks) {
       if (chunk.type === "include") {
         const targetAbs = resolveIncludeTarget(canonical, chunk.targetPath);
-        pieces.push(expandFile(targetAbs, false, { file: relFile, line: chunk.line }));
+        pieces.push(expandFile(targetAbs, false, { file: relFile, line: chunk.line }, wrapRegions));
       } else {
-        const regionId = makeRegionId(relFile, chunk.chunkIndex);
-        fileRegions.push({
-          regionId,
-          chunkIndex: chunk.chunkIndex,
-          startLine: chunk.startLine,
-          endLine: chunk.endLine,
-          sectionIds: [],
-        });
-
         const instrumented = instrumentProseChunk(
           chunk.content,
           relFile,
           cellOccurrences,
           cells,
           inlineSources,
+          (embeddedTarget, lineOffset) => {
+            const targetAbs = resolveIncludeTarget(canonical, embeddedTarget);
+            return expandFile(
+              targetAbs,
+              false,
+              { file: relFile, line: chunk.startLine + lineOffset - 1 },
+              false,
+            );
+          },
         );
 
-        const safeFile = escapeCommentAttr(relFile);
-        pieces.push(
-          makeRawHtmlBlock(`${MARKERS.regionStartPrefix} file="${safeFile}" region="${regionId}"`) +
-            instrumented +
-            makeRawHtmlBlock(`${MARKERS.regionEndPrefix} file="${safeFile}" region="${regionId}"`),
-        );
+        if (wrapRegions) {
+          const regionId = makeRegionId(relFile, chunk.chunkIndex);
+          fileRegions.push({
+            regionId,
+            chunkIndex: chunk.chunkIndex,
+            startLine: chunk.startLine,
+            endLine: chunk.endLine,
+            sectionIds: [],
+          });
+          const safeFile = escapeCommentAttr(relFile);
+          pieces.push(
+            makeRawHtmlBlock(`${MARKERS.regionStartPrefix} file="${safeFile}" region="${regionId}"`) +
+              instrumented +
+              makeRawHtmlBlock(`${MARKERS.regionEndPrefix} file="${safeFile}" region="${regionId}"`),
+          );
+        } else {
+          pieces.push(instrumented);
+        }
       }
     }
 
@@ -393,6 +456,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     rootRelFile,
     docDir,
     projectDir,
+    targetFormat,
     watchedFiles,
     watchedQmdFiles,
     watchedBibFiles,
@@ -404,13 +468,13 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
 }
 
 /**
- * Remove stale `.prozen-shadow-*` files/directories left behind from crashed sessions.
+ * Remove stale `prozen-shadow-*` / `.prozen-shadow-*` files/directories left behind from crashed sessions.
  */
 export function pruneStaleShadowFiles(docDir: string): void {
   try {
     const entries = readdirSync(docDir);
     for (const name of entries) {
-      if (name.startsWith(".prozen-shadow-")) {
+      if (name.startsWith("prozen-shadow-") || name.startsWith(".prozen-shadow-")) {
         rmSync(join(docDir, name), { recursive: true, force: true });
       }
     }
@@ -465,7 +529,9 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
 
   const baseName = basename(shadow.rootAbsPath, extname(shadow.rootAbsPath));
   const stamp = `${process.pid}-${Date.now().toString(36)}`;
-  const shadowBase = `.prozen-shadow-${baseName}-${stamp}`;
+  // IMPORTANT: Do NOT prefix the shadow file with `.` or `_`!
+  // Quarto ignores dot/underscore-prefixed files when binding `_quarto.yml` and `_extensions/`.
+  const shadowBase = `prozen-shadow-${baseName}-${stamp}`;
   const shadowQmdPath = join(shadow.docDir, `${shadowBase}.qmd`);
   const shadowHtmlPath = join(shadow.docDir, `${shadowBase}.html`);
   const shadowFilesDir = join(shadow.docDir, `${shadowBase}_files`);
@@ -482,6 +548,12 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
       "embed-resources": false,
       "self-contained": false,
       "prozen-sidecar-path": tmpSidecarPath,
+      format: {
+        [shadow.targetFormat]: {
+          "embed-resources": false,
+          "self-contained": false,
+        },
+      },
     }),
     "utf8",
   );
@@ -492,7 +564,7 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
     "render",
     shadowQmdPath,
     "--to",
-    "html",
+    shadow.targetFormat,
     "--metadata-file",
     tmpMetaPath,
     "--lua-filter",

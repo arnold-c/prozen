@@ -473,24 +473,33 @@ export class ProzenServer {
       });
     }
 
-    // Static assets relative to docDir, safely bounded inside projectDir
+    // Static assets relative to docDir (or projectDir for sibling dirs like ../paper/paper.css
+    // that browsers clamp to `/` when loading the document from `/`), safely bounded inside projectDir.
     const relPath = pathname.replace(/^\/+/, "");
-    const candidate = resolve(this.manifest.docDir, relPath);
     const projectRoot = resolve(this.manifest.projectDir);
-    const isInsideProject =
-      candidate === projectRoot || candidate.startsWith(projectRoot + sep);
+    const isInsideProject = (p: string) => p === projectRoot || p.startsWith(projectRoot + sep);
 
-    if (!isInsideProject) {
+    const docCandidate = resolve(this.manifest.docDir, relPath);
+    if (!isInsideProject(docCandidate)) {
       return new Response("Forbidden", { status: 403 });
     }
-    if (!existsSync(candidate)) {
+
+    let resolvedAsset: string | null = existsSync(docCandidate) ? docCandidate : null;
+    if (!resolvedAsset) {
+      const projectCandidate = resolve(projectRoot, relPath);
+      if (isInsideProject(projectCandidate) && existsSync(projectCandidate)) {
+        resolvedAsset = projectCandidate;
+      }
+    }
+
+    if (!resolvedAsset) {
       return new Response("Not found", { status: 404 });
     }
 
-    const file = Bun.file(candidate);
+    const file = Bun.file(resolvedAsset);
     return new Response(file, {
       headers: {
-        "Content-Type": mimeFor(candidate),
+        "Content-Type": mimeFor(resolvedAsset),
         "Cache-Control": "no-cache",
       },
     });

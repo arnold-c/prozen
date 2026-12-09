@@ -108,6 +108,14 @@ export function makeInlineId(hash: string): string {
 }
 
 /**
+ * Compute a deterministic cell-slot ID for a `{{< include ... >}}` embedded
+ * inside an open fenced div (`::: {#fig-...}` ... `:::`).
+ */
+export function makeIncludeSlotId(targetPath: string): string {
+  return `inc_${shortHash(targetPath.trim(), 12)}`;
+}
+
+/**
  * Parse YAML frontmatter at the top of a Quarto file, if present.
  */
 export function parseFrontmatterSpan(rawText: string): FrontmatterSpan | null {
@@ -238,6 +246,7 @@ export function splitByIncludes(rawText: string, stripFrontmatter = true): {
   let chunkIndex = 0;
 
   let activeFence: { fenceChar: "`" | "~"; fenceLen: number } | null = null;
+  let divDepth = 0;
 
   const flushProse = (endLine1Based: number) => {
     const content = currentLines.join("\n");
@@ -274,7 +283,23 @@ export function splitByIncludes(rawText: string, stripFrontmatter = true): {
       continue;
     }
 
-    const includeTarget = parseIncludeDirective(line);
+    // Track Pandoc/Quarto fenced divs (`::: {.class}` ... `:::`) so includes nested
+    // inside an open div don't split the region mid-div.
+    const divMatch = line.match(/^ {0,3}(:{3,})\s*(.*)$/);
+    if (divMatch) {
+      if (divMatch[2]!.trim().length > 0) {
+        divDepth++;
+      } else if (divDepth > 0) {
+        divDepth--;
+      }
+      if (currentLines.length === 0) {
+        currentStartLine = i + 1;
+      }
+      currentLines.push(line);
+      continue;
+    }
+
+    const includeTarget = divDepth === 0 ? parseIncludeDirective(line) : null;
     if (includeTarget !== null) {
       flushProse(i); // line before include (1-based)
       chunks.push({

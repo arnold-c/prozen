@@ -9,8 +9,10 @@ import {
   computeInlineHash,
   isCellHidden,
   makeCellId,
+  makeIncludeSlotId,
   makeInlineId,
   parseExecutableFenceLang,
+  parseIncludeDirective,
   parseInlineExecutable,
   shortHash,
 } from "@prozen/shared";
@@ -560,6 +562,43 @@ function sourceLineMappingPlugin(md: MarkdownIt): void {
 }
 
 /**
+ * Preserves `{{< include ... >}}` blocks embedded inside fenced divs (`::: {#fig-...}`)
+ * as live cell slots so interactive SVG/diagram includes stay mounted across prose edits.
+ */
+function quartoEmbeddedIncludePlugin(md: MarkdownIt): void {
+  md.block.ruler.before("paragraph", "quarto_embedded_include", (state, startLine, _endLine, silent) => {
+    const pos = state.bMarks[startLine]! + state.tShift[startLine]!;
+    const max = state.eMarks[startLine]!;
+    const lineText = state.src.slice(pos, max);
+    const targetPath = parseIncludeDirective(lineText);
+    if (!targetPath) return false;
+
+    if (silent) return true;
+    const token = state.push("quarto_embedded_include", "div", 0);
+    token.block = true;
+    token.content = targetPath;
+    token.map = [startLine, startLine + 1];
+    state.line = startLine + 1;
+    return true;
+  });
+
+  md.renderer.rules.quarto_embedded_include = (tokens, idx, _options, env: RenderContext) => {
+    const token = tokens[idx]!;
+    const targetPath = token.content;
+    const slotId = makeIncludeSlotId(targetPath);
+    const lineAttr = token.attrGet(MARKERS.lineAttr);
+    const lineHtml = lineAttr ? ` ${MARKERS.lineAttr}="${escapeHtml(lineAttr)}"` : "";
+
+    if (env?.liveCellIds?.has(slotId)) {
+      const domId = makeCellDomId(env.file, slotId);
+      return `<div id="${escapeHtml(domId)}" class="prozen-cell-wrapper" ${MARKERS.cellIdAttr}="${escapeHtml(slotId)}" style="display: contents"${lineHtml}></div>\n`;
+    }
+    if (env) env.unsyncedCount++;
+    return `<div class="prozen-unsynced-cell"${lineHtml}><span class="prozen-unsynced-badge">Include: ${escapeHtml(targetPath)}</span> Run <strong>Re-sync</strong> to refresh</div>\n`;
+  };
+}
+
+/**
  * Create a configured MarkdownIt instance for fast (~5–15 ms) Quarto prose compilation.
  */
 export function createQuartoRenderer(): MarkdownIt {
@@ -570,6 +609,7 @@ export function createQuartoRenderer(): MarkdownIt {
   });
 
   md.use(quartoFencedDivPlugin);
+  md.use(quartoEmbeddedIncludePlugin);
   md.use(quartoMathPlugin);
   md.use(quartoXrefAndCitePlugin);
   md.use(markdownItAttrs, {
@@ -577,10 +617,16 @@ export function createQuartoRenderer(): MarkdownIt {
     rightDelimiter: "}",
     allowedAttributes: ["id", "class", /^data-.*$/, "width", "height", "style"],
   });
-  // Capture executable Quarto fence info BEFORE markdown-it-attrs strips `{lang}`
+  // Capture executable Quarto fence info AND `{=html}` raw blocks BEFORE markdown-it-attrs strips `{...}`
   md.core.ruler.before("curly_attributes", "prozen_capture_exec_fences", (state) => {
     for (const token of state.tokens) {
       if (token.type === "fence") {
+        const trimmed = token.info.trim();
+        if (trimmed === "{=html}") {
+          token.meta = { ...(token.meta ?? {}), rawHtmlBlock: true };
+          token.info = "";
+          continue;
+        }
         const execLang = parseExecutableFenceLang(token.info);
         if (execLang) {
           token.meta = {
@@ -598,13 +644,16 @@ export function createQuartoRenderer(): MarkdownIt {
   md.use(pandocTableCaptionPlugin);
   md.use(sourceLineMappingPlugin);
 
-  // Intercept executable fenced code blocks
+  // Intercept executable fenced code blocks and raw `{=html}` blocks
   const defaultFence =
     md.renderer.rules.fence ??
     ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
 
   md.renderer.rules.fence = (tokens, idx, options, env: RenderContext, self) => {
     const token = tokens[idx]!;
+    if (token.meta?.rawHtmlBlock) {
+      return token.content + "\n";
+    }
     const rawInfo = (token.meta?.quartoInfo as string | undefined) ?? token.info;
     const execLang = (token.meta?.quartoLang as string | undefined) ?? parseExecutableFenceLang(rawInfo);
     if (!execLang) {

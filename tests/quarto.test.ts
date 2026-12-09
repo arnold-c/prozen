@@ -77,4 +77,41 @@ describe("buildShadowDocument", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves custom HTML format and keeps div-embedded includes balanced as live slots", () => {
+    const dir = mkdtempSync(join(tmpdir(), "prozen-ext-fmt-"));
+    try {
+      const { mkdirSync } = require("node:fs") as typeof import("node:fs");
+      mkdirSync(join(dir, "diagrams"), { recursive: true });
+
+      writeFileSync(
+        join(dir, "report.qmd"),
+        [
+          "---",
+          "title: Custom Format",
+          "format:",
+          "  report-theme-html:",
+          "    toc-depth: 2",
+          "---",
+          "",
+          "::: {#fig-flow .diagram-figure}",
+          "",
+          "{{< include diagrams/_flow.qmd >}}",
+          "",
+          "Diagram caption.",
+          ":::",
+        ].join("\n"),
+      );
+      writeFileSync(join(dir, "diagrams", "_flow.qmd"), "```{=html}\n<svg></svg>\n```\n");
+
+      const shadow = buildShadowDocument(join(dir, "report.qmd"));
+      expect(shadow.targetFormat).toBe("report-theme-html");
+      // The div-embedded include must NOT split report.qmd mid-div
+      expect(shadow.regions["report.qmd"]).toHaveLength(1);
+      expect(shadow.shadowContent).toContain(`${MARKERS.cellStartPrefix} id="inc_`);
+      expect(shadow.shadowContent).toContain("<svg></svg>");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
