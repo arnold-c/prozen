@@ -30,3 +30,9 @@ vim.api.nvim_create_user_command("ProzenStop", function()
 end, {
   desc = "Stop the attached Prozen live preview server",
 })
+
+vim.api.nvim_create_user_command("ProzenStatus", function()
+  prozen.status()
+end, {
+  desc = "Show Prozen WebSocket connection and autocmd status",
+})

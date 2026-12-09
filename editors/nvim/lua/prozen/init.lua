@@ -93,9 +93,9 @@ local function discover_session(buf_path)
   return nil
 end
 
-local function encode_ws_text_frame(payload)
+local function encode_ws_frame(opcode, payload)
   local len = #payload
-  local header = { string.char(0x81) } -- FIN + text frame
+  local header = { string.char(bit.bor(0x80, opcode)) } -- FIN + opcode
 
   if len < 126 then
     table.insert(header, string.char(bit.bor(0x80, len)))
@@ -131,6 +131,10 @@ local function encode_ws_text_frame(payload)
   end
 
   return table.concat(header) .. table.concat(masked)
+end
+
+local function encode_ws_text_frame(payload)
+  return encode_ws_frame(0x01, payload)
 end
 
 local function disconnect_ws()
@@ -173,18 +177,25 @@ local function connect_ws(port)
   state.ws_ready = false
   state.handshake_buf = ""
 
+  local hello_payload = vim.json.encode({
+    type = "hello",
+    role = "editor",
+    editor = "nvim",
+  })
+
   tcp:connect("127.0.0.1", port, function(err)
     if err then
       vim.schedule(disconnect_ws)
       return
     end
 
+    -- RFC 6455 §4.1 requires a 16-byte base64-encoded Sec-WebSocket-Key (24 chars ending with ==)
     local req = table.concat({
       "GET /__prozen/ws HTTP/1.1",
       "Host: 127.0.0.1:" .. tostring(port),
       "Upgrade: websocket",
       "Connection: Upgrade",
-      "Sec-WebSocket-Key: cHJvemVuLW52aW0tY2xpZW50",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
       "Sec-WebSocket-Version: 13",
       "",
       "",
@@ -202,11 +213,7 @@ local function connect_ws(port)
           if state.handshake_buf:match("^HTTP/1%.1 101") then
             state.ws_ready = true
             state.handshake_buf = ""
-            tcp:write(encode_ws_text_frame(vim.json.encode({
-              type = "hello",
-              role = "editor",
-              editor = "nvim",
-            })))
+            tcp:write(encode_ws_text_frame(hello_payload))
             for _, queued in ipairs(state.pending_queue) do
               tcp:write(encode_ws_text_frame(queued))
             end
@@ -214,6 +221,12 @@ local function connect_ws(port)
           else
             vim.schedule(disconnect_ws)
           end
+        end
+      else
+        -- Reply to server Ping (opcode 0x9) with Pong (opcode 0xA)
+        local b0 = string.byte(chunk, 1)
+        if b0 and bit.band(b0, 0x0f) == 0x09 then
+          tcp:write(encode_ws_frame(0x0a, ""))
         end
       end
     end)
@@ -317,6 +330,10 @@ local function schedule_cursor_update(bufnr)
 end
 
 function M.start(target_qmd)
+  if not state.augroup then
+    M.setup()
+  end
+
   local target = target_qmd
   if not target or target == "" then
     target = vim.api.nvim_buf_get_name(0)
@@ -393,6 +410,21 @@ function M.stop()
   end
 end
 
+function M.status()
+  local buf_path = canonical(vim.api.nvim_buf_get_name(0))
+  local session = buf_path and discover_session(buf_path) or nil
+  local lines = {
+    "[prozen] status:",
+    "  ws_ready: " .. tostring(state.ws_ready),
+    "  port: " .. tostring(state.port),
+    "  autocmds: " .. tostring(state.augroup ~= nil),
+    "  scroll_sync: " .. tostring(config.scroll_sync),
+    "  buffer: " .. tostring(buf_path),
+    "  discovered_session: " .. (session and ("port " .. tostring(session.port)) or "none"),
+  }
+  vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO)
+end
+
 function M.setup(opts)
   config = vim.tbl_deep_extend("force", config, opts or {})
 
@@ -402,7 +434,7 @@ function M.setup(opts)
 
   state.augroup = vim.api.nvim_create_augroup("ProzenLivePreview", { clear = true })
 
-  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, {
     group = state.augroup,
     pattern = { "*.qmd", "*.md" },
     callback = function(ev)
@@ -426,6 +458,8 @@ function M.setup(opts)
         ensure_connected_for_buf(ev.buf)
       end,
     })
+    -- Also attach immediately to the already-open buffer (important when lazy-loaded on `ft`)
+    ensure_connected_for_buf(vim.api.nvim_get_current_buf())
   end
 
   vim.api.nvim_create_autocmd("VimLeavePre", {
