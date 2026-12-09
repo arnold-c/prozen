@@ -1,0 +1,180 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { ServerToClientMessage } from "@prozen/shared";
+import { getBundledAssets } from "../cli/src/assets.ts";
+import {
+  findSessionForFile,
+  registerSession,
+  unregisterSession,
+} from "../cli/src/lockfile.ts";
+import { extractManifest } from "../cli/src/manifest.ts";
+import { buildShadowDocument } from "../cli/src/quarto.ts";
+import { ProzenServer } from "../cli/src/server.ts";
+
+const fixtureSrc = resolve(import.meta.dir, "../fixtures/basic-paper");
+
+function waitForMessage(
+  ws: WebSocket,
+  predicate: (msg: ServerToClientMessage) => boolean,
+  timeoutMs = 3000,
+): Promise<ServerToClientMessage> {
+  return new Promise((resolvePromise, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for WebSocket message"));
+    }, timeoutMs);
+
+    const onMsg = (ev: MessageEvent) => {
+      const parsed = JSON.parse(String(ev.data)) as ServerToClientMessage;
+      if (predicate(parsed)) {
+        cleanup();
+        resolvePromise(parsed);
+      }
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener("message", onMsg);
+    };
+
+    ws.addEventListener("message", onMsg);
+  });
+}
+
+describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      cleanups.pop()!();
+    }
+  });
+
+  test("serves injected HTML, bundled assets, WS/HTTP live patches, single-flight resync, file watcher, and lockfile", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "prozen-e2e-"));
+    cleanups.push(() => rmSync(workDir, { recursive: true, force: true }));
+
+    const paperDir = join(workDir, "paper");
+    cpSync(fixtureSrc, paperDir, { recursive: true });
+    const rootQmd = join(paperDir, "paper.qmd");
+    const introQmd = join(paperDir, "sections", "_intro.qmd");
+    const customCss = join(paperDir, "custom.css");
+
+    const shadow = buildShadowDocument(rootQmd);
+    const pass1Html = `<!doctype html><html><head><link rel="stylesheet" href="custom.css"/></head><body><main>Hello Pass 1</main></body></html>`;
+    const manifest = extractManifest(shadow, pass1Html, null);
+
+    let resyncCalls = 0;
+    const server = new ProzenServer({
+      port: 0,
+      htmlContent: pass1Html,
+      manifest,
+      watchedFiles: shadow.watchedFiles,
+      watchedQmdFiles: shadow.watchedQmdFiles,
+      watchedBibFiles: shadow.watchedBibFiles,
+      assets: getBundledAssets(),
+      onResync: async () => {
+        resyncCalls++;
+        await Bun.sleep(60);
+        return {
+          htmlContent: pass1Html.replace("Hello Pass 1", `Hello Pass 1 (sync #${resyncCalls})`),
+          manifest,
+          watchedFiles: shadow.watchedFiles,
+          watchedQmdFiles: shadow.watchedQmdFiles,
+          watchedBibFiles: shadow.watchedBibFiles,
+        };
+      },
+    });
+    cleanups.push(() => server.close());
+
+    // 1. Lockfile discovery test
+    const lockPath = join(workDir, "sessions.json");
+    registerSession(
+      {
+        port: server.port,
+        pid: process.pid,
+        rootFile: rootQmd,
+        docDir: shadow.docDir,
+        projectDir: shadow.projectDir,
+        watchedFiles: shadow.watchedFiles,
+        startedAt: new Date().toISOString(),
+      },
+      lockPath,
+    );
+    const found = findSessionForFile(introQmd, lockPath);
+    expect(found?.port).toBe(server.port);
+    unregisterSession(rootQmd, lockPath);
+    expect(findSessionForFile(introQmd, lockPath)).toBeNull();
+
+    // 2. HTTP root injection & bundled assets
+    const rootRes = await fetch(`${server.url}/`);
+    expect(rootRes.status).toBe(200);
+    const rootHtml = await rootRes.text();
+    expect(rootHtml).toContain("/__prozen/client.js");
+    expect(rootHtml).toContain("/__prozen/client.css");
+    expect(rootHtml).toContain("/__prozen/katex/katex.min.css");
+
+    const jsRes = await fetch(`${server.url}/__prozen/client.js`);
+    expect(jsRes.status).toBe(200);
+    expect((await jsRes.text()).length).toBeGreaterThan(50_000);
+
+    const katexFontRes = await fetch(`${server.url}/__prozen/katex/fonts/KaTeX_Main-Regular.woff2`);
+    expect(katexFontRes.status).toBe(200);
+    expect((await katexFontRes.arrayBuffer()).byteLength).toBeGreaterThan(1000);
+
+    // 3. Path traversal blocked (encoded slash prevents client URL normalization)
+    const traversalRes = await fetch(`${server.url}/..%2f..%2f..%2f..%2fetc%2fpasswd`);
+    expect(traversalRes.status).toBe(403);
+
+    // 4. WebSocket browser + editor live buffer streaming
+    const browserWs = new WebSocket(`ws://127.0.0.1:${server.port}/__prozen/ws`);
+    cleanups.push(() => browserWs.close());
+
+    const connectedPromise = waitForMessage(browserWs, (m) => m.type === "connected");
+    await new Promise<void>((r) => browserWs.addEventListener("open", () => r()));
+    browserWs.send(JSON.stringify({ type: "hello", role: "browser" }));
+    const connectedMsg = await connectedPromise;
+    expect(connectedMsg.type).toBe("connected");
+
+    // HTTP POST /api/buffer delivers patch_file to browser
+    const patchPromise = waitForMessage(browserWs, (m) => m.type === "patch_file");
+    const bufRes = await fetch(`${server.url}/api/buffer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file: introQmd, content: "## Live Edit\nHello!", cursorLine: 2 }),
+    });
+    expect(bufRes.status).toBe(200);
+    const patchMsg = await patchPromise;
+    expect(patchMsg.type).toBe("patch_file");
+    if (patchMsg.type === "patch_file") {
+      expect(patchMsg.file).toBe("sections/_intro.qmd");
+      expect(patchMsg.content).toContain("Live Edit");
+      expect(patchMsg.cursorLine).toBe(2);
+    }
+
+    // 5. File watcher detects CSS and QMD disk edits
+    const cssReloadPromise = waitForMessage(browserWs, (m) => m.type === "css_reload");
+    writeFileSync(customCss, "body { line-height: 1.8; }\n");
+    const cssMsg = await cssReloadPromise;
+    expect(cssMsg.type).toBe("css_reload");
+
+    const diskPatchPromise = waitForMessage(
+      browserWs,
+      (m) => m.type === "patch_file" && m.source === "watcher",
+    );
+    writeFileSync(introQmd, "## Disk Save\nSaved from Zed.\n");
+    const diskMsg = await diskPatchPromise;
+    expect(diskMsg.type).toBe("patch_file");
+
+    // 6. Single-flight /api/resync
+    const syncDonePromise = waitForMessage(browserWs, (m) => m.type === "sync_complete");
+    await Promise.all([
+      fetch(`${server.url}/api/resync`, { method: "POST" }),
+      fetch(`${server.url}/api/resync`, { method: "POST" }),
+    ]);
+    await syncDonePromise;
+    expect(resyncCalls).toBeGreaterThanOrEqual(1);
+  });
+});

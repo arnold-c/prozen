@@ -1,0 +1,57 @@
+{
+  "name": "prozen-vscode",
+  "displayName": "Prozen — Quarto Live Prose Preview",
+  "description": "Keystroke-level live prose preview bridge for Prozen (VS Code & Positron)",
+  "version": "0.1.0",
+  "publisher": "prozen",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:quarto",
+    "onLanguage:markdown",
+    "onCommand:prozen.start"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "prozen.start",
+        "title": "Prozen: Start Preview"
+      },
+      {
+        "command": "prozen.sync",
+        "title": "Prozen: Re-sync Quarto"
+      },
+      {
+        "command": "prozen.toggleScrollSync",
+        "title": "Prozen: Toggle Scroll Sync"
+      },
+      {
+        "command": "prozen.stop",
+        "title": "Prozen: Stop Preview"
+      }
+    ],
+    "configuration": {
+      "title": "Prozen",
+      "properties": {
+        "prozen.binaryPath": {
+          "type": "string",
+          "default": "prozen",
+          "description": "Path to the prozen CLI executable"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.8.0"
+  }
+}

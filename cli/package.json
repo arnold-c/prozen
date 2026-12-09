@@ -1,0 +1,15 @@
+{
+  "name": "@prozen/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/main.ts",
+  "bin": {
+    "prozen": "./src/main.ts"
+  },
+  "dependencies": {
+    "@prozen/shared": "workspace:*",
+    "cheerio": "^1.0.0",
+    "yaml": "^2.7.0"
+  }
+}

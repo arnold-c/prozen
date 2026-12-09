@@ -1,0 +1,27 @@
+{
+  "name": "prozen",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fast keystroke-level live prose previewer for Quarto HTML documents with zero code-engine re-execution",
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "cli",
+    "client"
+  ],
+  "bin": {
+    "prozen": "./cli/src/main.ts"
+  },
+  "scripts": {
+    "build:client": "bun run --cwd client build",
+    "build:bin": "bun run build:client && bun build cli/src/main.ts --compile --outfile dist/prozen",
+    "dev": "bun run cli/src/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "happy-dom": "^17.0.0",
+    "typescript": "^5.8.0"
+  }
+}

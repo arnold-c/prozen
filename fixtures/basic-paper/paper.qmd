@@ -1,0 +1,15 @@
+---
+title: "Thermal Response Model"
+bibliography: references.bib
+format:
+  html:
+    css: custom.css
+---
+
+This is introductory root prose before the first include.
+
+{{< include sections/_intro.qmd >}}
+
+Transition prose in the root file between includes.
+
+{{< include sections/_results.qmd >}}

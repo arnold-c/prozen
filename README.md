@@ -1,0 +1,80 @@
+# Prozen
+
+Fast, keystroke-level (~10–30 ms) live prose previewer for Quarto HTML documents — with **zero code-engine execution** (Julia, R, Python, OJS) while editing prose, while preserving 100% of Quarto's rendered HTML, interactive plots/widgets, themes, cross-references, citations, and KaTeX math.
+
+## How It Works ("Pass 1 + Hydrated Live DOM")
+
+1. **Pass 1 (Initial Render / On-Demand Re-sync):** `prozen` expands `{{< include >}}` directives into a temporary shadow `.qmd`, wraps prose regions, visible executable cells, and inline code expressions with lightweight markers, and runs `quarto render` (`embed-resources: false`) with a bundled Lua filter. It scrapes the rendered HTML + `.bib` files into `preview-manifest.json`.
+2. **Pass 2+ (Live Typing Loop):** A local Bun HTTP + WebSocket server serves the Pass-1 HTML with an injected browser runtime (`markdown-it` + KaTeX + `idiomorph`). As you type in Neovim, Positron/VS Code, or save in Zed, only the edited `.qmd` file is re-compiled in the browser (~5–15 ms) and surgically DOM-morphed **without detaching or resetting live figure/plot/table DOM nodes**.
+
+## Requirements
+
+- [Quarto](https://quarto.org/) on `PATH` (for Pass-1 renders and on-demand re-syncs)
+- [Bun](https://bun.sh/) ≥ 1.2 (for development / building the standalone binary; the compiled binary has zero Node/Bun runtime dependencies)
+
+## Quick Start
+
+```bash
+# Install dependencies & build browser runtime
+bun install
+bun run build:client
+
+# Run directly with Bun
+bun run dev path/to/paper.qmd
+
+# Or compile a standalone single binary -> dist/prozen
+bun run build:bin
+./dist/prozen path/to/paper.qmd
+```
+
+### CLI Options
+
+```text
+prozen <document.qmd> [options] [-- <quarto render args...>]
+
+Options:
+  -p, --port <port>          Port to bind on (default: auto-select free port)
+      --host <host>          Host address to bind on (default: 127.0.0.1)
+      --no-browser           Do not automatically open the browser
+      --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
+      --quarto-bin <path>    Path to the quarto executable (default: quarto)
+      --quarto-args <args>   Extra space-separated arguments passed to quarto render
+```
+
+## Editor Integrations
+
+### Neovim (`editors/nvim/`)
+Self-contained Lua plugin using built-in `vim.uv` TCP + WebSocket (no external binaries). Example `lazy.nvim` spec:
+
+```lua
+{
+  dir = "/path/to/prozen/editors/nvim",
+  ft = { "quarto", "markdown" },
+  opts = {
+    bin = "prozen", -- or full path to dist/prozen
+    debounce_ms = 50,
+    cursor_debounce_ms = 150,
+    scroll_sync = true,
+  },
+}
+```
+
+Commands: `:ProzenStart [target.qmd]`, `:ProzenSync`, `:ProzenScrollSync`, `:ProzenStop`.
+
+### Positron / VS Code (`editors/vscode/`)
+Build with:
+```bash
+cd editors/vscode && bun install && bun run compile
+```
+Commands: `Prozen: Start Preview`, `Prozen: Re-sync Quarto`, `Prozen: Toggle Scroll Sync`, `Prozen: Stop Preview`.
+
+### Zed & Any Other Editor
+Works out of the box via the built-in OS file watcher (including atomic rename saves). Pair with Zed's `autosave: { after_delay: { milliseconds: 200 } }` for near-instant updates while typing.
+
+## Development & Tests
+
+```bash
+bun run typecheck
+bun test
+bun run build:bin
+```

@@ -1,0 +1,503 @@
+import { existsSync } from "node:fs";
+import { extname, resolve, sep } from "node:path";
+import type { ServerWebSocket } from "bun";
+import {
+  type ClientToServerMessage,
+  type PreviewManifest,
+  type ServerToClientMessage,
+} from "@prozen/shared";
+import { canonicalPath } from "./lockfile.ts";
+import { loadBibCitations } from "./manifest.ts";
+import { toPosixRel } from "./quarto.ts";
+import { ProjectWatcher } from "./watcher.ts";
+
+export interface BundledAssets {
+  clientJs: string;
+  clientCss: string;
+  katexCss: string;
+  getKatexFont: (fontFile: string) => Uint8Array<ArrayBuffer> | null;
+}
+
+export interface ResyncOutput {
+  htmlContent: string;
+  manifest: PreviewManifest;
+  watchedFiles: string[];
+  watchedQmdFiles: string[];
+  watchedBibFiles: string[];
+}
+
+export interface DevServerOptions {
+  port: number;
+  host?: string;
+  htmlContent: string;
+  manifest: PreviewManifest;
+  watchedFiles: string[];
+  watchedQmdFiles: string[];
+  watchedBibFiles: string[];
+  assets: BundledAssets;
+  onResync: () => Promise<ResyncOutput>;
+  enableWatcher?: boolean;
+  onLog?: (msg: string) => void;
+}
+
+interface WsData {
+  id: number;
+  role: "browser" | "editor" | "unknown";
+  editorName?: string;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".ico": "image/x-icon",
+  ".pdf": "application/pdf",
+  ".map": "application/json",
+};
+
+function mimeFor(filePath: string): string {
+  return MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream";
+}
+
+/**
+ * Inject Prozen client script + CSS (and KaTeX stylesheet if not already present)
+ * right before `</body>`.
+ */
+export function injectClientRuntime(html: string): string {
+  const needsKatexCss = !/katex(?:\.min)?\.css/i.test(html);
+  const tags = [
+    needsKatexCss ? `<link rel="stylesheet" href="/__prozen/katex/katex.min.css" />` : "",
+    `<link rel="stylesheet" href="/__prozen/client.css" />`,
+    `<script src="/__prozen/client.js" defer></script>`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const closeBodyIdx = html.lastIndexOf("</body>");
+  if (closeBodyIdx !== -1) {
+    return html.slice(0, closeBodyIdx) + "\n" + tags + "\n" + html.slice(closeBodyIdx);
+  }
+  return html + "\n" + tags + "\n";
+}
+
+export class ProzenServer {
+  private server: ReturnType<typeof Bun.serve<WsData>>;
+  private watcher: ProjectWatcher | null = null;
+  private clients = new Set<ServerWebSocket<WsData>>();
+  private nextClientId = 1;
+
+  private htmlContent: string;
+  private manifest: PreviewManifest;
+  private watchedQmdCanonical = new Map<string, string>(); // canonicalAbs -> relPosix
+  private watchedBibFiles: string[];
+  private assets: BundledAssets;
+  private onResync: () => Promise<ResyncOutput>;
+  private onLog: (msg: string) => void;
+
+  private syncing = false;
+  private pendingResync = false;
+
+  constructor(options: DevServerOptions) {
+    this.htmlContent = options.htmlContent;
+    this.manifest = options.manifest;
+    this.watchedBibFiles = options.watchedBibFiles;
+    this.assets = options.assets;
+    this.onResync = options.onResync;
+    this.onLog = options.onLog ?? (() => {});
+
+    this.rebuildWatchedQmdMap(options.watchedQmdFiles);
+
+    if (options.enableWatcher !== false) {
+      this.watcher = new ProjectWatcher({
+        onQmdChange: (absPath, content) => {
+          const rel = this.resolveToRelFile(absPath);
+          if (!rel) return;
+          this.broadcastToBrowsers({
+            type: "patch_file",
+            file: rel,
+            content,
+            source: "watcher",
+          });
+        },
+        onCssChange: (absPath) => {
+          const rel = toPosixRel(this.manifest.docDir, absPath);
+          this.broadcastToBrowsers({ type: "css_reload", file: rel });
+        },
+        onBibChange: () => {
+          const bibCites = loadBibCitations(this.watchedBibFiles);
+          // Merge without clobbering richer Pass-1 CSL hoverHtml
+          for (const [k, v] of Object.entries(bibCites)) {
+            const existing = this.manifest.citations[k];
+            if (!existing || existing.fromBibOnly) {
+              this.manifest.citations[k] = v;
+            }
+          }
+          this.broadcastToBrowsers({
+            type: "citations_update",
+            citations: this.manifest.citations,
+          });
+        },
+      });
+      this.watcher.setWatchedFiles(options.watchedFiles);
+    }
+
+    const self = this;
+    this.server = Bun.serve<WsData>({
+      hostname: options.host ?? "127.0.0.1",
+      port: options.port,
+      fetch(req, server) {
+        return self.handleHttp(req, server);
+      },
+      websocket: {
+        open(ws) {
+          self.clients.add(ws);
+        },
+        message(ws, rawMessage) {
+          self.handleWsMessage(ws, rawMessage);
+        },
+        close(ws) {
+          const wasEditor = ws.data.role === "editor";
+          self.clients.delete(ws);
+          if (wasEditor) {
+            self.broadcastToBrowsers({
+              type: "editor_status",
+              editors: self.getConnectedEditors(),
+            });
+          }
+        },
+      },
+    });
+  }
+
+  public get port(): number {
+    return this.server.port ?? 0;
+  }
+
+  public get url(): string {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  public get currentManifest(): PreviewManifest {
+    return this.manifest;
+  }
+
+  private rebuildWatchedQmdMap(watchedQmdFiles: string[]): void {
+    this.watchedQmdCanonical.clear();
+    for (const abs of watchedQmdFiles) {
+      const rel = toPosixRel(this.manifest.docDir, abs);
+      this.watchedQmdCanonical.set(canonicalPath(abs), rel);
+      this.watchedQmdCanonical.set(resolve(abs), rel);
+    }
+  }
+
+  private resolveToRelFile(inputPath: string): string | null {
+    // Direct relative match against manifest regions
+    const normInput = inputPath.replace(/\\/g, "/");
+    if (normInput in this.manifest.regions) {
+      return normInput;
+    }
+
+    // Try canonical/resolved path lookup
+    const abs = resolve(this.manifest.docDir, inputPath);
+    const hit = this.watchedQmdCanonical.get(abs) ?? this.watchedQmdCanonical.get(canonicalPath(abs));
+    if (hit) return hit;
+
+    // Fallback relative to docDir
+    const rel = toPosixRel(this.manifest.docDir, abs);
+    if (rel in this.manifest.regions) return rel;
+    return null;
+  }
+
+  private getConnectedEditors(): string[] {
+    const names = new Set<string>();
+    for (const ws of this.clients) {
+      if (ws.data.role === "editor") {
+        names.add(ws.data.editorName || "editor");
+      }
+    }
+    return Array.from(names);
+  }
+
+  private getConnectedBrowsersCount(): number {
+    let count = 0;
+    for (const ws of this.clients) {
+      if (ws.data.role === "browser") count++;
+    }
+    return count;
+  }
+
+  private sendJson(ws: ServerWebSocket<WsData>, msg: ServerToClientMessage): void {
+    try {
+      ws.send(JSON.stringify(msg));
+    } catch {
+      // Socket closed
+    }
+  }
+
+  private broadcastToBrowsers(msg: ServerToClientMessage): void {
+    const payload = JSON.stringify(msg);
+    for (const ws of this.clients) {
+      if (ws.data.role === "browser") {
+        try {
+          ws.send(payload);
+        } catch {
+          // Ignore broken sockets
+        }
+      }
+    }
+  }
+
+  private handleWsMessage(ws: ServerWebSocket<WsData>, rawMessage: string | Buffer): void {
+    let msg: ClientToServerMessage;
+    try {
+      const text = typeof rawMessage === "string" ? rawMessage : rawMessage.toString("utf8");
+      msg = JSON.parse(text) as ClientToServerMessage;
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "hello": {
+        ws.data.role = msg.role;
+        ws.data.editorName = msg.editor;
+        if (msg.role === "browser") {
+          this.sendJson(ws, {
+            type: "connected",
+            manifest: this.manifest,
+            syncing: this.syncing,
+            editors: this.getConnectedEditors(),
+          });
+        } else if (msg.role === "editor") {
+          this.broadcastToBrowsers({
+            type: "editor_status",
+            editors: this.getConnectedEditors(),
+          });
+        }
+        break;
+      }
+      case "buffer_update": {
+        this.handleBufferUpdate(msg.file, msg.content, msg.cursorLine);
+        break;
+      }
+      case "cursor_move": {
+        const rel = this.resolveToRelFile(msg.file);
+        if (rel) {
+          this.broadcastToBrowsers({ type: "scroll_to", file: rel, line: msg.line });
+        }
+        break;
+      }
+      case "resync_request": {
+        void this.triggerResync();
+        break;
+      }
+    }
+  }
+
+  private handleBufferUpdate(file: string, content: string, cursorLine?: number): boolean {
+    const rel = this.resolveToRelFile(file);
+    if (!rel) return false;
+
+    const abs = resolve(this.manifest.docDir, rel);
+    this.watcher?.recordExternalContent(abs, content);
+
+    this.broadcastToBrowsers({
+      type: "patch_file",
+      file: rel,
+      content,
+      cursorLine,
+      source: "editor",
+    });
+    return true;
+  }
+
+  /**
+   * Single-flight coalesced Pass-1 resync. Never blocks live typing.
+   */
+  public async triggerResync(): Promise<void> {
+    if (this.syncing) {
+      this.pendingResync = true;
+      return;
+    }
+
+    this.syncing = true;
+    this.pendingResync = false;
+    this.broadcastToBrowsers({ type: "sync_started" });
+
+    try {
+      const out = await this.onResync();
+      this.htmlContent = out.htmlContent;
+      this.manifest = out.manifest;
+      this.watchedBibFiles = out.watchedBibFiles;
+      this.rebuildWatchedQmdMap(out.watchedQmdFiles);
+      this.watcher?.setWatchedFiles(out.watchedFiles);
+      this.broadcastToBrowsers({ type: "sync_complete", manifest: this.manifest });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.onLog(`Resync error: ${message}`);
+      this.broadcastToBrowsers({ type: "sync_error", message });
+    } finally {
+      this.syncing = false;
+      if (this.pendingResync) {
+        this.pendingResync = false;
+        void this.triggerResync();
+      }
+    }
+  }
+
+  private async handleHttp(
+    req: Request,
+    server: ReturnType<typeof Bun.serve<WsData>>,
+  ): Promise<Response | undefined> {
+    const url = new URL(req.url);
+    const pathname = decodeURIComponent(url.pathname);
+
+    // WebSocket upgrade
+    if (pathname === "/__prozen/ws") {
+      const upgraded = server.upgrade(req, {
+        data: { id: this.nextClientId++, role: "unknown" },
+      });
+      if (upgraded) return undefined;
+      return new Response("WebSocket upgrade failed", { status: 400 });
+    }
+
+    // Internal Prozen assets & manifest
+    if (pathname === "/__prozen/manifest.json") {
+      return Response.json(this.manifest, {
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
+    if (pathname === "/__prozen/client.js") {
+      return new Response(this.assets.clientJs, {
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    if (pathname === "/__prozen/client.css") {
+      return new Response(this.assets.clientCss, {
+        headers: {
+          "Content-Type": "text/css; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    if (pathname === "/__prozen/katex/katex.min.css") {
+      return new Response(this.assets.katexCss, {
+        headers: {
+          "Content-Type": "text/css; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+        },
+      });
+    }
+    if (pathname.startsWith("/__prozen/katex/fonts/")) {
+      const fontName = pathname.slice("/__prozen/katex/fonts/".length);
+      if (!fontName || fontName.includes("/") || fontName.includes("..")) {
+        return new Response("Not found", { status: 404 });
+      }
+      const data = this.assets.getKatexFont(fontName);
+      if (!data) return new Response("Font not found", { status: 404 });
+      return new Response(data, {
+        headers: {
+          "Content-Type": mimeFor(fontName),
+          "Cache-Control": "public, max-age=86400",
+        },
+      });
+    }
+
+    // Editor HTTP API endpoints
+    if (pathname === "/api/health" && req.method === "GET") {
+      return Response.json({
+        status: "ok",
+        syncing: this.syncing,
+        rootFile: this.manifest.rootFile,
+        port: this.port,
+        watchedFiles: this.manifest.watchedFiles,
+        connectedBrowsers: this.getConnectedBrowsersCount(),
+        connectedEditors: this.getConnectedEditors(),
+      });
+    }
+
+    if (pathname === "/api/buffer" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { file?: string; content?: string; cursorLine?: number };
+        if (typeof body.file !== "string" || typeof body.content !== "string") {
+          return Response.json({ error: "Missing file or content" }, { status: 400 });
+        }
+        const ok = this.handleBufferUpdate(body.file, body.content, body.cursorLine);
+        return Response.json({ ok }, { status: ok ? 200 : 404 });
+      } catch {
+        return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      }
+    }
+
+    if (pathname === "/api/cursor" && req.method === "POST") {
+      try {
+        const body = (await req.json()) as { file?: string; line?: number };
+        if (typeof body.file !== "string" || typeof body.line !== "number") {
+          return Response.json({ error: "Missing file or line" }, { status: 400 });
+        }
+        const rel = this.resolveToRelFile(body.file);
+        if (!rel) return Response.json({ ok: false }, { status: 404 });
+        this.broadcastToBrowsers({ type: "scroll_to", file: rel, line: body.line });
+        return Response.json({ ok: true });
+      } catch {
+        return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+      }
+    }
+
+    if (pathname === "/api/resync" && req.method === "POST") {
+      void this.triggerResync();
+      return Response.json({ ok: true, syncing: true });
+    }
+
+    // Root HTML document with injected live runtime
+    if (pathname === "/" || pathname === "/index.html") {
+      return new Response(injectClientRuntime(this.htmlContent), {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    // Static assets relative to docDir, safely bounded inside projectDir
+    const relPath = pathname.replace(/^\/+/, "");
+    const candidate = resolve(this.manifest.docDir, relPath);
+    const projectRoot = resolve(this.manifest.projectDir);
+    const isInsideProject =
+      candidate === projectRoot || candidate.startsWith(projectRoot + sep);
+
+    if (!isInsideProject) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    if (!existsSync(candidate)) {
+      return new Response("Not found", { status: 404 });
+    }
+
+    const file = Bun.file(candidate);
+    return new Response(file, {
+      headers: {
+        "Content-Type": mimeFor(candidate),
+        "Cache-Control": "no-cache",
+      },
+    });
+  }
+
+  public close(): void {
+    this.watcher?.close();
+    this.server.stop(true);
+  }
+}

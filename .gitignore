@@ -1,0 +1,10 @@
+node_modules/
+dist/
+client/dist/
+editors/vscode/out/
+*.vsix
+.prozen-shadow-*
+.qhot-shadow-*
+sandbox/
+*.log
+.DS_Store

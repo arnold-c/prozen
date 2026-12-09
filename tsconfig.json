@@ -1,0 +1,35 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    "types": ["bun"],
+    "paths": {
+      "@prozen/shared": ["./shared/src/index.ts"]
+    }
+  },
+  "include": [
+    "types.d.ts",
+    "shared/src/**/*.ts",
+    "cli/src/**/*.ts",
+    "client/src/**/*.ts",
+    "client/build.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "client/dist",
+    "editors/vscode"
+  ]
+}
