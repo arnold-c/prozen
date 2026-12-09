@@ -212,7 +212,7 @@ class ProzenClient {
 
     ws.addEventListener("open", () => {
       this.connected = true;
-      this.reconnectDelayMs = 400;
+      this.reconnectDelayMs = 300;
       ws.send(JSON.stringify({ type: "hello", role: "browser" }));
       this.updatePillUI();
     });
@@ -231,16 +231,33 @@ class ProzenClient {
       this.ws = null;
       this.updatePillUI();
       setTimeout(() => this.connect(), this.reconnectDelayMs);
-      this.reconnectDelayMs = Math.min(5000, Math.round(this.reconnectDelayMs * 1.5));
+      this.reconnectDelayMs = Math.min(1500, Math.round(this.reconnectDelayMs * 1.5));
     });
   }
 
   private handleMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case "connected": {
+        const prev = this.manifest;
         this.manifest = msg.manifest;
         this.syncing = msg.syncing;
         this.editors = msg.editors;
+        // If reconnecting after a server restart with a fresh Pass-1 render or different document,
+        // reload the existing tab in place while preserving scroll position.
+        if (
+          prev &&
+          (prev.renderedAt !== msg.manifest.renderedAt ||
+            prev.rootFile !== msg.manifest.rootFile ||
+            prev.docDir !== msg.manifest.docDir)
+        ) {
+          try {
+            sessionStorage.setItem(SCROLL_STORAGE_KEY, String(window.scrollY));
+          } catch {
+            // Ignore storage errors
+          }
+          location.reload();
+          return;
+        }
         this.updatePillUI();
         break;
       }

@@ -33,9 +33,10 @@ bun run build:bin
 prozen <document.qmd> [options] [-- <quarto render args...>]
 
 Options:
-  -p, --port <port>          Port to bind on (default: auto-select free port)
+  -p, --port <port>          Port to bind on (default: 4343, falling back to a free port if busy)
       --host <host>          Host address to bind on (default: 127.0.0.1)
-      --no-browser           Do not automatically open the browser
+  -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
+      --no-browser           Do not open a browser tab (default)
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render

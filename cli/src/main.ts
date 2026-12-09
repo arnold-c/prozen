@@ -11,10 +11,12 @@ import {
 import { ProzenServer } from "./server.ts";
 
 const VERSION = "0.1.0";
+const DEFAULT_PORT = 4343;
 
 interface CliArgs {
   docPath: string;
   port: number;
+  portExplicit: boolean;
   host: string;
   openBrowser: boolean;
   reuseHtmlPath?: string;
@@ -29,9 +31,10 @@ Usage:
   prozen <document.qmd> [options] [-- <quarto render args...>]
 
 Options:
-  -p, --port <port>          Port to bind on (default: auto-select free port)
+  -p, --port <port>          Port to bind on (default: ${DEFAULT_PORT}, falling back to a free port if busy)
       --host <host>          Host address to bind on (default: 127.0.0.1)
-      --no-browser           Do not automatically open the browser
+  -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
+      --no-browser           Do not open a browser tab (default)
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render
@@ -42,9 +45,10 @@ Options:
 
 export function parseCliArgs(argv: string[]): CliArgs {
   let docPath: string | null = null;
-  let port = 0;
+  let port = DEFAULT_PORT;
+  let portExplicit = false;
   let host = "127.0.0.1";
-  let openBrowser = true;
+  let openBrowser = false;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
   let quartoBin = "quarto";
@@ -70,12 +74,17 @@ export function parseCliArgs(argv: string[]): CliArgs {
         throw new Error(`Invalid --port value: ${next ?? "(missing)"}`);
       }
       port = Number(next);
+      portExplicit = true;
       continue;
     }
     if (arg === "--host") {
       const next = argv[++i];
       if (!next) throw new Error("Missing value for --host");
       host = next;
+      continue;
+    }
+    if (arg === "-o" || arg === "--open") {
+      openBrowser = true;
       continue;
     }
     if (arg === "--no-browser") {
@@ -131,6 +140,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   return {
     docPath: resolvedDoc,
     port,
+    portExplicit,
     host,
     openBrowser,
     reuseHtmlPath,
@@ -192,50 +202,63 @@ async function main(): Promise<void> {
       `${Object.keys(manifest.citations).length} citations)`,
   );
 
-  const server = new ProzenServer({
-    port: args.port,
-    host: args.host,
-    htmlContent: pass1.htmlContent,
-    manifest,
-    watchedFiles: pass1.shadow.watchedFiles,
-    watchedQmdFiles: pass1.shadow.watchedQmdFiles,
-    watchedBibFiles: pass1.shadow.watchedBibFiles,
-    assets: getBundledAssets(),
-    onLog: (msg) => console.error(`[prozen] ${msg}`),
-    onResync: async () => {
-      console.log("[prozen] Background Pass-1 re-sync started...");
-      const next = await runQuartoPass1({
-        rootPath: args.docPath,
-        luaFilterContent: LUA_FILTER_SOURCE,
-        extraQuartoArgs: args.extraQuartoArgs,
-        quartoBin: args.quartoBin,
-        onLog: (line) => console.error(`[quarto] ${line}`),
-      });
-      const prevCleanup = activeCleanupPaths;
-      activeCleanupPaths = next.cleanupPaths;
-      // Clean up superseded shadow HTML/_files
-      cleanupPathsList(prevCleanup);
+  const createServer = (bindPort: number) =>
+    new ProzenServer({
+      port: bindPort,
+      host: args.host,
+      htmlContent: pass1.htmlContent,
+      manifest,
+      watchedFiles: pass1.shadow.watchedFiles,
+      watchedQmdFiles: pass1.shadow.watchedQmdFiles,
+      watchedBibFiles: pass1.shadow.watchedBibFiles,
+      assets: getBundledAssets(),
+      onLog: (msg) => console.error(`[prozen] ${msg}`),
+      onResync: async () => {
+        console.log("[prozen] Background Pass-1 re-sync started...");
+        const next = await runQuartoPass1({
+          rootPath: args.docPath,
+          luaFilterContent: LUA_FILTER_SOURCE,
+          extraQuartoArgs: args.extraQuartoArgs,
+          quartoBin: args.quartoBin,
+          onLog: (line) => console.error(`[quarto] ${line}`),
+        });
+        const prevCleanup = activeCleanupPaths;
+        activeCleanupPaths = next.cleanupPaths;
+        // Clean up superseded shadow HTML/_files
+        cleanupPathsList(prevCleanup);
 
-      const nextManifest = extractManifest(next.shadow, next.htmlContent, next.sidecar);
-      registerSession({
-        port: server.port,
-        pid: process.pid,
-        rootFile: args.docPath,
-        docDir: next.shadow.docDir,
-        projectDir: next.shadow.projectDir,
-        watchedFiles: next.shadow.watchedFiles,
-        startedAt: new Date().toISOString(),
-      });
-      console.log(`[prozen] Re-sync complete in ${next.durationMs} ms`);
-      return {
-        htmlContent: next.htmlContent,
-        manifest: nextManifest,
-        watchedFiles: next.shadow.watchedFiles,
-        watchedQmdFiles: next.shadow.watchedQmdFiles,
-        watchedBibFiles: next.shadow.watchedBibFiles,
-      };
-    },
-  });
+        const nextManifest = extractManifest(next.shadow, next.htmlContent, next.sidecar);
+        registerSession({
+          port: server.port,
+          pid: process.pid,
+          rootFile: args.docPath,
+          docDir: next.shadow.docDir,
+          projectDir: next.shadow.projectDir,
+          watchedFiles: next.shadow.watchedFiles,
+          startedAt: new Date().toISOString(),
+        });
+        console.log(`[prozen] Re-sync complete in ${next.durationMs} ms`);
+        return {
+          htmlContent: next.htmlContent,
+          manifest: nextManifest,
+          watchedFiles: next.shadow.watchedFiles,
+          watchedQmdFiles: next.shadow.watchedQmdFiles,
+          watchedBibFiles: next.shadow.watchedBibFiles,
+        };
+      },
+    });
+
+  let server: ProzenServer;
+  try {
+    server = createServer(args.port);
+  } catch (err) {
+    if (!args.portExplicit) {
+      console.log(`[prozen] Default port ${args.port} is in use; selecting a free port...`);
+      server = createServer(0);
+    } else {
+      throw err;
+    }
+  }
 
   registerSession({
     port: server.port,
