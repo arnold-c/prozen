@@ -27,6 +27,8 @@ export interface ShadowBuildResult {
   rootRelFile: string;
   docDir: string;
   projectDir: string;
+  /** Outermost repository/project root (e.g. git root) allowed for `../../` asset serving */
+  serveRoot: string;
   /** Primary HTML-compatible format key from root YAML (e.g., "report-theme-html" or "html") */
   targetFormat: string;
   /** Absolute paths of all watched files (.qmd, .bib, .css, .scss) */
@@ -84,6 +86,24 @@ export function findProjectDir(docDir: string): string {
   }
 
   return extFallback ?? gitFallback ?? resolve(docDir);
+}
+
+/**
+ * Walk upward from `startDir` to find the enclosing git repository root so
+ * relative assets outside `docs/` (such as `../../pipelines/.../plot.png`)
+ * can be served safely. Falls back to `projectDir`.
+ */
+export function findServeRoot(startDir: string, projectDir: string): string {
+  let cur = resolve(startDir);
+  while (true) {
+    if (existsSync(join(cur, ".git"))) {
+      return cur;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return resolve(projectDir);
 }
 
 function asStringArray(value: unknown): string[] {
@@ -288,6 +308,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
 
   const docDir = dirname(rootAbsPath);
   const projectDir = findProjectDir(docDir);
+  const serveRoot = findServeRoot(docDir, projectDir);
   const rootRelFile = toPosixRel(docDir, rootAbsPath);
 
   const watchedQmdSet = new Set<string>();
@@ -460,6 +481,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     rootRelFile,
     docDir,
     projectDir,
+    serveRoot,
     targetFormat,
     watchedFiles,
     watchedQmdFiles,

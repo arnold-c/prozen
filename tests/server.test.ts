@@ -69,8 +69,13 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     mkdirSync(fakeFilesDir, { recursive: true });
     writeFileSync(join(fakeFilesDir, "theme.css"), "/* cached theme */");
 
+    // Simulate a Julia-generated PNG living above `paperDir` inside `workDir` (repo root)
+    const pipelinesDir = join(workDir, "pipelines", "default");
+    mkdirSync(pipelinesDir, { recursive: true });
+    writeFileSync(join(pipelinesDir, "cases.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+
     const shadow = buildShadowDocument(rootQmd);
-    const pass1Html = `<!doctype html><html><head><link rel="stylesheet" href="custom.css"/></head><body><main>Hello Pass 1</main></body></html>`;
+    const pass1Html = `<!doctype html><html><head><link rel="stylesheet" href="custom.css"/></head><body><main>Hello Pass 1 <img src="../pipelines/default/cases.png" /></main></body></html>`;
     const manifest = extractManifest(shadow, pass1Html, null);
 
     let resyncCalls = 0;
@@ -79,6 +84,7 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
       htmlContent: pass1Html,
       manifest,
       cacheDir,
+      serveRoot: workDir,
       watchedFiles: shadow.watchedFiles,
       watchedQmdFiles: shadow.watchedQmdFiles,
       watchedBibFiles: shadow.watchedBibFiles,
@@ -136,6 +142,13 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     const cachedAssetRes = await fetch(`${server.url}/prozen-shadow-paper_files/theme.css`);
     expect(cachedAssetRes.status).toBe(200);
     expect(await cachedAssetRes.text()).toBe("/* cached theme */");
+
+    // Parent-relative PNG paths above docDir/projectDir are rewritten to `/__prozen/repo/...` and served
+    expect(rootHtml).toContain('src="/__prozen/repo/pipelines/default/cases.png"');
+    const pngRes = await fetch(`${server.url}/__prozen/repo/pipelines/default/cases.png`);
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("content-type")).toBe("image/png");
+    expect((await pngRes.arrayBuffer()).byteLength).toBe(4);
 
     // 3. Path traversal blocked (encoded slash prevents client URL normalization)
     const traversalRes = await fetch(`${server.url}/..%2f..%2f..%2f..%2fetc%2fpasswd`);

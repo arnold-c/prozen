@@ -401,7 +401,7 @@ class ProzenClient {
     const links = document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]');
     for (const link of links) {
       const href = link.getAttribute("href");
-      if (!href || href.startsWith("/__prozen/")) continue;
+      if (!href || (href.startsWith("/__prozen/") && !href.startsWith("/__prozen/repo/"))) continue;
       const cleanHref = href.replace(/([?&])prozen_t=\d+/, "$1").replace(/[?&]$/, "");
       const sep = cleanHref.includes("?") ? "&" : "?";
       link.setAttribute("href", `${cleanHref}${sep}${bust}`);

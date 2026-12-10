@@ -25,6 +25,7 @@ export interface ResyncOutput {
   watchedQmdFiles: string[];
   watchedBibFiles: string[];
   cacheDir?: string | null;
+  serveRoot?: string;
 }
 
 export interface DevServerOptions {
@@ -36,6 +37,8 @@ export interface DevServerOptions {
   watchedQmdFiles: string[];
   watchedBibFiles: string[];
   cacheDir?: string | null;
+  /** Outermost safe root (e.g. git repo root) for serving `../../` relative assets */
+  serveRoot?: string;
   assets: BundledAssets;
   onResync: () => Promise<ResyncOutput>;
   enableWatcher?: boolean;
@@ -74,11 +77,53 @@ function mimeFor(filePath: string): string {
 }
 
 /**
+ * Rewrite `../` parent-relative `src`/`href` URLs (e.g. `../../pipelines/plot.png`,
+ * `../paper/paper.css`) into `/__prozen/repo/<path-from-serveRoot>` so Chrome does not
+ * clamp `../` away when viewing the document at `/`.
+ */
+export function rewriteParentRelativeUrls(
+  html: string,
+  docDir: string,
+  serveRoot: string,
+): string {
+  const rootAbs = resolve(serveRoot);
+  const isInsideRoot = (p: string) => p === rootAbs || p.startsWith(rootAbs + sep);
+
+  return html.replace(
+    /(\b(?:src|href|poster|data-src)\s*=\s*)(["'])(\.\.\/[^"']*)\2/gi,
+    (full, prefix: string, quote: string, rawUrl: string) => {
+      const splitIdx = rawUrl.search(/[?#]/);
+      const pathPart = splitIdx === -1 ? rawUrl : rawUrl.slice(0, splitIdx);
+      const suffix = splitIdx === -1 ? "" : rawUrl.slice(splitIdx);
+
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(pathPart);
+      } catch {
+        decoded = pathPart;
+      }
+
+      const abs = resolve(docDir, decoded);
+      if (!isInsideRoot(abs)) {
+        return full;
+      }
+      const rel = toPosixRel(rootAbs, abs);
+      return `${prefix}${quote}/__prozen/repo/${encodeURI(rel)}${suffix}${quote}`;
+    },
+  );
+}
+
+/**
  * Inject Prozen client script + CSS (and KaTeX stylesheet if not already present)
  * right before `</body>`.
  */
-export function injectClientRuntime(html: string): string {
-  const needsKatexCss = !/katex(?:\.min)?\.css/i.test(html);
+export function injectClientRuntime(
+  html: string,
+  docDir?: string,
+  serveRoot?: string,
+): string {
+  const rewritten = docDir && serveRoot ? rewriteParentRelativeUrls(html, docDir, serveRoot) : html;
+  const needsKatexCss = !/katex(?:\.min)?\.css/i.test(rewritten);
   const tags = [
     needsKatexCss ? `<link rel="stylesheet" href="/__prozen/katex/katex.min.css" />` : "",
     `<link rel="stylesheet" href="/__prozen/client.css" />`,
@@ -87,11 +132,11 @@ export function injectClientRuntime(html: string): string {
     .filter(Boolean)
     .join("\n");
 
-  const closeBodyIdx = html.lastIndexOf("</body>");
+  const closeBodyIdx = rewritten.lastIndexOf("</body>");
   if (closeBodyIdx !== -1) {
-    return html.slice(0, closeBodyIdx) + "\n" + tags + "\n" + html.slice(closeBodyIdx);
+    return rewritten.slice(0, closeBodyIdx) + "\n" + tags + "\n" + rewritten.slice(closeBodyIdx);
   }
-  return html + "\n" + tags + "\n";
+  return rewritten + "\n" + tags + "\n";
 }
 
 export class ProzenServer {
@@ -103,6 +148,7 @@ export class ProzenServer {
   private htmlContent: string;
   private manifest: PreviewManifest;
   private cacheDir: string | null;
+  private serveRoot: string;
   private watchedQmdCanonical = new Map<string, string>(); // canonicalAbs -> relPosix
   private watchedBibFiles: string[];
   private assets: BundledAssets;
@@ -116,6 +162,7 @@ export class ProzenServer {
     this.htmlContent = options.htmlContent;
     this.manifest = options.manifest;
     this.cacheDir = options.cacheDir ?? null;
+    this.serveRoot = resolve(options.serveRoot ?? options.manifest.projectDir);
     this.watchedBibFiles = options.watchedBibFiles;
     this.assets = options.assets;
     this.onResync = options.onResync;
@@ -344,6 +391,7 @@ export class ProzenServer {
       this.htmlContent = out.htmlContent;
       this.manifest = out.manifest;
       this.cacheDir = out.cacheDir ?? null;
+      if (out.serveRoot) this.serveRoot = resolve(out.serveRoot);
       this.watchedBibFiles = out.watchedBibFiles;
       this.rebuildWatchedQmdMap(out.watchedQmdFiles);
       this.watcher?.setWatchedFiles(out.watchedFiles);
@@ -422,6 +470,24 @@ export class ProzenServer {
       });
     }
 
+    if (pathname.startsWith("/__prozen/repo/")) {
+      const repoRel = pathname.slice("/__prozen/repo/".length);
+      const isInside = (root: string, p: string) => p === root || p.startsWith(root + sep);
+      const candidate = resolve(this.serveRoot, repoRel);
+      if (!isInside(this.serveRoot, candidate)) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (!existsSync(candidate)) {
+        return new Response("Not found", { status: 404 });
+      }
+      return new Response(Bun.file(candidate), {
+        headers: {
+          "Content-Type": mimeFor(candidate),
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+
     // Editor HTTP API endpoints
     if (pathname === "/api/health" && req.method === "GET") {
       return Response.json({
@@ -468,25 +534,27 @@ export class ProzenServer {
       return Response.json({ ok: true, syncing: true });
     }
 
-    // Root HTML document with injected live runtime
+    // Root HTML document with injected live runtime and rewritten `../` asset URLs
     if (pathname === "/" || pathname === "/index.html") {
-      return new Response(injectClientRuntime(this.htmlContent), {
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
+      return new Response(
+        injectClientRuntime(this.htmlContent, this.manifest.docDir, this.serveRoot),
+        {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
         },
-      });
+      );
     }
 
     // Static assets: check relocated Pass-1 cacheDir first (for `--cache-loc tmp`),
-    // then docDir, then projectDir (for sibling dirs like ../paper/paper.css clamped to `/`),
-    // strictly bounded inside their respective roots.
+    // then docDir, then projectDir, then serveRoot (e.g. git repo root), strictly bounded.
     const relPath = pathname.replace(/^\/+/, "");
     const projectRoot = resolve(this.manifest.projectDir);
     const isInside = (root: string, p: string) => p === root || p.startsWith(root + sep);
 
     const docCandidate = resolve(this.manifest.docDir, relPath);
-    if (!isInside(projectRoot, docCandidate)) {
+    if (!isInside(this.serveRoot, docCandidate)) {
       return new Response("Forbidden", { status: 403 });
     }
 
@@ -503,8 +571,14 @@ export class ProzenServer {
     }
     if (!resolvedAsset) {
       const projectCandidate = resolve(projectRoot, relPath);
-      if (isInside(projectRoot, projectCandidate) && existsSync(projectCandidate)) {
+      if (isInside(this.serveRoot, projectCandidate) && existsSync(projectCandidate)) {
         resolvedAsset = projectCandidate;
+      }
+    }
+    if (!resolvedAsset) {
+      const repoCandidate = resolve(this.serveRoot, relPath);
+      if (isInside(this.serveRoot, repoCandidate) && existsSync(repoCandidate)) {
+        resolvedAsset = repoCandidate;
       }
     }
 
