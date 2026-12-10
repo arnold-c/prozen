@@ -24,6 +24,7 @@ export interface ResyncOutput {
   watchedFiles: string[];
   watchedQmdFiles: string[];
   watchedBibFiles: string[];
+  cacheDir?: string | null;
 }
 
 export interface DevServerOptions {
@@ -34,6 +35,7 @@ export interface DevServerOptions {
   watchedFiles: string[];
   watchedQmdFiles: string[];
   watchedBibFiles: string[];
+  cacheDir?: string | null;
   assets: BundledAssets;
   onResync: () => Promise<ResyncOutput>;
   enableWatcher?: boolean;
@@ -100,6 +102,7 @@ export class ProzenServer {
 
   private htmlContent: string;
   private manifest: PreviewManifest;
+  private cacheDir: string | null;
   private watchedQmdCanonical = new Map<string, string>(); // canonicalAbs -> relPosix
   private watchedBibFiles: string[];
   private assets: BundledAssets;
@@ -112,6 +115,7 @@ export class ProzenServer {
   constructor(options: DevServerOptions) {
     this.htmlContent = options.htmlContent;
     this.manifest = options.manifest;
+    this.cacheDir = options.cacheDir ?? null;
     this.watchedBibFiles = options.watchedBibFiles;
     this.assets = options.assets;
     this.onResync = options.onResync;
@@ -339,6 +343,7 @@ export class ProzenServer {
       const out = await this.onResync();
       this.htmlContent = out.htmlContent;
       this.manifest = out.manifest;
+      this.cacheDir = out.cacheDir ?? null;
       this.watchedBibFiles = out.watchedBibFiles;
       this.rebuildWatchedQmdMap(out.watchedQmdFiles);
       this.watcher?.setWatchedFiles(out.watchedFiles);
@@ -473,21 +478,32 @@ export class ProzenServer {
       });
     }
 
-    // Static assets relative to docDir (or projectDir for sibling dirs like ../paper/paper.css
-    // that browsers clamp to `/` when loading the document from `/`), safely bounded inside projectDir.
+    // Static assets: check relocated Pass-1 cacheDir first (for `--cache-loc tmp`),
+    // then docDir, then projectDir (for sibling dirs like ../paper/paper.css clamped to `/`),
+    // strictly bounded inside their respective roots.
     const relPath = pathname.replace(/^\/+/, "");
     const projectRoot = resolve(this.manifest.projectDir);
-    const isInsideProject = (p: string) => p === projectRoot || p.startsWith(projectRoot + sep);
+    const isInside = (root: string, p: string) => p === root || p.startsWith(root + sep);
 
     const docCandidate = resolve(this.manifest.docDir, relPath);
-    if (!isInsideProject(docCandidate)) {
+    if (!isInside(projectRoot, docCandidate)) {
       return new Response("Forbidden", { status: 403 });
     }
 
-    let resolvedAsset: string | null = existsSync(docCandidate) ? docCandidate : null;
+    let resolvedAsset: string | null = null;
+    if (this.cacheDir) {
+      const cacheRoot = resolve(this.cacheDir);
+      const cacheCandidate = resolve(cacheRoot, relPath);
+      if (isInside(cacheRoot, cacheCandidate) && existsSync(cacheCandidate)) {
+        resolvedAsset = cacheCandidate;
+      }
+    }
+    if (!resolvedAsset && existsSync(docCandidate)) {
+      resolvedAsset = docCandidate;
+    }
     if (!resolvedAsset) {
       const projectCandidate = resolve(projectRoot, relPath);
-      if (isInsideProject(projectCandidate) && existsSync(projectCandidate)) {
+      if (isInside(projectRoot, projectCandidate) && existsSync(projectCandidate)) {
         resolvedAsset = projectCandidate;
       }
     }

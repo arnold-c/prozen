@@ -22,7 +22,7 @@ class ProzenClient {
   private syncing = false;
   private editors: string[] = [];
   private scrollSyncEnabled = true;
-  private unsyncedByFile = new Map<string, number>();
+  private unsyncedByFile = new Map<string, string[]>();
 
   private lastManualScrollAt = 0;
   private programmaticScroll = false;
@@ -93,6 +93,19 @@ class ProzenClient {
     this.scrollBtn = pill.querySelector(".prozen-scroll-btn")!;
     const toggleBtn = pill.querySelector<HTMLButtonElement>(".prozen-toggle-btn")!;
 
+    this.unsyncedEl.addEventListener("click", () => {
+      const target = document.querySelector<HTMLElement>(
+        ".prozen-unsynced-cell, .prozen-unsynced-inline, .prozen-unsynced-xref",
+      );
+      if (target) {
+        this.programmaticScroll = true;
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        setTimeout(() => {
+          this.programmaticScroll = false;
+        }, 350);
+      }
+    });
+
     this.resyncBtn.addEventListener("click", () => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: "resync_request" }));
@@ -138,13 +151,19 @@ class ProzenClient {
       this.resyncBtn.disabled = false;
     }
 
-    let totalUnsynced = 0;
-    for (const n of this.unsyncedByFile.values()) totalUnsynced += n;
-    if (totalUnsynced > 0) {
+    const allReasons: string[] = [];
+    for (const [file, list] of this.unsyncedByFile.entries()) {
+      for (const reason of list) {
+        allReasons.push(`${file}: ${reason}`);
+      }
+    }
+    if (allReasons.length > 0) {
       this.unsyncedEl.style.display = "";
-      this.unsyncedEl.textContent = `${totalUnsynced} unsynced`;
+      this.unsyncedEl.textContent = `${allReasons.length} unsynced`;
+      this.unsyncedEl.title = `Unsynced items (click to jump):\n• ${allReasons.slice(0, 10).join("\n• ")}`;
     } else {
       this.unsyncedEl.style.display = "none";
+      this.unsyncedEl.title = "";
     }
   }
 
@@ -317,7 +336,7 @@ class ProzenClient {
     const cellOccurrences = new Map<string, number>();
     const liveCellIds = new Set<string>(this.hydrated.cellCache.get(file)?.keys() ?? []);
 
-    let totalUnsyncedForFile = 0;
+    const fileReasons: string[] = [];
 
     for (const chunk of proseChunks) {
       const regionId = makeRegionId(file, chunk.chunkIndex);
@@ -328,13 +347,14 @@ class ProzenClient {
         cellOccurrences,
         liveCellIds,
         unsyncedCount: 0,
+        unsyncedReasons: [],
       });
 
-      totalUnsyncedForFile += result.unsyncedCount;
+      fileReasons.push(...result.unsyncedReasons);
       morphRegion(this.hydrated, file, regionId, result.html);
     }
 
-    this.unsyncedByFile.set(file, totalUnsyncedForFile);
+    this.unsyncedByFile.set(file, fileReasons);
     this.updatePillUI();
 
     if (typeof cursorLine === "number") {

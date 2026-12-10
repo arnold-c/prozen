@@ -37,6 +37,7 @@ Options:
       --host <host>          Host address to bind on (default: 127.0.0.1)
   -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
       --no-browser           Do not open a browser tab (default)
+      --cache-loc <loc>      Where to keep Pass-1 rendered _files/: tmp (default) or adjacent
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render

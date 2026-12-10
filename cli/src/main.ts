@@ -4,6 +4,7 @@ import { getBundledAssets, LUA_FILTER_SOURCE } from "./assets.ts";
 import { registerSession, unregisterSession } from "./lockfile.ts";
 import { extractManifest } from "./manifest.ts";
 import {
+  type CacheLocation,
   cleanupPathsList,
   pruneStaleShadowFiles,
   runQuartoPass1,
@@ -19,6 +20,7 @@ interface CliArgs {
   portExplicit: boolean;
   host: string;
   openBrowser: boolean;
+  cacheLoc: CacheLocation;
   reuseHtmlPath?: string;
   quartoBin: string;
   extraQuartoArgs: string[];
@@ -35,6 +37,7 @@ Options:
       --host <host>          Host address to bind on (default: 127.0.0.1)
   -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
       --no-browser           Do not open a browser tab (default)
+      --cache-loc <loc>      Where to keep Pass-1 rendered _files/: tmp (default) or adjacent
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render
@@ -49,6 +52,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let portExplicit = false;
   let host = "127.0.0.1";
   let openBrowser = false;
+  let cacheLoc: CacheLocation = "tmp";
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
   let quartoBin = "quarto";
@@ -89,6 +93,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
     }
     if (arg === "--no-browser") {
       openBrowser = false;
+      continue;
+    }
+    if (arg === "--cache-loc") {
+      const next = argv[++i];
+      if (next !== "tmp" && next !== "adjacent") {
+        throw new Error(`Invalid --cache-loc value: ${next ?? "(missing)"} (expected "tmp" or "adjacent")`);
+      }
+      cacheLoc = next;
       continue;
     }
     if (arg === "--reuse-html") {
@@ -143,6 +155,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     portExplicit,
     host,
     openBrowser,
+    cacheLoc,
     reuseHtmlPath,
     quartoBin,
     extraQuartoArgs,
@@ -189,6 +202,7 @@ async function main(): Promise<void> {
     luaFilterContent: LUA_FILTER_SOURCE,
     extraQuartoArgs: args.extraQuartoArgs,
     quartoBin: args.quartoBin,
+    cacheLoc: args.cacheLoc,
     reuseHtmlPath: args.reuseHtmlPath,
     onLog: (line) => console.error(`[quarto] ${line}`),
   });
@@ -208,6 +222,7 @@ async function main(): Promise<void> {
       host: args.host,
       htmlContent: pass1.htmlContent,
       manifest,
+      cacheDir: pass1.cacheDir,
       watchedFiles: pass1.shadow.watchedFiles,
       watchedQmdFiles: pass1.shadow.watchedQmdFiles,
       watchedBibFiles: pass1.shadow.watchedBibFiles,
@@ -220,11 +235,12 @@ async function main(): Promise<void> {
           luaFilterContent: LUA_FILTER_SOURCE,
           extraQuartoArgs: args.extraQuartoArgs,
           quartoBin: args.quartoBin,
+          cacheLoc: args.cacheLoc,
           onLog: (line) => console.error(`[quarto] ${line}`),
         });
         const prevCleanup = activeCleanupPaths;
         activeCleanupPaths = next.cleanupPaths;
-        // Clean up superseded shadow HTML/_files
+        // Clean up superseded shadow HTML/_files or old temp cacheDir
         cleanupPathsList(prevCleanup);
 
         const nextManifest = extractManifest(next.shadow, next.htmlContent, next.sidecar);
@@ -241,6 +257,7 @@ async function main(): Promise<void> {
         return {
           htmlContent: next.htmlContent,
           manifest: nextManifest,
+          cacheDir: next.cacheDir,
           watchedFiles: next.shadow.watchedFiles,
           watchedQmdFiles: next.shadow.watchedQmdFiles,
           watchedBibFiles: next.shadow.watchedBibFiles,

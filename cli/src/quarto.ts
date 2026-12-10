@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import YAML from "yaml";
@@ -42,11 +42,15 @@ export interface ShadowBuildResult {
   inlineSources: Record<string, string>;
 }
 
+export type CacheLocation = "tmp" | "adjacent";
+
 export interface QuartoPass1Result {
   shadow: ShadowBuildResult;
   htmlPath: string;
   htmlContent: string;
   sidecar: LuaFilterSidecar | null;
+  /** Temp directory holding relocated `prozen-shadow-*_files/` when cacheLoc === "tmp" */
+  cacheDir: string | null;
   cleanupPaths: string[];
   durationMs: number;
 }
@@ -498,9 +502,21 @@ export interface RunPass1Options {
   luaFilterContent: string;
   extraQuartoArgs?: string[];
   quartoBin?: string;
+  /** Where to keep Pass-1 rendered support assets (`_files/`): "tmp" (default) or "adjacent" */
+  cacheLoc?: CacheLocation;
   /** Optional: reuse an already rendered HTML file without invoking Quarto */
   reuseHtmlPath?: string;
   onLog?: (line: string) => void;
+}
+
+function moveDirSafe(src: string, dest: string): void {
+  try {
+    renameSync(src, dest);
+  } catch {
+    // Cross-device move (EXDEV) fallback
+    cpSync(src, dest, { recursive: true });
+    rmSync(src, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -522,6 +538,7 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
       htmlPath: resolvedHtml,
       htmlContent: readFileSync(resolvedHtml, "utf8"),
       sidecar: null,
+      cacheDir: null,
       cleanupPaths: [],
       durationMs: Math.round(performance.now() - started),
     };
@@ -632,11 +649,33 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
   }
 
   const htmlContent = readFileSync(shadowHtmlPath, "utf8");
+  const cacheLoc: CacheLocation = options.cacheLoc ?? "tmp";
+
+  if (cacheLoc === "tmp") {
+    const cacheDir = join(tmpdir(), `prozen-cache-${stamp}`);
+    mkdirSync(cacheDir, { recursive: true });
+    // HTML is already cached in memory; remove shadow HTML from the user's working tree
+    cleanupPathsList([shadowHtmlPath]);
+    if (existsSync(shadowFilesDir)) {
+      moveDirSafe(shadowFilesDir, join(cacheDir, basename(shadowFilesDir)));
+    }
+    return {
+      shadow,
+      htmlPath: shadowHtmlPath,
+      htmlContent,
+      sidecar,
+      cacheDir,
+      cleanupPaths: [cacheDir],
+      durationMs: Math.round(performance.now() - started),
+    };
+  }
+
   return {
     shadow,
     htmlPath: shadowHtmlPath,
     htmlContent,
     sidecar,
+    cacheDir: null,
     cleanupPaths: [shadowHtmlPath, shadowFilesDir],
     durationMs: Math.round(performance.now() - started),
   };

@@ -27,11 +27,21 @@ export interface RenderContext {
   /** Known live cell IDs for this file */
   liveCellIds: Set<string>;
   unsyncedCount: number;
+  unsyncedReasons?: string[];
 }
 
 export interface RenderResult {
   html: string;
   unsyncedCount: number;
+  unsyncedReasons: string[];
+}
+
+function recordUnsynced(env: RenderContext | undefined, reason: string): void {
+  if (!env) return;
+  env.unsyncedCount++;
+  if (env.unsyncedReasons) {
+    env.unsyncedReasons.push(reason);
+  }
 }
 
 const XREF_PREFIX_RE = /^(fig|tbl|eq|sec|lst|thm|lem|cor|prp|cnj|def|exm|exr)-/;
@@ -320,7 +330,7 @@ function quartoMathPlugin(md: MarkdownIt): void {
       if (xref?.number) {
         tex = `${tex} \\tag{${xref.number}}`;
       } else {
-        if (env) env.unsyncedCount++;
+        recordUnsynced(env, `unnumbered equation #${eqLabel}`);
         tex = `${tex} \\tag{*}`;
       }
     }
@@ -458,7 +468,7 @@ function quartoXrefAndCitePlugin(md: MarkdownIt): void {
         ].join("");
         renderedParts.push(joined);
       } else {
-        if (env) env.unsyncedCount++;
+        recordUnsynced(env, `unknown ref @${key}`);
         renderedParts.push(`<span class="prozen-unsynced-xref">[?@${escapeHtml(key)}]</span>`);
       }
     }
@@ -478,7 +488,7 @@ function quartoXrefAndCitePlugin(md: MarkdownIt): void {
         const label = suppressAuthor && xref.number ? xref.number : xref.label;
         return `<a href="${escapeHtml(xref.href)}" class="quarto-xref">${escapeHtml(label)}</a>`;
       }
-      if (env) env.unsyncedCount++;
+      recordUnsynced(env, `unresolved xref @${key}`);
       return `<span class="prozen-unsynced-xref">[?@${escapeHtml(key)}]</span>`;
     }
 
@@ -593,7 +603,7 @@ function quartoEmbeddedIncludePlugin(md: MarkdownIt): void {
       const domId = makeCellDomId(env.file, slotId);
       return `<div id="${escapeHtml(domId)}" class="prozen-cell-wrapper" ${MARKERS.cellIdAttr}="${escapeHtml(slotId)}" style="display: contents"${lineHtml}></div>\n`;
     }
-    if (env) env.unsyncedCount++;
+    recordUnsynced(env, `include: ${targetPath}`);
     return `<div class="prozen-unsynced-cell"${lineHtml}><span class="prozen-unsynced-badge">Include: ${escapeHtml(targetPath)}</span> Run <strong>Re-sync</strong> to refresh</div>\n`;
   };
 }
@@ -678,7 +688,7 @@ export function createQuartoRenderer(): MarkdownIt {
       return `<div id="${escapeHtml(domId)}" class="prozen-cell-wrapper" ${MARKERS.cellIdAttr}="${escapeHtml(cellId)}" style="display: contents"${lineHtml}></div>\n`;
     }
 
-    env.unsyncedCount++;
+    recordUnsynced(env, `modified/new {${execLang}} cell`);
     return `<div class="prozen-unsynced-cell"${lineHtml}><span class="prozen-unsynced-badge">Modified/new {${escapeHtml(execLang)}} cell</span> Run <strong>Re-sync</strong> to evaluate</div>\n`;
   };
 
@@ -702,7 +712,7 @@ export function createQuartoRenderer(): MarkdownIt {
       return `<span class="${MARKERS.inlineClass}" ${MARKERS.inlineHashAttr}="${escapeHtml(inlineId)}">${cached.html}</span>`;
     }
 
-    if (env) env.unsyncedCount++;
+    recordUnsynced(env, `inline {${parsed.lang}} ${parsed.expr}`);
     return `<span class="prozen-unsynced-inline" title="Run Re-sync to evaluate">[unsynced: ${escapeHtml(parsed.expr)}]</span>`;
   };
 
@@ -715,9 +725,12 @@ export function renderQuartoChunk(
   ctx: RenderContext,
 ): RenderResult {
   const before = ctx.unsyncedCount;
+  const reasons = (ctx.unsyncedReasons ??= []);
+  const beforeLen = reasons.length;
   const html = md.render(markdownChunk, ctx);
   return {
     html,
     unsyncedCount: ctx.unsyncedCount - before,
+    unsyncedReasons: reasons.slice(beforeLen),
   };
 }

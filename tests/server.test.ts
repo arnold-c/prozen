@@ -62,6 +62,13 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     const introQmd = join(paperDir, "sections", "_intro.qmd");
     const customCss = join(paperDir, "custom.css");
 
+    // Simulate a relocated Pass-1 `_files/` asset in tmp cacheDir (`--cache-loc tmp`)
+    const cacheDir = join(workDir, "prozen-cache-test");
+    const fakeFilesDir = join(cacheDir, "prozen-shadow-paper_files");
+    const { mkdirSync } = require("node:fs") as typeof import("node:fs");
+    mkdirSync(fakeFilesDir, { recursive: true });
+    writeFileSync(join(fakeFilesDir, "theme.css"), "/* cached theme */");
+
     const shadow = buildShadowDocument(rootQmd);
     const pass1Html = `<!doctype html><html><head><link rel="stylesheet" href="custom.css"/></head><body><main>Hello Pass 1</main></body></html>`;
     const manifest = extractManifest(shadow, pass1Html, null);
@@ -71,6 +78,7 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
       port: 0,
       htmlContent: pass1Html,
       manifest,
+      cacheDir,
       watchedFiles: shadow.watchedFiles,
       watchedQmdFiles: shadow.watchedQmdFiles,
       watchedBibFiles: shadow.watchedBibFiles,
@@ -123,6 +131,11 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     const katexFontRes = await fetch(`${server.url}/__prozen/katex/fonts/KaTeX_Main-Regular.woff2`);
     expect(katexFontRes.status).toBe(200);
     expect((await katexFontRes.arrayBuffer()).byteLength).toBeGreaterThan(1000);
+
+    // Relocated tmp cacheDir serves Pass-1 `_files/` assets cleanly
+    const cachedAssetRes = await fetch(`${server.url}/prozen-shadow-paper_files/theme.css`);
+    expect(cachedAssetRes.status).toBe(200);
+    expect(await cachedAssetRes.text()).toBe("/* cached theme */");
 
     // 3. Path traversal blocked (encoded slash prevents client URL normalization)
     const traversalRes = await fetch(`${server.url}/..%2f..%2f..%2f..%2fetc%2fpasswd`);
