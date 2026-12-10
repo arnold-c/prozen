@@ -150,4 +150,113 @@ describe("DOM hydration & surgical morphing", () => {
       Object.assign(globalThis, prevGlobals);
     }
   });
+
+  test("hydrates and independently morphs ALL back-to-back H1/H2/H3 included files across Pandoc --section-divs", () => {
+    const win = new Window();
+    const domGlobals = [
+      "document",
+      "Document",
+      "DOMParser",
+      "Node",
+      "Element",
+      "HTMLElement",
+      "HTMLHeadElement",
+      "HTMLBodyElement",
+      "HTMLHtmlElement",
+      "HTMLInputElement",
+      "HTMLTextAreaElement",
+      "HTMLOptionElement",
+      "HTMLSelectElement",
+      "HTMLTemplateElement",
+      "DocumentFragment",
+      "Comment",
+      "Text",
+      "SVGElement",
+    ] as const;
+
+    const prevGlobals: Record<string, unknown> = {};
+    for (const key of domGlobals) {
+      prevGlobals[key] = (globalThis as Record<string, unknown>)[key];
+      (globalThis as Record<string, unknown>)[key] = (win as unknown as Record<string, unknown>)[key];
+    }
+
+    try {
+      const rExec = makeRegionId("sections/_exec.qmd", 0);
+      const rIntro = makeRegionId("sections/_intro.qmd", 0);
+      const rRootMethods = makeRegionId("paper.qmd", 0);
+      const rClimate = makeRegionId("sections/_methods-climate.qmd", 0);
+      const rTrans = makeRegionId("sections/_methods-transmission.qmd", 0);
+      const rDisc = makeRegionId("sections/_discussion.qmd", 0);
+
+      // Exact Pandoc `--section-divs` output where each file's region-start is trapped
+      // at the bottom of the PREVIOUS <section>!
+      win.document.body.innerHTML = `
+        <main>
+          <!-- prozen:region-start file="sections/_exec.qmd" region="${rExec}" -->
+          <section id="sec-exec" class="level1">
+            <h1>Executive Summary</h1>
+            <p>Exec text.</p>
+            <section id="sec-exec-sub" class="level2">
+              <h2>Exec Sub</h2>
+              <p>Sub text.</p>
+              <!-- prozen:region-end file="sections/_exec.qmd" region="${rExec}" -->
+              <!-- prozen:region-start file="sections/_intro.qmd" region="${rIntro}" -->
+            </section>
+          </section>
+          <section id="sec-intro" class="level1">
+            <h1>Introduction</h1>
+            <p>Intro text.</p>
+            <!-- prozen:region-end file="sections/_intro.qmd" region="${rIntro}" -->
+            <!-- prozen:region-start file="paper.qmd" region="${rRootMethods}" -->
+          </section>
+          <section id="sec-methods" class="level1">
+            <h1>Methods</h1>
+            <!-- prozen:region-end file="paper.qmd" region="${rRootMethods}" -->
+            <!-- prozen:region-start file="sections/_methods-climate.qmd" region="${rClimate}" -->
+            <section id="sec-climate" class="level2">
+              <h2>Climate</h2>
+              <p>Climate text.</p>
+              <!-- prozen:region-end file="sections/_methods-climate.qmd" region="${rClimate}" -->
+              <!-- prozen:region-start file="sections/_methods-transmission.qmd" region="${rTrans}" -->
+            </section>
+            <section id="sec-trans" class="level2">
+              <h2>Transmission</h2>
+              <p>Trans text.</p>
+              <!-- prozen:region-end file="sections/_methods-transmission.qmd" region="${rTrans}" -->
+              <!-- prozen:region-start file="sections/_discussion.qmd" region="${rDisc}" -->
+            </section>
+          </section>
+          <section id="sec-discussion" class="level1">
+            <h1>Discussion</h1>
+            <p>Discussion text.</p>
+            <!-- prozen:region-end file="sections/_discussion.qmd" region="${rDisc}" -->
+          </section>
+        </main>
+      `;
+
+      const hydrated = hydrateDocument(win.document as unknown as Document);
+
+      // EVERY single included section (not just the first!) must be hydrated!
+      expect(hydrated.regionHosts.has(rExec)).toBe(true);
+      expect(hydrated.regionHosts.has(rIntro)).toBe(true);
+      expect(hydrated.regionHosts.has(rRootMethods)).toBe(true);
+      expect(hydrated.regionHosts.has(rClimate)).toBe(true);
+      expect(hydrated.regionHosts.has(rTrans)).toBe(true);
+      expect(hydrated.regionHosts.has(rDisc)).toBe(true);
+
+      // Morphing the 2nd, 4th, and 6th included files must update ONLY their own sections
+      expect(morphRegion(hydrated, "sections/_intro.qmd", rIntro, "<h1>Intro</h1><p>LIVE INTRO EDIT</p>")).toBe(true);
+      expect(morphRegion(hydrated, "sections/_methods-transmission.qmd", rTrans, "<h2>Transmission</h2><p>LIVE TRANS EDIT</p>")).toBe(true);
+      expect(morphRegion(hydrated, "sections/_discussion.qmd", rDisc, "<h1>Discussion</h1><p>LIVE DISC EDIT</p>")).toBe(true);
+
+      const text = win.document.body.textContent ?? "";
+      expect(text).toContain("Exec text.");
+      expect(text).toContain("LIVE INTRO EDIT");
+      expect(text).toContain("Climate text.");
+      expect(text).toContain("LIVE TRANS EDIT");
+      expect(text).toContain("LIVE DISC EDIT");
+    } finally {
+      Object.assign(globalThis, prevGlobals);
+    }
+  });
 });

@@ -44,11 +44,8 @@ function collectAllComments(root: Node): Comment[] {
 }
 
 /**
- * If Pandoc `--section-divs` placed `endComment` inside a `<section>` whose
- * ancestor is a sibling of `startComment`, hoist `endComment` right after that
- * `<section>` (when `endComment` is at the trailing boundary of that section)
- * so `startComment` and `endComment` share the same parent without swallowing
- * nested regions.
+ * True if there are no Element nodes or non-whitespace Text nodes after `node`
+ * within its current parent (other Comment nodes are ignored).
  */
 function isTrailingInParent(node: Node): boolean {
   let sib = node.nextSibling;
@@ -60,26 +57,88 @@ function isTrailingInParent(node: Node): boolean {
   return true;
 }
 
+/**
+ * Find the next sibling Element after `node`, skipping whitespace Text and Comment nodes.
+ * Returns null if a non-whitespace Text node comes first.
+ */
+function nextElementIgnoringWhitespaceAndComments(node: Node): Element | null {
+  let sib = node.nextSibling;
+  while (sib) {
+    if (sib.nodeType === 1) return sib as Element;
+    if (sib.nodeType === 3 && (sib.textContent ?? "").trim().length > 0) return null;
+    sib = sib.nextSibling;
+  }
+  return null;
+}
+
+/**
+ * Normalize Pandoc `--section-divs` comment placement across ALL region pairs
+ * before any DOM wrapping occurs.
+ *
+ * Pandoc wraps headings in `<section>` elements and places RawBlock HTML comments
+ * right before a heading into the *tail* of the previous `<section>`. That traps:
+ * - `region-end` of file N at the tail of section N, AND
+ * - `region-start` of file N+1 ALSO at the tail of section N!
+ *
+ * Normalizing in 3 passes puts every `(start, end)` pair in the exact same parent:
+ * 1. Hoist trailing `start` comments out of `<section>`s that don't contain their `end`.
+ * 2. Hoist trailing `end` comments out of `<section>`s that don't contain their `start`.
+ * 3. If a `start` sits right before a `<section>` that contains its `end` (e.g., an `# H1`
+ *    heading in the root file followed by `## H2` included files), descend `start` into
+ *    that `<section>` so it wraps only its own heading/prose without swallowing siblings.
+ */
+function normalizeSectionCommentPairs(
+  pairs: Array<{ start: Comment; end: Comment }>,
+): void {
+  // Pass 1: Hoist trailing start comments out of preceding <section>s
+  for (const { start, end } of pairs) {
+    while (
+      start.parentNode &&
+      start.parentNode.nodeType === 1 &&
+      (start.parentNode as Element).tagName === "SECTION" &&
+      !start.parentNode.contains(end) &&
+      isTrailingInParent(start)
+    ) {
+      const sec = start.parentNode;
+      if (!sec.parentNode) break;
+      sec.parentNode.insertBefore(start, sec.nextSibling);
+    }
+  }
+
+  // Pass 2: Hoist trailing end comments out of enclosing <section>s
+  for (const { start, end } of pairs) {
+    while (
+      end.parentNode &&
+      end.parentNode !== start.parentNode &&
+      end.parentNode.nodeType === 1 &&
+      (end.parentNode as Element).tagName === "SECTION" &&
+      !end.parentNode.contains(start) &&
+      isTrailingInParent(end)
+    ) {
+      const sec = end.parentNode;
+      if (!sec.parentNode) break;
+      sec.parentNode.insertBefore(end, sec.nextSibling);
+    }
+  }
+
+  // Pass 3: Descend start into a leading <section> when end lives inside that <section>
+  for (const { start, end } of pairs) {
+    while (start.parentNode && start.parentNode !== end.parentNode) {
+      const nextEl = nextElementIgnoringWhitespaceAndComments(start);
+      if (nextEl && nextEl.tagName === "SECTION" && nextEl.contains(end)) {
+        nextEl.insertBefore(start, nextEl.firstChild);
+      } else {
+        break;
+      }
+    }
+  }
+}
+
 function alignCommentSiblings(startComment: Comment, endComment: Comment): boolean {
   if (!startComment.parentNode || !endComment.parentNode) return false;
   if (startComment.parentNode === endComment.parentNode) return true;
-
-  // Case 1: endComment is at the trailing end of a <section> subtree that is a sibling of startComment
-  let cur: Node | null = endComment;
-  while (cur && cur.parentNode && cur.parentNode !== startComment.parentNode) {
-    if (!isTrailingInParent(cur)) return false;
-    const parentEl: Node = cur.parentNode;
-    if (parentEl.nodeType !== 1 || (parentEl as Element).tagName !== "SECTION") {
-      return false;
-    }
-    cur = parentEl;
-  }
-  if (cur && cur.parentNode === startComment.parentNode) {
-    cur.parentNode.insertBefore(endComment, cur.nextSibling);
-    return true;
-  }
-
-  return false;
+  normalizeSectionCommentPairs([{ start: startComment, end: endComment }]);
+  return startComment.parentNode === endComment.parentNode;
 }
 
 /**
@@ -142,6 +201,10 @@ export function hydrateDocument(doc: Document): HydratedState {
       }
     }
   }
+
+  // Normalize ALL region comment pairs across Pandoc `--section-divs` boundaries
+  // BEFORE wrapping any region so no start/end comment gets trapped inside a sibling host.
+  normalizeSectionCommentPairs(regionPairs);
 
   for (const pair of regionPairs) {
     const host = doc.createElement("div");
