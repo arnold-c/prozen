@@ -138,6 +138,15 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     expect(rootHtml).toContain("/__prozen/client.css");
     expect(rootHtml).toContain("/__prozen/katex/katex.min.css");
 
+    // Visiting `/<rootBase>.html` directly also serves the live injected Prozen runtime
+    // (never a raw uninjected static `.html` file from disk)
+    writeFileSync(join(paperDir, "paper.html"), "<!doctype html><html><body>RAW STATIC</body></html>");
+    const namedHtmlRes = await fetch(`${server.url}/paper.html`);
+    expect(namedHtmlRes.status).toBe(200);
+    const namedHtml = await namedHtmlRes.text();
+    expect(namedHtml).toContain("/__prozen/client.js");
+    expect(namedHtml).not.toContain("RAW STATIC");
+
     const jsRes = await fetch(`${server.url}/__prozen/client.js`);
     expect(jsRes.status).toBe(200);
     expect((await jsRes.text()).length).toBeGreaterThan(50_000);

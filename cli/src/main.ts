@@ -29,6 +29,7 @@ interface CliArgs {
   fullRender: boolean;
   renderCmd?: string;
   reuseHtmlPath?: string;
+  browserEdit: boolean;
   quartoBin: string;
   extraQuartoArgs: string[];
 }
@@ -50,6 +51,7 @@ Options:
       --cache-loc <loc>      Where to keep Pass-1 rendered _files/: tmp (default) or adjacent
       --no-cache             Disable persistent on-disk Pass-1 caching
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
+      --no-edit              Disable in-browser prose editing (read-only preview for external editors)
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render
   -v, --version              Show version
@@ -70,6 +72,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let renderCmd: string | undefined;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
+  let browserEdit = true;
   let quartoBin = "quarto";
   const extraQuartoArgs: string[] = [];
 
@@ -144,6 +147,10 @@ export function parseCliArgs(argv: string[]): CliArgs {
       }
       continue;
     }
+    if (arg === "--no-edit" || arg === "--read-only") {
+      browserEdit = false;
+      continue;
+    }
     if (arg === "--quarto-bin") {
       const next = argv[++i];
       if (!next) throw new Error("Missing value for --quarto-bin");
@@ -194,6 +201,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     fullRender,
     renderCmd,
     reuseHtmlPath,
+    browserEdit,
     quartoBin,
     extraQuartoArgs,
   };
@@ -266,12 +274,13 @@ async function main(): Promise<void> {
   activeCleanupPaths = pass1.cleanupPaths;
 
   const manifest = extractManifest(pass1.shadow, pass1.htmlContent, pass1.sidecar);
-  const initialPatches = pass1.fromCache
-    ? findModifiedQmdFilesSince(pass1.shadow.watchedQmdFiles, pass1.renderedAtMs).map((m) => ({
-        file: toPosixRel(pass1.shadow.docDir, m.absPath),
-        content: m.content,
-      }))
-    : [];
+  const initialPatches =
+    pass1.fromCache || Boolean(args.reuseHtmlPath)
+      ? findModifiedQmdFilesSince(pass1.shadow.watchedQmdFiles, pass1.renderedAtMs).map((m) => ({
+          file: toPosixRel(pass1.shadow.docDir, m.absPath),
+          content: m.content,
+        }))
+      : [];
 
   console.log(
     (pass1.fromCache
@@ -295,6 +304,7 @@ async function main(): Promise<void> {
       watchedFiles: pass1.shadow.watchedFiles,
       watchedQmdFiles: pass1.shadow.watchedQmdFiles,
       watchedBibFiles: pass1.shadow.watchedBibFiles,
+      browserEdit: args.browserEdit,
       assets: getBundledAssets(),
       onLog: (msg) => console.error(`[prozen] ${msg}`),
       onFullRender: async () => {
@@ -375,7 +385,10 @@ async function main(): Promise<void> {
     startedAt: new Date().toISOString(),
   });
 
-  console.log(`[prozen] Live preview ready at ${server.url}`);
+  console.log(
+    `[prozen] Live preview ready at ${server.url}` +
+      (args.browserEdit ? " (in-browser CRDT editing enabled; use --no-edit for preview-only)" : " (preview-only mode)"),
+  );
   console.log(`[prozen] Watching ${pass1.shadow.watchedFiles.length} file(s). Press Ctrl+C to stop.`);
 
   if (args.openBrowser) {

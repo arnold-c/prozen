@@ -9,6 +9,16 @@
     "./protocol": "./src/protocol.ts",
     "./scanner": "./src/scanner.ts",
     "./sha256": "./src/sha256.ts",
-    "./bibtex": "./src/bibtex.ts"
+    "./bibtex": "./src/bibtex.ts",
+    "./crdt": "./src/crdt.ts"
+  },
+  "dependencies": {
+    "fast-diff": "^1.3.0",
+    "lib0": "^0.2.120",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
+  },
+  "devDependencies": {
+    "@types/fast-diff": "^1.1.0"
   }
 }

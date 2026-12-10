@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
-import { extname, resolve, sep } from "node:path";
+import { basename, extname, resolve, sep } from "node:path";
 import type { ServerWebSocket } from "bun";
 import {
   type ClientToServerMessage,
   type PreviewManifest,
   type ServerToClientMessage,
 } from "@prozen/shared";
+import { CrdtDocumentStore } from "./crdt-store.ts";
 import { canonicalPath } from "./lockfile.ts";
 import { loadBibCitations } from "./manifest.ts";
 import { toPosixRel } from "./quarto.ts";
@@ -46,6 +47,10 @@ export interface DevServerOptions {
   /** Optional real full Quarto render (writes real output HTML / runs --render-cmd) */
   onFullRender?: () => Promise<{ durationMs: number }>;
   enableWatcher?: boolean;
+  /** Enable in-browser CRDT prose editing (default: true) */
+  browserEdit?: boolean;
+  /** Debounce (ms) for flushing browser CRDT edits to disk (default: 250) */
+  diskWriteDebounceMs?: number;
   onLog?: (msg: string) => void;
 }
 
@@ -53,6 +58,17 @@ interface WsData {
   id: number;
   role: "browser" | "editor" | "unknown";
   editorName?: string;
+  crdt: boolean;
+}
+
+interface SsePeer {
+  id: number;
+  sendEvent: (event: string, data: string) => void;
+  close: () => void;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -149,7 +165,10 @@ export function injectClientRuntime(
 export class ProzenServer {
   private server: ReturnType<typeof Bun.serve<WsData>>;
   private watcher: ProjectWatcher | null = null;
+  private crdt: CrdtDocumentStore;
+  private browserEdit: boolean;
   private clients = new Set<ServerWebSocket<WsData>>();
+  private ssePeers = new Map<number, SsePeer>();
   private nextClientId = 1;
 
   private htmlContent: string;
@@ -178,6 +197,7 @@ export class ProzenServer {
     this.onResync = options.onResync;
     this.onFullRender = options.onFullRender;
     this.onLog = options.onLog ?? (() => {});
+    this.browserEdit = options.browserEdit !== false;
 
     for (const p of options.initialPatches ?? []) {
       this.initialPatches.set(p.file, p.content);
@@ -185,18 +205,51 @@ export class ProzenServer {
 
     this.rebuildWatchedQmdMap(options.watchedQmdFiles);
 
+    this.crdt = new CrdtDocumentStore({
+      docDir: this.manifest.docDir,
+      allowBrowserWrite: this.browserEdit,
+      diskWriteDebounceMs: options.diskWriteDebounceMs,
+      onBeforeDiskWrite: (absPath, _relFile, content) => {
+        this.watcher?.recordExternalContent(absPath, content);
+      },
+      onBroadcastBinary: (frame, excludeSender) => {
+        this.broadcastBinaryToCrdtBrowsers(frame, excludeSender);
+      },
+      onFileMutatedByBrowser: (relFile, content) => {
+        this.initialPatches.set(relFile, content);
+        // Keep any legacy non-CRDT browser tabs in sync as well
+        this.broadcastToBrowsers(
+          {
+            type: "patch_file",
+            file: relFile,
+            content,
+            source: "editor",
+          },
+          (ws) => !ws.data.crdt,
+          false,
+        );
+      },
+      onLog: this.onLog,
+    });
+    this.crdt.loadWatchedFiles(this.manifest.docDir, options.watchedQmdFiles, false);
+
     if (options.enableWatcher !== false) {
       this.watcher = new ProjectWatcher({
         onQmdChange: (absPath, content) => {
           const rel = this.resolveToRelFile(absPath);
           if (!rel) return;
           this.initialPatches.set(rel, content);
-          this.broadcastToBrowsers({
-            type: "patch_file",
-            file: rel,
-            content,
-            source: "watcher",
-          });
+          this.crdt.applyExternalContent(rel, content, "disk");
+          this.broadcastToBrowsers(
+            {
+              type: "patch_file",
+              file: rel,
+              content,
+              source: "watcher",
+            },
+            (ws) => !ws.data.crdt,
+            false,
+          );
         },
         onCssChange: (absPath) => {
           const rel = toPosixRel(this.manifest.docDir, absPath);
@@ -237,6 +290,7 @@ export class ProzenServer {
         close(ws) {
           const wasEditor = ws.data.role === "editor";
           self.clients.delete(ws);
+          self.crdt.handleClientDisconnect(ws);
           if (wasEditor) {
             self.broadcastToBrowsers({
               type: "editor_status",
@@ -258,6 +312,14 @@ export class ProzenServer {
 
   public get currentManifest(): PreviewManifest {
     return this.manifest;
+  }
+
+  public get crdtStore(): CrdtDocumentStore {
+    return this.crdt;
+  }
+
+  public flushPendingWrites(): void {
+    this.crdt.flushPendingWrites();
   }
 
   private rebuildWatchedQmdMap(watchedQmdFiles: string[]): void {
@@ -298,7 +360,7 @@ export class ProzenServer {
   }
 
   private getConnectedBrowsersCount(): number {
-    let count = 0;
+    let count = this.ssePeers.size;
     for (const ws of this.clients) {
       if (ws.data.role === "browser") count++;
     }
@@ -313,10 +375,45 @@ export class ProzenServer {
     }
   }
 
-  private broadcastToBrowsers(msg: ServerToClientMessage): void {
+  private sendBinary(ws: ServerWebSocket<WsData>, frame: Uint8Array): void {
+    try {
+      ws.send(frame);
+    } catch {
+      // Socket closed
+    }
+  }
+
+  private broadcastBinaryToCrdtBrowsers(
+    frame: Uint8Array,
+    exclude?: unknown,
+  ): void {
+    for (const ws of this.clients) {
+      if (ws.data.role === "browser" && ws.data.crdt && ws !== exclude) {
+        try {
+          ws.send(frame);
+        } catch {
+          // Ignore broken sockets
+        }
+      }
+    }
+    if (this.ssePeers.size > 0) {
+      const b64 = bytesToBase64(frame);
+      for (const peer of this.ssePeers.values()) {
+        if (peer !== exclude) {
+          peer.sendEvent("bin", b64);
+        }
+      }
+    }
+  }
+
+  private broadcastToBrowsers(
+    msg: ServerToClientMessage,
+    filter?: (ws: ServerWebSocket<WsData>) => boolean,
+    includeSse = true,
+  ): void {
     const payload = JSON.stringify(msg);
     for (const ws of this.clients) {
-      if (ws.data.role === "browser") {
+      if (ws.data.role === "browser" && (!filter || filter(ws))) {
         try {
           ws.send(payload);
         } catch {
@@ -324,13 +421,27 @@ export class ProzenServer {
         }
       }
     }
+    if (includeSse && this.ssePeers.size > 0) {
+      for (const peer of this.ssePeers.values()) {
+        peer.sendEvent("json", payload);
+      }
+    }
   }
 
   private handleWsMessage(ws: ServerWebSocket<WsData>, rawMessage: string | Buffer): void {
+    // Binary frames carry Yjs CRDT sync & awareness updates
+    if (typeof rawMessage !== "string") {
+      const bytes =
+        rawMessage instanceof Uint8Array
+          ? new Uint8Array(rawMessage.buffer, rawMessage.byteOffset, rawMessage.byteLength)
+          : new Uint8Array(rawMessage);
+      this.crdt.handleBinaryMessage(ws, bytes, (frame) => this.sendBinary(ws, frame));
+      return;
+    }
+
     let msg: ClientToServerMessage;
     try {
-      const text = typeof rawMessage === "string" ? rawMessage : rawMessage.toString("utf8");
-      msg = JSON.parse(text) as ClientToServerMessage;
+      msg = JSON.parse(rawMessage) as ClientToServerMessage;
     } catch {
       return;
     }
@@ -339,6 +450,7 @@ export class ProzenServer {
       case "hello": {
         ws.data.role = msg.role;
         ws.data.editorName = msg.editor;
+        ws.data.crdt = msg.role === "browser" && Boolean(msg.crdt);
         if (msg.role === "browser") {
           this.sendJson(ws, {
             type: "connected",
@@ -346,14 +458,21 @@ export class ProzenServer {
             syncing: this.syncing,
             rendering: this.rendering,
             editors: this.getConnectedEditors(),
+            browserEdit: this.browserEdit,
+            crdt: true,
+            staleFiles: Array.from(this.initialPatches.keys()),
           });
-          for (const [file, content] of this.initialPatches.entries()) {
-            this.sendJson(ws, {
-              type: "patch_file",
-              file,
-              content,
-              source: "watcher",
-            });
+          if (ws.data.crdt) {
+            this.crdt.handleClientConnect(ws, (frame) => this.sendBinary(ws, frame));
+          } else {
+            for (const [file, content] of this.initialPatches.entries()) {
+              this.sendJson(ws, {
+                type: "patch_file",
+                file,
+                content,
+                source: "watcher",
+              });
+            }
           }
         } else if (msg.role === "editor") {
           this.broadcastToBrowsers({
@@ -392,14 +511,29 @@ export class ProzenServer {
     const abs = resolve(this.manifest.docDir, rel);
     this.watcher?.recordExternalContent(abs, content);
     this.initialPatches.set(rel, content);
+    this.crdt.applyExternalContent(rel, content, "editor");
 
-    this.broadcastToBrowsers({
-      type: "patch_file",
-      file: rel,
-      content,
-      cursorLine,
-      source: "editor",
-    });
+    // Legacy non-CRDT browsers receive full patch_file
+    this.broadcastToBrowsers(
+      {
+        type: "patch_file",
+        file: rel,
+        content,
+        cursorLine,
+        source: "editor",
+      },
+      (ws) => !ws.data.crdt,
+      false,
+    );
+
+    // CRDT browsers already received the minimal Yjs diff; still forward cursor scroll sync
+    if (typeof cursorLine === "number") {
+      this.broadcastToBrowsers(
+        { type: "scroll_to", file: rel, line: cursorLine },
+        (ws) => ws.data.crdt,
+        true,
+      );
+    }
     return true;
   }
 
@@ -418,6 +552,7 @@ export class ProzenServer {
       return;
     }
 
+    this.crdt.flushPendingWrites();
     this.rendering = true;
     this.broadcastToBrowsers({ type: "render_started" });
 
@@ -442,6 +577,7 @@ export class ProzenServer {
       return;
     }
 
+    this.crdt.flushPendingWrites();
     this.syncing = true;
     this.pendingResync = false;
     this.broadcastToBrowsers({ type: "sync_started" });
@@ -455,6 +591,7 @@ export class ProzenServer {
       this.watchedBibFiles = out.watchedBibFiles;
       this.initialPatches.clear();
       this.rebuildWatchedQmdMap(out.watchedQmdFiles);
+      this.crdt.loadWatchedFiles(this.manifest.docDir, out.watchedQmdFiles, true);
       this.watcher?.setWatchedFiles(out.watchedFiles);
       this.broadcastToBrowsers({ type: "sync_complete", manifest: this.manifest });
     } catch (err) {
@@ -480,10 +617,134 @@ export class ProzenServer {
     // WebSocket upgrade
     if (pathname === "/__prozen/ws") {
       const upgraded = server.upgrade(req, {
-        data: { id: this.nextClientId++, role: "unknown" },
+        data: { id: this.nextClientId++, role: "unknown", crdt: false },
       });
       if (upgraded) return undefined;
+      this.onLog(
+        `WebSocket upgrade rejected (upgrade=${req.headers.get("upgrade") ?? "none"}, connection=${req.headers.get("connection") ?? "none"}) — client will fall back to SSE`,
+      );
       return new Response("WebSocket upgrade failed", { status: 400 });
+    }
+
+    // HTTP/2-safe Server-Sent Events fallback for proxies that cannot upgrade WebSockets (e.g. Tailscale Serve HTTP/2 RFC 8441)
+    if (pathname === "/__prozen/events" && req.method === "GET") {
+      server.timeout(req, 0);
+      const peerId = this.nextClientId++;
+      const textEncoder = new TextEncoder();
+      let closed = false;
+      let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+      let peerRef: SsePeer | null = null;
+
+      const stream = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            if (keepaliveTimer) {
+              clearInterval(keepaliveTimer);
+              keepaliveTimer = null;
+            }
+            this.ssePeers.delete(peerId);
+            if (peerRef) {
+              this.crdt.handleClientDisconnect(peerRef);
+            }
+            try {
+              controller.close();
+            } catch {
+              // Already closed
+            }
+          };
+
+          const sendRaw = (chunk: string) => {
+            if (closed) return;
+            try {
+              controller.enqueue(textEncoder.encode(chunk));
+            } catch {
+              cleanup();
+            }
+          };
+
+          const peer: SsePeer = {
+            id: peerId,
+            sendEvent: (event, data) => {
+              sendRaw(`event: ${event}\ndata: ${data}\n\n`);
+            },
+            close: cleanup,
+          };
+          peerRef = peer;
+          this.ssePeers.set(peerId, peer);
+
+          req.signal.addEventListener("abort", cleanup, { once: true });
+
+          keepaliveTimer = setInterval(() => {
+            sendRaw(": keepalive\n\n");
+          }, 25_000);
+
+          // 1. Deliver session client ID for POST /__prozen/sync replies
+          peer.sendEvent("session", JSON.stringify({ clientId: peerId }));
+
+          // 2. Deliver initial `connected` payload (matching WS hello handshake)
+          const connectedMsg: ServerToClientMessage = {
+            type: "connected",
+            manifest: this.manifest,
+            syncing: this.syncing,
+            rendering: this.rendering,
+            editors: this.getConnectedEditors(),
+            browserEdit: this.browserEdit,
+            crdt: true,
+            staleFiles: Array.from(this.initialPatches.keys()),
+          };
+          peer.sendEvent("json", JSON.stringify(connectedMsg));
+
+          // 3. Initiate Yjs CRDT + Awareness sync over SSE
+          this.crdt.handleClientConnect(peer, (frame) => {
+            peer.sendEvent("bin", bytesToBase64(frame));
+          });
+        },
+        cancel: () => {
+          peerRef?.close();
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          "X-Accel-Buffering": "no",
+        },
+      });
+    }
+
+    // Companion POST endpoint for SSE clients sending binary Yjs updates / awareness / JSON commands
+    if (pathname === "/__prozen/sync" && req.method === "POST") {
+      const idParam = url.searchParams.get("clientId");
+      const peerId = idParam ? Number(idParam) : NaN;
+      const peer = Number.isFinite(peerId) ? this.ssePeers.get(peerId) : undefined;
+      if (!peer) {
+        return Response.json({ error: "Unknown SSE client" }, { status: 410 });
+      }
+
+      const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("application/json")) {
+        try {
+          const msg = (await req.json()) as ClientToServerMessage;
+          if (msg.type === "resync_request") {
+            void this.triggerResync();
+          } else if (msg.type === "render_request") {
+            void this.triggerFullRender();
+          }
+          return Response.json({ ok: true });
+        } catch {
+          return Response.json({ error: "Invalid JSON" }, { status: 400 });
+        }
+      }
+
+      const buf = await req.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      this.crdt.handleBinaryMessage(peer, bytes, (frame) => {
+        peer.sendEvent("bin", bytesToBase64(frame));
+      });
+      return new Response(null, { status: 204 });
     }
 
     // Internal Prozen assets & manifest
@@ -560,6 +821,8 @@ export class ProzenServer {
         watchedFiles: this.manifest.watchedFiles,
         connectedBrowsers: this.getConnectedBrowsersCount(),
         connectedEditors: this.getConnectedEditors(),
+        browserEdit: this.browserEdit,
+        crdt: true,
       });
     }
 
@@ -601,8 +864,11 @@ export class ProzenServer {
       return Response.json({ ok: true, rendering: true });
     }
 
-    // Root HTML document with injected live runtime and rewritten `../` asset URLs
-    if (pathname === "/" || pathname === "/index.html") {
+    // Root HTML document with injected live runtime and rewritten `../` asset URLs.
+    // Also intercept `/<rootBase>.html` (e.g. `/paper.html`) so visiting the rendered
+    // HTML filename directly still loads the live Prozen session instead of a raw static file.
+    const rootHtmlPath = `/${basename(this.manifest.rootFile, extname(this.manifest.rootFile))}.html`;
+    if (pathname === "/" || pathname === "/index.html" || pathname === rootHtmlPath) {
       return new Response(
         injectClientRuntime(this.htmlContent, this.manifest.docDir, this.serveRoot),
         {
@@ -663,6 +929,11 @@ export class ProzenServer {
   }
 
   public close(): void {
+    for (const peer of Array.from(this.ssePeers.values())) {
+      peer.close();
+    }
+    this.ssePeers.clear();
+    this.crdt.close();
     this.watcher?.close();
     this.server.stop(true);
   }

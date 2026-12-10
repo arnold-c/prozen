@@ -5,7 +5,7 @@ Fast, keystroke-level (~10–30 ms) live prose previewer for Quarto HTML documen
 ## How It Works ("Pass 1 + Hydrated Live DOM")
 
 1. **Pass 1 (Initial Render / On-Demand Re-sync):** `prozen` expands `{{< include >}}` directives into a temporary shadow `.qmd`, wraps prose regions, visible executable cells, and inline code expressions with lightweight markers, and runs `quarto render` (`embed-resources: false`) with a bundled Lua filter. It scrapes the rendered HTML + `.bib` files into `preview-manifest.json`.
-2. **Pass 2+ (Live Typing Loop):** A local Bun HTTP + WebSocket server serves the Pass-1 HTML with an injected browser runtime (`markdown-it` + KaTeX + `idiomorph`). As you type in Neovim, Positron/VS Code, or save in Zed, only the edited `.qmd` file is re-compiled in the browser (~5–15 ms) and surgically DOM-morphed **without detaching or resetting live figure/plot/table DOM nodes**.
+2. **Pass 2+ (Live Interactive Editing & Preview Loop):** A local Bun HTTP + WebSocket server runs a shared **Yjs CRDT** document store across all watched `.qmd` files and serves the Pass-1 HTML with an injected browser runtime (`CodeMirror 6` + `Yjs` + `markdown-it` + KaTeX + `idiomorph`). By default, click any rendered prose block directly in the browser to edit its raw Markdown (either in a **Split** view with the Markdown block above the live-rendered block, or **MD only**, toggleable per user via the status pill's settings button) while executable code cells remain frozen and untouched. Edits persist automatically to disk and also merge cleanly with live external edits from Neovim, Positron/VS Code, or Zed (~5–15 ms DOM morphing **without detaching or resetting live figure/plot/table DOM nodes**).
 
 ## Requirements
 
@@ -45,6 +45,7 @@ Options:
       --cache-loc <loc>      Where to keep Pass-1 rendered _files/: tmp (default) or adjacent
       --no-cache             Disable persistent on-disk Pass-1 caching
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
+      --no-edit              Disable in-browser prose editing (read-only preview for external editors)
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render
 ```

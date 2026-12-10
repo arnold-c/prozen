@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import YAML from "yaml";
@@ -714,6 +714,12 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
     if (!existsSync(resolvedHtml)) {
       throw new Error(`--reuse-html file not found: ${resolvedHtml}`);
     }
+    let htmlMtimeMs = Date.now();
+    try {
+      htmlMtimeMs = statSync(resolvedHtml).mtimeMs;
+    } catch {
+      // Fallback to now
+    }
     return {
       shadow,
       htmlPath: resolvedHtml,
@@ -721,7 +727,7 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
       sidecar: null,
       cacheDir: null,
       fromCache: false,
-      renderedAtMs: Date.now(),
+      renderedAtMs: htmlMtimeMs,
       cleanupPaths: [],
       durationMs: Math.round(performance.now() - started),
     };

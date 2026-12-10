@@ -15,9 +15,60 @@ export const MARKERS = {
   cellSlotClass: "prozen-cell-slot",
   cellIdAttr: "data-prozen-cell-id",
   lineAttr: "data-prozen-line",
+  lineEndAttr: "data-prozen-line-end",
   fileAttr: "data-prozen-file",
   regionAttr: "data-prozen-region",
+  editableAttr: "data-prozen-editable",
+  editingTargetAttr: "data-prozen-editing-target",
+  editorSlotId: "prozen-active-editor-slot",
 } as const;
+
+/** Binary WebSocket frame prefixes for Yjs CRDT transport over `/__prozen/ws`. */
+export const CRDT_MSG_SYNC = 0 as const;
+export const CRDT_MSG_AWARENESS = 1 as const;
+
+/** Per-user display layout while editing a prose block in the browser. */
+export type EditLayoutMode = "split" | "source";
+
+export interface ProzenUserIdentity {
+  name: string;
+  color: string;
+}
+
+/**
+ * Presence metadata stored per connected user in Yjs Awareness.
+ * Relative positions are encoded as `number[]` for JSON compatibility.
+ */
+export interface ProzenAwarenessEditing {
+  file: string;
+  startLine: number;
+  endLine: number;
+  startRel?: number[];
+  endRel?: number[];
+  anchorRel?: number[];
+  headRel?: number[];
+}
+
+export interface ProzenAwarenessState {
+  user?: ProzenUserIdentity;
+  editing?: ProzenAwarenessEditing | null;
+}
+
+/**
+ * Reserved CRDT schema contract for future Hypothes.is-style anchored comments
+ * stored inside the shared session Y.Doc (`comments` Y.Array).
+ */
+export interface ProzenCommentAnchor {
+  id: string;
+  file: string;
+  startRel: Uint8Array;
+  endRel: Uint8Array;
+  exactQuote: string;
+  author: ProzenUserIdentity;
+  createdAt: string;
+  body: string;
+  resolved?: boolean;
+}
 
 export interface RegionInfo {
   regionId: string;
@@ -113,7 +164,7 @@ export interface SessionsLockfile {
 // --- WebSocket Messages ---
 
 export type ClientToServerMessage =
-  | { type: "hello"; role: "editor" | "browser"; editor?: string }
+  | { type: "hello"; role: "editor" | "browser"; editor?: string; crdt?: boolean }
   | { type: "buffer_update"; file: string; content: string; cursorLine?: number }
   | { type: "cursor_move"; file: string; line: number }
   | { type: "resync_request" }
@@ -126,6 +177,9 @@ export type ServerToClientMessage =
       syncing: boolean;
       rendering?: boolean;
       editors: string[];
+      browserEdit?: boolean;
+      crdt?: boolean;
+      staleFiles?: string[];
     }
   | { type: "patch_file"; file: string; content: string; cursorLine?: number; source: "editor" | "watcher" }
   | { type: "scroll_to"; file: string; line: number }

@@ -17,17 +17,42 @@ import {
   shortHash,
 } from "@prozen/shared";
 
+export interface ActiveEditRange {
+  file: string;
+  /** 1-based inclusive start line */
+  startLine: number;
+  /** 1-based exclusive end line */
+  endLine: number;
+  /** True when the edited slice is temporarily empty (e.g. select-all + Backspace) */
+  isEmpty?: boolean;
+}
+
+export interface EditableBlockMap {
+  /** Normalized block tag: "h1".."h6" | "p" | "ul" | "ol" | "blockquote" | "table" | "math" | "pre" */
+  tag: string;
+  /** 1-based inclusive start line */
+  startLine: number;
+  /** 1-based exclusive end line */
+  endLine: number;
+  /** Plain text preview for Pass-1 DOM alignment */
+  text: string;
+}
+
 export interface RenderContext {
   manifest: PreviewManifest;
   file: string;
   /** 1-based starting line of this chunk in `file` */
   lineOffset: number;
+  /** Optional 1-based inclusive ending line of this chunk in `file` */
+  lineEnd?: number;
   /** Shared across chunks of the same file */
   cellOccurrences: Map<string, number>;
   /** Shared across chunks of the same file for deterministic inline DOM IDs */
   inlineOccurrences?: Map<string, number>;
   /** Known live cell IDs for this file */
   liveCellIds: Set<string>;
+  /** Active in-browser block edit, if any */
+  activeEdit?: ActiveEditRange | null;
   unsyncedCount: number;
   unsyncedReasons?: string[];
 }
@@ -341,8 +366,7 @@ function quartoMathPlugin(md: MarkdownIt): void {
       }
     }
 
-    const lineAttr = token.attrGet(MARKERS.lineAttr);
-    const lineHtml = lineAttr ? ` ${MARKERS.lineAttr}="${escapeHtml(lineAttr)}"` : "";
+    const attrsHtml = renderProzenAttrs(token);
     const rendered = katex.renderToString(tex, {
       displayMode: true,
       throwOnError: false,
@@ -350,9 +374,9 @@ function quartoMathPlugin(md: MarkdownIt): void {
     });
 
     if (eqLabel) {
-      return `<span id="${escapeHtml(eqLabel)}" class="math display"${lineHtml}>${rendered}</span>\n`;
+      return `<span id="${escapeHtml(eqLabel)}" class="math display"${attrsHtml}>${rendered}</span>\n`;
     }
-    return `<span class="math display"${lineHtml}>${rendered}</span>\n`;
+    return `<span class="math display"${attrsHtml}>${rendered}</span>\n`;
   };
 
   md.renderer.rules.math_inline = (tokens, idx) => {
@@ -542,6 +566,10 @@ function pandocTableCaptionPlugin(md: MarkdownIt): void {
           tableOpenIdx--;
         }
         if (tableOpenIdx >= 0) {
+          const capEnd = tokens[i + 1]!.map?.[1];
+          if (capEnd !== undefined && tokens[tableOpenIdx]!.map) {
+            tokens[tableOpenIdx]!.map = [tokens[tableOpenIdx]!.map![0], capEnd];
+          }
           if (tblId) {
             tokens[tableOpenIdx]!.attrSet("id", tblId);
           }
@@ -561,20 +589,213 @@ function pandocTableCaptionPlugin(md: MarkdownIt): void {
   });
 }
 
+const EDITABLE_BLOCK_OPEN_TYPES = new Set([
+  "heading_open",
+  "paragraph_open",
+  "bullet_list_open",
+  "ordered_list_open",
+  "blockquote_open",
+  "table_open",
+]);
+
+const NON_DIV_CONTAINER_OPEN = new Set([
+  "bullet_list_open",
+  "ordered_list_open",
+  "blockquote_open",
+  "footnote_block_open",
+]);
+
+const NON_DIV_CONTAINER_CLOSE = new Set([
+  "bullet_list_close",
+  "ordered_list_close",
+  "blockquote_close",
+  "footnote_block_close",
+]);
+
+function renderProzenAttrs(token: { attrGet: (name: string) => string | null }): string {
+  const names = [
+    MARKERS.lineAttr,
+    MARKERS.lineEndAttr,
+    MARKERS.fileAttr,
+    MARKERS.editableAttr,
+    MARKERS.editingTargetAttr,
+  ];
+  let out = "";
+  for (const name of names) {
+    const val = token.attrGet(name);
+    if (val !== null) {
+      out += ` ${name}="${escapeHtml(val)}"`;
+    }
+  }
+  return out;
+}
+
 /**
- * Annotate top-level block elements with `data-prozen-line` for accurate scroll sync.
+ * Annotate block elements with `data-prozen-line`, `data-prozen-line-end`,
+ * and (for editable prose blocks outside executable cells/lists/quotes)
+ * `data-prozen-editable="true"` + `data-prozen-file`.
  */
 function sourceLineMappingPlugin(md: MarkdownIt): void {
   md.core.ruler.push("prozen_line_map", (state) => {
     const env = state.env as RenderContext | undefined;
     const offset = env?.lineOffset ?? 1;
+    let nonDivDepth = 0;
+
     for (const token of state.tokens) {
+      if (NON_DIV_CONTAINER_CLOSE.has(token.type)) {
+        nonDivDepth = Math.max(0, nonDivDepth - 1);
+        continue;
+      }
+
+      const isTopInDiv = nonDivDepth === 0;
+
       if (token.map && token.nesting >= 0 && token.type !== "inline") {
-        const line = offset + token.map[0]!;
-        token.attrSet(MARKERS.lineAttr, String(line));
+        const startLine = offset + token.map[0]!;
+        const endLine = offset + token.map[1]!;
+        token.attrSet(MARKERS.lineAttr, String(startLine));
+        token.attrSet(MARKERS.lineEndAttr, String(endLine));
+
+        if (isTopInDiv) {
+          const isEditableFence =
+            token.type === "fence" &&
+            !token.meta?.quartoLang &&
+            !token.meta?.rawHtmlBlock &&
+            !parseExecutableFenceLang(token.info);
+
+          if (
+            EDITABLE_BLOCK_OPEN_TYPES.has(token.type) ||
+            token.type === "math_block" ||
+            isEditableFence
+          ) {
+            token.attrSet(MARKERS.editableAttr, "true");
+            if (env?.file) {
+              token.attrSet(MARKERS.fileAttr, env.file);
+            }
+          }
+        }
+      }
+
+      if (NON_DIV_CONTAINER_OPEN.has(token.type)) {
+        nonDivDepth++;
       }
     }
   });
+}
+
+/**
+ * Insert `#prozen-active-editor-slot` immediately before the actively edited prose block(s)
+ * and mark every rendered block overlapping `[activeEdit.startLine, activeEdit.endLine)`
+ * with `data-prozen-editing-target="true"`.
+ *
+ * Works both at top level and inside nested Pandoc/Quarto fenced divs (e.g. callouts,
+ * figure captions) and keeps the editor slot mounted even when the edited block is
+ * temporarily cleared to empty text.
+ */
+function activeEditorSlotPlugin(md: MarkdownIt): void {
+  md.core.ruler.push("prozen_active_editor_slot", (state) => {
+    const env = state.env as RenderContext | undefined;
+    const active = env?.activeEdit;
+    if (!active || !env || active.file !== env.file) return;
+
+    const offset = env.lineOffset ?? 1;
+    const chunkLines = state.src.split("\n").length;
+    const chunkStart = offset;
+    const chunkEnd = env.lineEnd ?? offset + chunkLines - 1;
+
+    // Only inject the editor slot in the chunk owning `active.startLine`
+    if (active.startLine < chunkStart || active.startLine > chunkEnd) {
+      return;
+    }
+
+    const tokens = state.tokens;
+
+    // Determine the innermost `quarto_div_open..close` scope strictly enclosing `active.startLine`
+    interface DivScope {
+      openIdx: number;
+      closeIdx: number;
+      startLine: number;
+      endLine: number;
+    }
+    const openStack: Array<{ idx: number; startLine: number; endLine: number }> = [];
+    const divScopes: DivScope[] = [];
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.type === "quarto_div_open" && tok.map) {
+        openStack.push({
+          idx: i,
+          startLine: offset + tok.map[0]!,
+          endLine: offset + tok.map[1]!,
+        });
+      } else if (tok.type === "quarto_div_close" && openStack.length > 0) {
+        const open = openStack.pop()!;
+        divScopes.push({
+          openIdx: open.idx,
+          closeIdx: i,
+          startLine: open.startLine,
+          endLine: open.endLine,
+        });
+      }
+    }
+
+    // Pick the innermost fenced div whose interior strictly contains active.startLine
+    let scopeStartIdx = 0;
+    let scopeEndIdx = tokens.length;
+    let bestSpan = Infinity;
+    for (const sc of divScopes) {
+      if (active.startLine > sc.startLine && active.startLine < sc.endLine) {
+        const span = sc.endLine - sc.startLine;
+        if (span < bestSpan) {
+          bestSpan = span;
+          scopeStartIdx = sc.openIdx + 1;
+          scopeEndIdx = sc.closeIdx;
+        }
+      }
+    }
+
+    // Scan direct block-level tokens within `[scopeStartIdx, scopeEndIdx)`
+    let nestDepth = 0;
+    let insertIdx = -1;
+    const overlapIndices: number[] = [];
+
+    for (let i = scopeStartIdx; i < scopeEndIdx; i++) {
+      const tok = tokens[i]!;
+      if (nestDepth === 0 && tok.nesting >= 0 && tok.type !== "inline" && tok.map) {
+        const tStart = offset + tok.map[0]!;
+        const tEnd = offset + tok.map[1]!;
+
+        if (insertIdx === -1 && (tEnd > active.startLine || tStart >= active.startLine)) {
+          insertIdx = i;
+        }
+
+        if (!active.isEmpty && tStart < active.endLine && tEnd > active.startLine) {
+          overlapIndices.push(i);
+        }
+      }
+
+      if (tok.nesting > 0) {
+        nestDepth += tok.nesting;
+      } else if (tok.nesting < 0) {
+        nestDepth = Math.max(0, nestDepth + tok.nesting);
+      }
+    }
+
+    for (const idx of overlapIndices) {
+      tokens[idx]!.attrSet(MARKERS.editingTargetAttr, "true");
+    }
+
+    if (insertIdx === -1) {
+      insertIdx = scopeEndIdx;
+    }
+
+    const slotToken = new state.Token("prozen_editor_slot", "div", 0);
+    slotToken.block = true;
+    tokens.splice(insertIdx, 0, slotToken);
+  });
+
+  md.renderer.rules.prozen_editor_slot = () => {
+    return `<div id="${MARKERS.editorSlotId}" class="prozen-editor-slot"></div>\n`;
+  };
 }
 
 /**
@@ -659,6 +880,7 @@ export function createQuartoRenderer(): MarkdownIt {
   md.use(markdownItFootnote);
   md.use(pandocTableCaptionPlugin);
   md.use(sourceLineMappingPlugin);
+  md.use(activeEditorSlotPlugin);
 
   // Intercept executable fenced code blocks and raw `{=html}` blocks
   const defaultFence =
@@ -673,7 +895,12 @@ export function createQuartoRenderer(): MarkdownIt {
     const rawInfo = (token.meta?.quartoInfo as string | undefined) ?? token.info;
     const execLang = (token.meta?.quartoLang as string | undefined) ?? parseExecutableFenceLang(rawInfo);
     if (!execLang) {
-      return defaultFence(tokens, idx, options, env, self);
+      const rendered = defaultFence(tokens, idx, options, env, self);
+      const preAttrs = renderProzenAttrs(token);
+      if (preAttrs && rendered.startsWith("<pre>")) {
+        return `<pre${preAttrs}>` + rendered.slice(5);
+      }
+      return rendered;
     }
 
     const hidden = isCellHidden(rawInfo, token.content);
@@ -744,4 +971,59 @@ export function renderQuartoChunk(
     unsyncedCount: ctx.unsyncedCount - before,
     unsyncedReasons: reasons.slice(beforeLen),
   };
+}
+
+/**
+ * Parse a Quarto prose chunk (without full HTML stringification) and return the ordered
+ * list of editable prose block spans. Used to annotate untouched Pass-1 HTML blocks
+ * with exact `.qmd` line ranges so clicking any block opens its raw Markdown directly.
+ */
+export function extractEditableBlockMaps(
+  md: MarkdownIt,
+  markdownChunk: string,
+  lineOffset: number,
+  file = "",
+): EditableBlockMap[] {
+  const tokens = md.parse(markdownChunk, {
+    file,
+    lineOffset,
+  });
+  const blocks: EditableBlockMap[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok.attrGet(MARKERS.editableAttr) !== "true") continue;
+
+    const startLine = Number(tok.attrGet(MARKERS.lineAttr));
+    const endLine = Number(tok.attrGet(MARKERS.lineEndAttr));
+    if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) continue;
+
+    let tag = tok.tag;
+    let text = "";
+
+    if (tok.type === "math_block") {
+      tag = "math";
+      text = tok.content;
+    } else if (tok.type === "fence") {
+      tag = "pre";
+      text = tok.content;
+    } else if (tok.nesting > 0) {
+      // Collect inline text until the matching closing token
+      let depth = tok.nesting;
+      const parts: string[] = [];
+      for (let j = i + 1; j < tokens.length && depth > 0; j++) {
+        const inner = tokens[j]!;
+        if (inner.nesting > 0) depth += inner.nesting;
+        else if (inner.nesting < 0) depth += inner.nesting;
+        else if (inner.type === "inline" && inner.content) {
+          parts.push(inner.content);
+        }
+      }
+      text = parts.join(" ");
+    }
+
+    blocks.push({ tag, startLine, endLine, text });
+  }
+
+  return blocks;
 }

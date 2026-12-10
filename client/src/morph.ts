@@ -22,6 +22,13 @@ export interface HydratedState {
   cellCache: Map<string, Map<string, HTMLElement>>;
   /** file -> Map<inlineDomId, preserved live inline element (e.g. reactive OJS spans)> */
   inlineCache: Map<string, Map<string, HTMLElement>>;
+  /** Mounted inline Markdown block editor slot (preserved untouched across morphs) */
+  activeEditorSlot: HTMLElement | null;
+}
+
+export interface MorphOptions {
+  /** Invoked if the active editor slot had to be re-attached into a new parent after morph */
+  onEditorSlotRestored?: () => void;
 }
 
 const REGION_START_RE = new RegExp(
@@ -296,7 +303,7 @@ export function hydrateDocument(doc: Document): HydratedState {
     }
   }
 
-  return { regionHosts, cellCache, inlineCache };
+  return { regionHosts, cellCache, inlineCache, activeEditorSlot: null };
 }
 
 /**
@@ -308,6 +315,7 @@ export function morphRegion(
   file: string,
   regionId: string,
   compiledHtml: string,
+  options?: MorphOptions,
 ): boolean {
   const host = state.regionHosts.get(regionId);
   if (!host) return false;
@@ -343,6 +351,10 @@ export function morphRegion(
         if (oldNode.nodeType === 1 && newNode.nodeType === 1) {
           const oldEl = oldNode as Element;
           const newEl = newNode as Element;
+
+          if (oldEl.id === MARKERS.editorSlotId && newEl.id === MARKERS.editorSlotId) {
+            return false;
+          }
 
           if (
             oldEl.classList.contains("prozen-cell-wrapper") &&
@@ -410,6 +422,16 @@ export function morphRegion(
     const cached = fileInlines.get(el.id);
     if (cached && cached !== el && !cached.isConnected) {
       el.replaceWith(cached);
+    }
+  }
+
+  // Restore the live inline block editor slot if Idiomorph had to create a fresh placeholder
+  // (e.g. on initial editor open or when a concurrent edit changes enclosing containers).
+  if (state.activeEditorSlot) {
+    const slotPlaceholder = host.querySelector<HTMLElement>(`#${MARKERS.editorSlotId}`);
+    if (slotPlaceholder && slotPlaceholder !== state.activeEditorSlot) {
+      slotPlaceholder.replaceWith(state.activeEditorSlot);
+      options?.onEditorSlotRestored?.();
     }
   }
 
