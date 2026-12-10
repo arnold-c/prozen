@@ -15,6 +15,43 @@ import { makeCellDomId, makeInlineDomId } from "./renderer.ts";
  * are never detached or reset!
  */
 
+export interface Pass1HeadingMeta {
+  /** Heading tag level 1..6 */
+  level: number;
+  /** Clean Pass-1 heading text (excluding .header-section-number and .anchorjs-link) */
+  text: string;
+  /** Text of `<span class="header-section-number">`, if present (e.g. "2.1") */
+  sectionNumber?: string;
+  /** Original class attribute on the heading element (e.g. "anchored", "unnumbered") */
+  headingClass?: string;
+  /** Original `data-anchor-id` attribute on the heading element, if present */
+  anchorId?: string;
+}
+
+export interface Pass1SectionMeta {
+  /** Exact Pass-1 `<section id="...">` (e.g. "sec-introduction", "chimoio", "mcmc-diagnostics-2") */
+  id: string;
+  /** Heading level 1..6 */
+  level: number;
+  /** Full Pass-1 className on `<section>` (e.g. "level1 unnumbered", "level2") */
+  sectionClass: string;
+  /** Preserved heading presentation metadata for the section's direct heading */
+  heading: Pass1HeadingMeta | null;
+}
+
+export interface RegionSectionSnapshot {
+  /**
+   * When `host.parentElement` is an enclosing `<section class="levelN">` (from Pass-3
+   * comment normalization, e.g. `# Methods` followed by included `##` files), record its
+   * level/id/heading so morphing does not emit a duplicate nested `<section>`.
+   */
+  enclosingSectionLevel: number;
+  enclosingSectionId: string;
+  enclosingHeading: Pass1HeadingMeta | null;
+  /** Ordered list of all Pass-1 `<section>` elements originally inside this region host */
+  sections: Pass1SectionMeta[];
+}
+
 export interface HydratedState {
   /** regionId -> display:contents host element */
   regionHosts: Map<string, HTMLElement>;
@@ -22,6 +59,12 @@ export interface HydratedState {
   cellCache: Map<string, Map<string, HTMLElement>>;
   /** file -> Map<inlineDomId, preserved live inline element (e.g. reactive OJS spans)> */
   inlineCache: Map<string, Map<string, HTMLElement>>;
+  /** regionId -> Pass-1 `<section>` structure snapshot captured before any morph */
+  regionSections: Map<string, RegionSectionSnapshot>;
+  /** section id -> original Pass-1 `<section>` DOM element (restored if temporarily detached) */
+  sectionCache: Map<string, HTMLElement>;
+  /** True when the Pass-1 document uses Pandoc `--section-divs` `<section>` elements */
+  usesSectionDivs: boolean;
   /** Mounted inline Markdown block editor slot (preserved untouched across morphs) */
   activeEditorSlot: HTMLElement | null;
 }
@@ -179,6 +222,448 @@ function wrapBetweenComments(
   return true;
 }
 
+function getHeadingLevel(el: Element): number | null {
+  const m = el.tagName.match(/^H([1-6])$/);
+  return m ? Number(m[1]) : null;
+}
+
+function getSectionLevel(sec: Element): number {
+  const m = sec.className.match(/\blevel([1-6])\b/);
+  if (m) return Number(m[1]);
+  for (const child of Array.from(sec.children)) {
+    const lvl = getHeadingLevel(child);
+    if (lvl !== null) return lvl;
+  }
+  return 1;
+}
+
+function extractCleanHeadingText(heading: Element): string {
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      parts.push(node.textContent ?? "");
+      return;
+    }
+    if (node.nodeType === 1) {
+      const el = node as Element;
+      if (
+        el.classList.contains("header-section-number") ||
+        el.classList.contains("anchorjs-link")
+      ) {
+        return;
+      }
+      for (const child of Array.from(el.childNodes)) {
+        walk(child);
+      }
+    }
+  };
+  walk(heading);
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
+
+function extractHeadingMeta(heading: Element): Pass1HeadingMeta {
+  const level = getHeadingLevel(heading) ?? 1;
+  const numEl = heading.querySelector(".header-section-number");
+  const sectionNumber = numEl?.textContent?.trim() || undefined;
+  const headingClass = heading.getAttribute("class")?.trim() || undefined;
+  const anchorId = heading.getAttribute("data-anchor-id")?.trim() || undefined;
+  return {
+    level,
+    text: extractCleanHeadingText(heading),
+    sectionNumber,
+    headingClass,
+    anchorId,
+  };
+}
+
+/**
+ * Pandoc `auto_identifiers` slugification:
+ * lowercase, strip punctuation except `_`, `-`, `.`, convert spaces to `-`,
+ * strip leading non-letters, fallback to `"section"`.
+ */
+export function pandocAutoSlug(rawText: string): string {
+  const cleaned = rawText
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_.-]/gu, "")
+    .replace(/\s+/g, "-")
+    .replace(/^[^\p{L}]+/u, "");
+  return cleaned || "section";
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function allocateUniqueSlug(baseSlug: string, usedIds: Set<string>): string {
+  if (!usedIds.has(baseSlug)) {
+    usedIds.add(baseSlug);
+    return baseSlug;
+  }
+  let n = 1;
+  while (usedIds.has(`${baseSlug}-${n}`)) {
+    n++;
+  }
+  const candidate = `${baseSlug}-${n}`;
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function captureRegionSectionSnapshot(
+  host: HTMLElement,
+  sectionCache: Map<string, HTMLElement>,
+): RegionSectionSnapshot {
+  let enclosingSectionLevel = 0;
+  let enclosingSectionId = "";
+  let enclosingHeading: Pass1HeadingMeta | null = null;
+
+  const parent = host.parentElement;
+  if (parent && parent.tagName === "SECTION") {
+    enclosingSectionLevel = getSectionLevel(parent);
+    enclosingSectionId = parent.id || "";
+    if (enclosingSectionId) {
+      sectionCache.set(enclosingSectionId, parent);
+    }
+    for (const child of Array.from(host.children)) {
+      const lvl = getHeadingLevel(child);
+      if (lvl !== null && lvl <= enclosingSectionLevel) {
+        enclosingHeading = extractHeadingMeta(child);
+        break;
+      }
+    }
+  }
+
+  const sections: Pass1SectionMeta[] = [];
+  const hostSections = host.querySelectorAll<HTMLElement>("section");
+  for (const sec of hostSections) {
+    if (sec.closest(".prozen-cell-wrapper")) continue;
+    let directHeading: Element | null = null;
+    for (const child of Array.from(sec.children)) {
+      if (getHeadingLevel(child) !== null) {
+        directHeading = child;
+        break;
+      }
+    }
+    const level = directHeading ? (getHeadingLevel(directHeading) ?? getSectionLevel(sec)) : getSectionLevel(sec);
+    const id = sec.id || "";
+    const sectionClass = sec.className.trim() || `level${level}`;
+    sections.push({
+      id,
+      level,
+      sectionClass,
+      heading: directHeading ? extractHeadingMeta(directHeading) : null,
+    });
+    if (id) {
+      sectionCache.set(id, sec);
+    }
+  }
+
+  return {
+    enclosingSectionLevel,
+    enclosingSectionId,
+    enclosingHeading,
+    sections,
+  };
+}
+
+function mergeSectionClasses(
+  pass1SectionClass: string | undefined,
+  level: number,
+  headingClassAttr: string | null,
+): string {
+  const classes = new Set<string>([`level${level}`]);
+  if (pass1SectionClass) {
+    for (const cls of pass1SectionClass.split(/\s+/)) {
+      if (!cls || /^level[1-6]$/.test(cls) || cls === "anchored" || cls === "unnumbered") continue;
+      classes.add(cls);
+    }
+  }
+  if (headingClassAttr) {
+    for (const cls of headingClassAttr.split(/\s+/)) {
+      if (!cls || /^level[1-6]$/.test(cls) || cls === "anchored") continue;
+      classes.add(cls);
+    }
+  }
+  return Array.from(classes).join(" ");
+}
+
+function applyPass1HeadingPresentation(
+  doc: Document,
+  headingEl: Element,
+  pass1Heading: Pass1HeadingMeta | null,
+  sectionId: string,
+): void {
+  if (!pass1Heading) return;
+
+  if (pass1Heading.headingClass) {
+    for (const cls of pass1Heading.headingClass.split(/\s+/)) {
+      if (cls === "anchored") {
+        headingEl.classList.add("anchored");
+      }
+    }
+  }
+
+  if (pass1Heading.anchorId || headingEl.classList.contains("anchored")) {
+    headingEl.setAttribute("data-anchor-id", sectionId || pass1Heading.anchorId || "");
+  }
+
+  if (
+    pass1Heading.sectionNumber &&
+    !headingEl.classList.contains("unnumbered") &&
+    !headingEl.querySelector(".header-section-number")
+  ) {
+    const numSpan = doc.createElement("span");
+    numSpan.className = "header-section-number";
+    numSpan.textContent = pass1Heading.sectionNumber;
+    const space = doc.createTextNode(" ");
+    headingEl.insertBefore(space, headingEl.firstChild);
+    headingEl.insertBefore(numSpan, space);
+  }
+}
+
+/**
+ * Wrap flat markdown-it heading HTML back into Pandoc `--section-divs` `<section id="..." class="levelN">`
+ * containers matching the region's Pass-1 structure so Idiomorph mutates existing `<section>` nodes
+ * in-place instead of detaching them (which would otherwise leave Quarto's `quarto.js` TOC scrollspy
+ * referencing detached `<section>` elements with `offsetTop === 0`).
+ */
+export function wrapCompiledHtmlWithSections(
+  doc: Document,
+  compiledHtml: string,
+  snapshot: RegionSectionSnapshot | undefined,
+  usesSectionDivs: boolean,
+): string {
+  const hasSnapshotSections = Boolean(
+    snapshot && (snapshot.sections.length > 0 || snapshot.enclosingSectionLevel > 0),
+  );
+  if (!usesSectionDivs && !hasSnapshotSections) {
+    return compiledHtml;
+  }
+
+  const inputDiv = doc.createElement("div");
+  inputDiv.innerHTML = compiledHtml;
+  const nodes = Array.from(inputDiv.childNodes);
+
+  // If caller already supplied <section> elements, or if there are no top-level headings, keep as-is
+  let hasTopLevelHeading = false;
+  for (const n of nodes) {
+    if (n.nodeType === 1) {
+      const el = n as Element;
+      if (el.tagName === "SECTION") return compiledHtml;
+      if (getHeadingLevel(el) !== null) hasTopLevelHeading = true;
+    }
+  }
+  if (!hasTopLevelHeading) {
+    return compiledHtml;
+  }
+
+  const enclosingLevel = snapshot?.enclosingSectionLevel ?? 0;
+  const enclosingId = snapshot?.enclosingSectionId ?? "";
+  const pass1Sections = snapshot?.sections ?? [];
+
+  // Classify each top-level heading: either owned by host.parentElement (Configuration B)
+  // or wrapped in its own `<section>` (Configuration A).
+  let enclosingHeadingNodeIdx = -1;
+  interface SectionHeadingEntry {
+    nodeIdx: number;
+    el: Element;
+    level: number;
+    explicitId: string;
+    cleanText: string;
+    autoSlug: string;
+    matchedMeta: Pass1SectionMeta | null;
+    resolvedId: string;
+    sectionClass: string;
+  }
+  const sectionHeadings: SectionHeadingEntry[] = [];
+  const headingByNodeIdx = new Map<number, SectionHeadingEntry>();
+
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]!;
+    if (n.nodeType !== 1) continue;
+    const el = n as Element;
+    const lvl = getHeadingLevel(el);
+    if (lvl === null) continue;
+
+    if (
+      enclosingLevel > 0 &&
+      enclosingHeadingNodeIdx === -1 &&
+      sectionHeadings.length === 0 &&
+      lvl <= enclosingLevel
+    ) {
+      enclosingHeadingNodeIdx = i;
+      continue;
+    }
+
+    const explicitId = el.getAttribute("id")?.trim() ?? "";
+    const cleanText = extractCleanHeadingText(el);
+    const entry: SectionHeadingEntry = {
+      nodeIdx: i,
+      el,
+      level: lvl,
+      explicitId,
+      cleanText,
+      autoSlug: pandocAutoSlug(cleanText),
+      matchedMeta: null,
+      resolvedId: "",
+      sectionClass: `level${lvl}`,
+    };
+    sectionHeadings.push(entry);
+    headingByNodeIdx.set(i, entry);
+  }
+
+  // Pass 1 matching: exact explicit ID, exact auto-slug, disambiguated auto-slug (`slug-N`),
+  // or exact normalized Pass-1 heading text at the same level.
+  const claimed = new Set<number>();
+
+  const claimFirst = (predicate: (meta: Pass1SectionMeta) => boolean): Pass1SectionMeta | null => {
+    for (let idx = 0; idx < pass1Sections.length; idx++) {
+      if (claimed.has(idx)) continue;
+      const meta = pass1Sections[idx]!;
+      if (predicate(meta)) {
+        claimed.add(idx);
+        return meta;
+      }
+    }
+    return null;
+  };
+
+  // 1a. Explicit {#id} matches first
+  for (const h of sectionHeadings) {
+    if (!h.explicitId) continue;
+    const m = claimFirst((meta) => meta.id === h.explicitId);
+    if (m) h.matchedMeta = m;
+  }
+
+  // 1b. Exact auto-slug matches
+  for (const h of sectionHeadings) {
+    if (h.matchedMeta || h.explicitId) continue;
+    const m = claimFirst((meta) => meta.id === h.autoSlug && meta.level === h.level);
+    if (m) h.matchedMeta = m;
+  }
+
+  // 1c. Disambiguated Pandoc auto-slug matches (e.g. `mcmc-diagnostics-2`)
+  for (const h of sectionHeadings) {
+    if (h.matchedMeta || h.explicitId) continue;
+    const re = new RegExp(`^${escapeRegExp(h.autoSlug)}-\\d+$`);
+    const m = claimFirst((meta) => meta.level === h.level && re.test(meta.id));
+    if (m) h.matchedMeta = m;
+  }
+
+  // 1d. Exact normalized heading text matches (handles math/Unicode headings like `R₀`)
+  for (const h of sectionHeadings) {
+    if (h.matchedMeta || h.explicitId) continue;
+    const lowerClean = h.cleanText.toLowerCase();
+    const m = claimFirst(
+      (meta) =>
+        meta.level === h.level &&
+        Boolean(meta.heading?.text) &&
+        meta.heading!.text.toLowerCase() === lowerClean,
+    );
+    if (m) h.matchedMeta = m;
+  }
+
+  // Pass 2: positional same-level fallback for headings whose title was edited in-place
+  for (const h of sectionHeadings) {
+    if (h.matchedMeta || h.explicitId) continue;
+    const m = claimFirst((meta) => meta.level === h.level);
+    if (m) h.matchedMeta = m;
+  }
+
+  // Pass 3: finalize IDs and section classes
+  const usedIds = new Set<string>();
+  if (enclosingId) usedIds.add(enclosingId);
+  for (const h of sectionHeadings) {
+    if (h.matchedMeta?.id) usedIds.add(h.matchedMeta.id);
+    if (h.explicitId) usedIds.add(h.explicitId);
+  }
+
+  for (const h of sectionHeadings) {
+    if (h.explicitId) {
+      h.resolvedId = h.explicitId;
+    } else if (h.matchedMeta?.id) {
+      h.resolvedId = h.matchedMeta.id;
+    } else {
+      h.resolvedId = allocateUniqueSlug(h.autoSlug, usedIds);
+    }
+    h.sectionClass = mergeSectionClasses(
+      h.matchedMeta?.sectionClass,
+      h.level,
+      h.el.getAttribute("class"),
+    );
+  }
+
+  // Build nested <section> DOM tree matching Pandoc --section-divs
+  const outDiv = doc.createElement("div");
+  const stack: Array<{ level: number; section: HTMLElement }> = [];
+  const currentContainer = (): Element =>
+    stack.length > 0 ? stack[stack.length - 1]!.section : outDiv;
+
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]!;
+
+    // Keep the active inline editor slot immediately BEFORE the <section> when editing a heading
+    if (node.nodeType === 1 && (node as Element).id === MARKERS.editorSlotId) {
+      let nextElIdx = -1;
+      for (let j = i + 1; j < nodes.length; j++) {
+        const cand = nodes[j]!;
+        if (cand.nodeType === 1) {
+          nextElIdx = j;
+          break;
+        }
+        if (cand.nodeType === 3 && (cand.textContent ?? "").trim().length > 0) {
+          break;
+        }
+      }
+      const nextHeading = nextElIdx !== -1 ? headingByNodeIdx.get(nextElIdx) : undefined;
+      if (nextHeading) {
+        while (stack.length > 0 && stack[stack.length - 1]!.level >= nextHeading.level) {
+          stack.pop();
+        }
+      }
+      currentContainer().appendChild(node);
+      continue;
+    }
+
+    if (i === enclosingHeadingNodeIdx) {
+      const headingEl = node as Element;
+      if (enclosingId && headingEl.getAttribute("id") === enclosingId) {
+        headingEl.removeAttribute("id");
+      }
+      applyPass1HeadingPresentation(doc, headingEl, snapshot?.enclosingHeading ?? null, enclosingId);
+      outDiv.appendChild(headingEl);
+      continue;
+    }
+
+    const secHeading = headingByNodeIdx.get(i);
+    if (secHeading) {
+      while (stack.length > 0 && stack[stack.length - 1]!.level >= secHeading.level) {
+        stack.pop();
+      }
+      const sec = doc.createElement("section");
+      if (secHeading.resolvedId) {
+        sec.id = secHeading.resolvedId;
+      }
+      sec.className = secHeading.sectionClass;
+      secHeading.el.removeAttribute("id");
+      applyPass1HeadingPresentation(
+        doc,
+        secHeading.el,
+        secHeading.matchedMeta?.heading ?? null,
+        secHeading.resolvedId,
+      );
+      sec.appendChild(secHeading.el);
+      currentContainer().appendChild(sec);
+      stack.push({ level: secHeading.level, section: sec });
+      continue;
+    }
+
+    currentContainer().appendChild(node);
+  }
+
+  return outDiv.innerHTML;
+}
+
 /**
  * One-time hydration on Pass-1 HTML load: wraps every region and executable cell
  * in `display: contents` hosts and populates the live cell cache.
@@ -187,9 +672,12 @@ export function hydrateDocument(doc: Document): HydratedState {
   const regionHosts = new Map<string, HTMLElement>();
   const cellCache = new Map<string, Map<string, HTMLElement>>();
   const inlineCache = new Map<string, Map<string, HTMLElement>>();
+  const regionSections = new Map<string, RegionSectionSnapshot>();
+  const sectionCache = new Map<string, HTMLElement>();
   const inlineOccurrencesByFile = new Map<string, Map<string, number>>();
 
   const root = doc.body ?? doc.documentElement;
+  const usesSectionDivs = Boolean(root.querySelector("section"));
   const allComments = collectAllComments(root);
 
   // 1. Wrap regions first
@@ -230,7 +718,7 @@ export function hydrateDocument(doc: Document): HydratedState {
   }
 
   // 2. Wrap cells inside each region host
-  for (const host of regionHosts.values()) {
+  for (const [regionId, host] of regionHosts.entries()) {
     const file = host.getAttribute(MARKERS.fileAttr) ?? "";
     let fileCells = cellCache.get(file);
     if (!fileCells) {
@@ -301,9 +789,20 @@ export function hydrateDocument(doc: Document): HydratedState {
       }
       fileInlines.set(el.id, el);
     }
+
+    // 4. Snapshot authentic Pass-1 `<section>` structure & cache original section elements
+    regionSections.set(regionId, captureRegionSectionSnapshot(host, sectionCache));
   }
 
-  return { regionHosts, cellCache, inlineCache, activeEditorSlot: null };
+  return {
+    regionHosts,
+    cellCache,
+    inlineCache,
+    regionSections,
+    sectionCache,
+    usesSectionDivs,
+    activeEditorSlot: null,
+  };
 }
 
 /**
@@ -320,6 +819,7 @@ export function morphRegion(
   const host = state.regionHosts.get(regionId);
   if (!host) return false;
 
+  const doc = host.ownerDocument;
   const fileCells = state.cellCache.get(file) ?? new Map<string, HTMLElement>();
   const fileInlines = state.inlineCache.get(file) ?? new Map<string, HTMLElement>();
 
@@ -344,7 +844,22 @@ export function morphRegion(
   }
   state.inlineCache.set(file, fileInlines);
 
-  Idiomorph.morph(host, compiledHtml, {
+  const currentSections = host.querySelectorAll<HTMLElement>("section[id]");
+  for (const sec of currentSections) {
+    if (sec.closest(".prozen-cell-wrapper")) continue;
+    if (sec.id && !state.sectionCache.has(sec.id)) {
+      state.sectionCache.set(sec.id, sec);
+    }
+  }
+
+  const morphHtml = wrapCompiledHtmlWithSections(
+    doc,
+    compiledHtml,
+    state.regionSections.get(regionId),
+    state.usesSectionDivs,
+  );
+
+  Idiomorph.morph(host, morphHtml, {
     morphStyle: "innerHTML",
     callbacks: {
       beforeNodeMorphed(oldNode: Node, newNode: Node) {
@@ -353,6 +868,17 @@ export function morphRegion(
           const newEl = newNode as Element;
 
           if (oldEl.id === MARKERS.editorSlotId && newEl.id === MARKERS.editorSlotId) {
+            return false;
+          }
+
+          // Preserve Pass-1 rendered Pandoc bibliography (`::: {#refs} :::`) when Markdown slot is empty
+          if (
+            oldEl.id === "refs" &&
+            newEl.id === "refs" &&
+            oldEl.children.length > 0 &&
+            newEl.children.length === 0 &&
+            (newEl.textContent ?? "").trim().length === 0
+          ) {
             return false;
           }
 
@@ -396,6 +922,25 @@ export function morphRegion(
     },
   });
 
+  // Restore any cached original Pass-1 `<section>` elements if Idiomorph created a fresh node
+  // after a heading was temporarily removed and re-typed, so Quarto's `quarto.js` references
+  // reconnect to the live DOM.
+  let editorSlotMoved = false;
+  const postSections = host.querySelectorAll<HTMLElement>("section[id]");
+  for (const el of postSections) {
+    if (el.closest(".prozen-cell-wrapper")) continue;
+    const cached = state.sectionCache.get(el.id);
+    if (cached && cached !== el && !cached.isConnected) {
+      if (state.activeEditorSlot && el.contains(state.activeEditorSlot)) {
+        editorSlotMoved = true;
+      }
+      cached.className = el.className;
+      while (cached.firstChild) cached.firstChild.remove();
+      while (el.firstChild) cached.appendChild(el.firstChild);
+      el.replaceWith(cached);
+    }
+  }
+
   // Restore any cached live cells that were temporarily absent (e.g., broken fence mid-keystroke)
   // and just reappeared as empty placeholder `.prozen-cell-wrapper` nodes!
   const postWrappers = host.querySelectorAll<HTMLElement>(`.prozen-cell-wrapper[${MARKERS.cellIdAttr}]`);
@@ -431,6 +976,8 @@ export function morphRegion(
     const slotPlaceholder = host.querySelector<HTMLElement>(`#${MARKERS.editorSlotId}`);
     if (slotPlaceholder && slotPlaceholder !== state.activeEditorSlot) {
       slotPlaceholder.replaceWith(state.activeEditorSlot);
+      options?.onEditorSlotRestored?.();
+    } else if (editorSlotMoved) {
       options?.onEditorSlotRestored?.();
     }
   }

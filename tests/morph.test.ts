@@ -10,7 +10,7 @@ import {
   makeRegionId,
 } from "@prozen/shared";
 import { createQuartoRenderer, renderQuartoChunk } from "../client/src/renderer.ts";
-import { hydrateDocument, morphRegion } from "../client/src/morph.ts";
+import { hydrateDocument, morphRegion, pandocAutoSlug } from "../client/src/morph.ts";
 
 describe("DOM hydration & surgical morphing", () => {
   test("preserves exact live plot DOM node identity across prose edits and Pandoc section-div boundaries", () => {
@@ -488,6 +488,128 @@ describe("DOM hydration & surgical morphing", () => {
       const restored = win.document.getElementById("ojs-element-id-1");
       expect(restored).toBe(liveOjsEl);
       expect(restored?.textContent).toBe("42");
+    } finally {
+      Object.assign(globalThis, prevGlobals);
+    }
+  });
+
+  test("preserves Pandoc <section> DOM node identity, disambiguated auto-IDs, and section numbers across morphs", () => {
+    expect(pandocAutoSlug("Why model monoclonal antibodies against malaria?")).toBe(
+      "why-model-monoclonal-antibodies-against-malaria",
+    );
+    expect(pandocAutoSlug("The biology of P. falciparum infection")).toBe(
+      "the-biology-of-p.-falciparum-infection",
+    );
+    expect(pandocAutoSlug("From traits to a thermal R₀")).toBe("from-traits-to-a-thermal-r₀");
+    expect(pandocAutoSlug("123 Leading Numbers")).toBe("leading-numbers");
+    expect(pandocAutoSlug("!!!")).toBe("section");
+
+    const win = new Window();
+    const domGlobals = [
+      "document",
+      "Document",
+      "DOMParser",
+      "Node",
+      "Element",
+      "HTMLElement",
+      "HTMLHeadElement",
+      "HTMLBodyElement",
+      "HTMLHtmlElement",
+      "HTMLInputElement",
+      "HTMLTextAreaElement",
+      "HTMLOptionElement",
+      "HTMLSelectElement",
+      "HTMLTemplateElement",
+      "DocumentFragment",
+      "Comment",
+      "Text",
+      "SVGElement",
+    ] as const;
+
+    const prevGlobals: Record<string, unknown> = {};
+    for (const key of domGlobals) {
+      prevGlobals[key] = (globalThis as Record<string, unknown>)[key];
+      (globalThis as Record<string, unknown>)[key] = (win as unknown as Record<string, unknown>)[key];
+    }
+
+    try {
+      const rRoot = makeRegionId("paper.qmd", 0);
+      const rDiag = makeRegionId("sections/_appendix-rain.qmd", 0);
+
+      win.document.body.innerHTML = `
+        <main>
+          <!-- prozen:region-start file="paper.qmd" region="${rRoot}" -->
+          <section id="appendix" class="level1 appendix-section">
+            <h1 class="appendix-section"><span class="header-section-number">6</span> Appendix</h1>
+            <!-- prozen:region-end file="paper.qmd" region="${rRoot}" -->
+            <!-- prozen:region-start file="sections/_appendix-rain.qmd" region="${rDiag}" -->
+            <section id="sec-rain-app" class="level2">
+              <h2 class="anchored" data-anchor-id="sec-rain-app"><span class="header-section-number">6.1</span> Rain model</h2>
+              <section id="mcmc-diagnostics-2" class="level3">
+                <h3 class="anchored" data-anchor-id="mcmc-diagnostics-2"><span class="header-section-number">6.1.1</span> MCMC diagnostics</h3>
+                <p>Original diagnostics.</p>
+                <!-- prozen:region-end file="sections/_appendix-rain.qmd" region="${rDiag}" -->
+              </section>
+            </section>
+          </section>
+        </main>
+      `;
+
+      const origAppendix = win.document.getElementById("appendix")!;
+      const origRain = win.document.getElementById("sec-rain-app")!;
+      const origMcmc = win.document.getElementById("mcmc-diagnostics-2")!;
+
+      const hydrated = hydrateDocument(win.document as unknown as Document);
+      const md = createQuartoRenderer();
+      const manifest: PreviewManifest = {
+        version: MANIFEST_VERSION,
+        rootFile: "paper.qmd",
+        projectDir: "/tmp",
+        docDir: "/tmp",
+        renderedAt: "2026-12-10T00:00:00Z",
+        watchedFiles: [],
+        regions: {},
+        cells: {},
+        inlines: {},
+        xrefs: {},
+        citations: {},
+      };
+
+      // Morph enclosing H1 host (Configuration B): must NOT create duplicate #appendix
+      const rootHtml = renderQuartoChunk(md, "# Appendix {.appendix-section}", {
+        manifest,
+        file: "paper.qmd",
+        lineOffset: 1,
+        cellOccurrences: new Map(),
+        liveCellIds: new Set(),
+        unsyncedCount: 0,
+      }).html;
+      morphRegion(hydrated, "paper.qmd", rRoot, rootHtml);
+
+      expect(win.document.querySelectorAll("#appendix").length).toBe(1);
+      expect(win.document.getElementById("appendix")).toBe(origAppendix);
+      expect(origAppendix.querySelector("h1 .header-section-number")?.textContent).toBe("6");
+
+      // Morph nested H2 + disambiguated H3 (`mcmc-diagnostics-2`)
+      const diagHtml = renderQuartoChunk(
+        md,
+        "## Rain model {#sec-rain-app}\n\n### MCMC diagnostics\n\nUpdated diagnostics.",
+        {
+          manifest,
+          file: "sections/_appendix-rain.qmd",
+          lineOffset: 1,
+          cellOccurrences: new Map(),
+          liveCellIds: new Set(),
+          unsyncedCount: 0,
+        },
+      ).html;
+      morphRegion(hydrated, "sections/_appendix-rain.qmd", rDiag, diagHtml);
+
+      expect(win.document.getElementById("sec-rain-app")).toBe(origRain);
+      expect(win.document.getElementById("mcmc-diagnostics-2")).toBe(origMcmc);
+      expect(origMcmc.isConnected).toBe(true);
+      expect(origMcmc.querySelector("h3 .header-section-number")?.textContent).toBe("6.1.1");
+      expect(origMcmc.textContent).toContain("Updated diagnostics.");
     } finally {
       Object.assign(globalThis, prevGlobals);
     }

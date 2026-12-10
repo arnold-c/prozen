@@ -23,6 +23,7 @@ import { LOCAL_EDIT_ORIGIN, ProzenBlockEditor } from "./editor.ts";
 import { hydrateDocument, morphRegion, type HydratedState } from "./morph.ts";
 import { annotatePass1Region } from "./pass1-annotate.ts";
 import { type ActiveEditRange, createQuartoRenderer, renderQuartoChunk } from "./renderer.ts";
+import { ProzenTocSync } from "./toc.ts";
 
 const SCROLL_STORAGE_KEY = "prozen:savedScrollY";
 const PREFS_STORAGE_KEY = "prozen:prefs:v1";
@@ -102,6 +103,7 @@ function saveUserPrefs(prefs: UserPrefs): void {
 class ProzenClient {
   private md = createQuartoRenderer();
   private hydrated: HydratedState;
+  private tocSync: ProzenTocSync;
   private manifest: PreviewManifest | null = null;
   private transport: "none" | "ws" | "sse" = "none";
   private ws: WebSocket | null = null;
@@ -152,6 +154,8 @@ class ProzenClient {
 
   constructor() {
     this.hydrated = hydrateDocument(document);
+    this.tocSync = new ProzenTocSync(document, window);
+    this.tocSync.mount();
     this.applyDomPrefs();
     this.setupCrdtListeners();
     this.restoreScrollAfterSync();
@@ -274,7 +278,10 @@ class ProzenClient {
         sessionStorage.removeItem(SCROLL_STORAGE_KEY);
         const y = Number(saved);
         if (Number.isFinite(y)) {
-          requestAnimationFrame(() => window.scrollTo(0, y));
+          requestAnimationFrame(() => {
+            window.scrollTo(0, y);
+            this.tocSync.scheduleSync();
+          });
         }
       }
     } catch {
@@ -1309,6 +1316,7 @@ class ProzenClient {
 
     this.unsyncedByFile.set(file, fileReasons);
     this.updatePillUI();
+    this.tocSync.scheduleSync();
 
     if (typeof cursorLine === "number") {
       this.scrollToLine(file, cursorLine);
