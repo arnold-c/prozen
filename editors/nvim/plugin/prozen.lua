@@ -16,7 +16,13 @@ end, {
 vim.api.nvim_create_user_command("ProzenSync", function()
   prozen.sync()
 end, {
-  desc = "Trigger a background Pass-1 Quarto re-sync",
+  desc = "Trigger a background Pass-1 Quarto preview re-sync",
+})
+
+vim.api.nvim_create_user_command("ProzenRender", function()
+  prozen.render()
+end, {
+  desc = "Trigger a background full Quarto render (writes final output HTML)",
 })
 
 vim.api.nvim_create_user_command("ProzenScrollSync", function()

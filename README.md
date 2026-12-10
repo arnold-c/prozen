@@ -12,19 +12,21 @@ Fast, keystroke-level (~10–30 ms) live prose previewer for Quarto HTML documen
 - [Quarto](https://quarto.org/) on `PATH` (for Pass-1 renders and on-demand re-syncs)
 - [Bun](https://bun.sh/) ≥ 1.2 (for development / building the standalone binary; the compiled binary has zero Node/Bun runtime dependencies)
 
-## Quick Start
+## Quick Start & Installing `prozen` Globally
 
 ```bash
-# Install dependencies & build browser runtime
+# Install dependencies
 bun install
+
+# Option 1 (recommended): Compile standalone binary and symlink onto ~/.bun/bin/prozen
+bun run install:bin
+
+# Option 2: Link directly through Bun (no compile step; re-run `bun run build:client` after client changes)
 bun run build:client
+bun link
 
-# Run directly with Bun
-bun run dev path/to/paper.qmd
-
-# Or compile a standalone single binary -> dist/prozen
-bun run build:bin
-./dist/prozen path/to/paper.qmd
+# Now run from any directory:
+prozen path/to/paper.qmd
 ```
 
 ### CLI Options
@@ -37,7 +39,11 @@ Options:
       --host <host>          Host address to bind on (default: 127.0.0.1)
   -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
       --no-browser           Do not open a browser tab (default)
+      --render               Force a fresh Pass-1 shadow render on launch (bypassing persistent cache)
+      --full-render          Run a real full quarto render (or --render-cmd) before launching
+      --render-cmd <cmd>     Custom shell command for --full-render and the web UI Render button
       --cache-loc <loc>      Where to keep Pass-1 rendered _files/: tmp (default) or adjacent
+      --no-cache             Disable persistent on-disk Pass-1 caching
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render
@@ -61,7 +67,7 @@ Self-contained Lua plugin using built-in `vim.uv` TCP + WebSocket (no external b
 }
 ```
 
-Commands: `:ProzenStart [target.qmd]`, `:ProzenSync`, `:ProzenScrollSync`, `:ProzenStop`.
+Commands: `:ProzenStart [target.qmd]`, `:ProzenSync`, `:ProzenRender`, `:ProzenScrollSync`, `:ProzenStop`, `:ProzenStatus`.
 
 ### Positron / VS Code (`editors/vscode/`)
 Build with:

@@ -15,6 +15,7 @@
   "scripts": {
     "build:client": "bun run --cwd client build",
     "build:bin": "bun run build:client && bun build cli/src/main.ts --compile --outfile dist/prozen",
+    "install:bin": "bun run build:bin && mkdir -p \"$HOME/.bun/bin\" && ln -sf \"$PWD/dist/prozen\" \"$HOME/.bun/bin/prozen\"",
     "dev": "bun run cli/src/main.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"

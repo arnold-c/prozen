@@ -39,8 +39,12 @@ export interface DevServerOptions {
   cacheDir?: string | null;
   /** Outermost safe root (e.g. git repo root) for serving `../../` relative assets */
   serveRoot?: string;
+  /** Optional `.qmd` patches for files modified on disk since a cached Pass-1 render */
+  initialPatches?: Array<{ file: string; content: string }>;
   assets: BundledAssets;
   onResync: () => Promise<ResyncOutput>;
+  /** Optional real full Quarto render (writes real output HTML / runs --render-cmd) */
+  onFullRender?: () => Promise<{ durationMs: number }>;
   enableWatcher?: boolean;
   onLog?: (msg: string) => void;
 }
@@ -149,14 +153,17 @@ export class ProzenServer {
   private manifest: PreviewManifest;
   private cacheDir: string | null;
   private serveRoot: string;
+  private initialPatches = new Map<string, string>();
   private watchedQmdCanonical = new Map<string, string>(); // canonicalAbs -> relPosix
   private watchedBibFiles: string[];
   private assets: BundledAssets;
   private onResync: () => Promise<ResyncOutput>;
+  private onFullRender?: () => Promise<{ durationMs: number }>;
   private onLog: (msg: string) => void;
 
   private syncing = false;
   private pendingResync = false;
+  private rendering = false;
 
   constructor(options: DevServerOptions) {
     this.htmlContent = options.htmlContent;
@@ -166,7 +173,12 @@ export class ProzenServer {
     this.watchedBibFiles = options.watchedBibFiles;
     this.assets = options.assets;
     this.onResync = options.onResync;
+    this.onFullRender = options.onFullRender;
     this.onLog = options.onLog ?? (() => {});
+
+    for (const p of options.initialPatches ?? []) {
+      this.initialPatches.set(p.file, p.content);
+    }
 
     this.rebuildWatchedQmdMap(options.watchedQmdFiles);
 
@@ -175,6 +187,7 @@ export class ProzenServer {
         onQmdChange: (absPath, content) => {
           const rel = this.resolveToRelFile(absPath);
           if (!rel) return;
+          this.initialPatches.set(rel, content);
           this.broadcastToBrowsers({
             type: "patch_file",
             file: rel,
@@ -328,8 +341,17 @@ export class ProzenServer {
             type: "connected",
             manifest: this.manifest,
             syncing: this.syncing,
+            rendering: this.rendering,
             editors: this.getConnectedEditors(),
           });
+          for (const [file, content] of this.initialPatches.entries()) {
+            this.sendJson(ws, {
+              type: "patch_file",
+              file,
+              content,
+              source: "watcher",
+            });
+          }
         } else if (msg.role === "editor") {
           this.broadcastToBrowsers({
             type: "editor_status",
@@ -353,6 +375,10 @@ export class ProzenServer {
         void this.triggerResync();
         break;
       }
+      case "render_request": {
+        void this.triggerFullRender();
+        break;
+      }
     }
   }
 
@@ -362,6 +388,7 @@ export class ProzenServer {
 
     const abs = resolve(this.manifest.docDir, rel);
     this.watcher?.recordExternalContent(abs, content);
+    this.initialPatches.set(rel, content);
 
     this.broadcastToBrowsers({
       type: "patch_file",
@@ -371,6 +398,36 @@ export class ProzenServer {
       source: "editor",
     });
     return true;
+  }
+
+  /**
+   * Single-flight real full Quarto render (writes the document's actual final output).
+   */
+  public async triggerFullRender(): Promise<void> {
+    if (!this.onFullRender) {
+      this.broadcastToBrowsers({
+        type: "render_error",
+        message: "Full render is not configured for this server.",
+      });
+      return;
+    }
+    if (this.rendering) {
+      return;
+    }
+
+    this.rendering = true;
+    this.broadcastToBrowsers({ type: "render_started" });
+
+    try {
+      const { durationMs } = await this.onFullRender();
+      this.broadcastToBrowsers({ type: "render_complete", durationMs });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.onLog(`Full render error: ${message}`);
+      this.broadcastToBrowsers({ type: "render_error", message });
+    } finally {
+      this.rendering = false;
+    }
   }
 
   /**
@@ -393,6 +450,7 @@ export class ProzenServer {
       this.cacheDir = out.cacheDir ?? null;
       if (out.serveRoot) this.serveRoot = resolve(out.serveRoot);
       this.watchedBibFiles = out.watchedBibFiles;
+      this.initialPatches.clear();
       this.rebuildWatchedQmdMap(out.watchedQmdFiles);
       this.watcher?.setWatchedFiles(out.watchedFiles);
       this.broadcastToBrowsers({ type: "sync_complete", manifest: this.manifest });
@@ -493,6 +551,7 @@ export class ProzenServer {
       return Response.json({
         status: "ok",
         syncing: this.syncing,
+        rendering: this.rendering,
         rootFile: this.manifest.rootFile,
         port: this.port,
         watchedFiles: this.manifest.watchedFiles,
@@ -532,6 +591,11 @@ export class ProzenServer {
     if (pathname === "/api/resync" && req.method === "POST") {
       void this.triggerResync();
       return Response.json({ ok: true, syncing: true });
+    }
+
+    if (pathname === "/api/render" && req.method === "POST") {
+      void this.triggerFullRender();
+      return Response.json({ ok: true, rendering: true });
     }
 
     // Root HTML document with injected live runtime and rewritten `../` asset URLs

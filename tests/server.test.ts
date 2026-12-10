@@ -79,6 +79,7 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     const manifest = extractManifest(shadow, pass1Html, null);
 
     let resyncCalls = 0;
+    let fullRenderCalls = 0;
     const server = new ProzenServer({
       port: 0,
       htmlContent: pass1Html,
@@ -89,6 +90,11 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
       watchedQmdFiles: shadow.watchedQmdFiles,
       watchedBibFiles: shadow.watchedBibFiles,
       assets: getBundledAssets(),
+      onFullRender: async () => {
+        fullRenderCalls++;
+        await Bun.sleep(20);
+        return { durationMs: 20 };
+      },
       onResync: async () => {
         resyncCalls++;
         await Bun.sleep(60);
@@ -202,5 +208,12 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     ]);
     await syncDonePromise;
     expect(resyncCalls).toBeGreaterThanOrEqual(1);
+
+    // 7. Full render trigger via WS & HTTP /api/render
+    const renderDonePromise = waitForMessage(browserWs, (m) => m.type === "render_complete");
+    const renderRes = await fetch(`${server.url}/api/render`, { method: "POST" });
+    expect(renderRes.status).toBe(200);
+    await renderDonePromise;
+    expect(fullRenderCalls).toBe(1);
   });
 });

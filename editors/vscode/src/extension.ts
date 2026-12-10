@@ -149,7 +149,17 @@ export function activate(context: vscode.ExtensionContext): void {
     const filePath = vscode.window.activeTextEditor?.document.uri.fsPath;
     if (filePath && ensureConnected(filePath)) {
       sendJson({ type: "resync_request" });
-      vscode.window.showInformationMessage("Prozen: Background Quarto re-sync started.");
+      vscode.window.showInformationMessage("Prozen: Background Pass-1 preview re-sync started.");
+    } else {
+      vscode.window.showWarningMessage("Prozen: No active preview session found.");
+    }
+  });
+
+  const renderCmd = vscode.commands.registerCommand("prozen.render", () => {
+    const filePath = vscode.window.activeTextEditor?.document.uri.fsPath;
+    if (filePath && ensureConnected(filePath)) {
+      sendJson({ type: "render_request" });
+      vscode.window.showInformationMessage("Prozen: Background full Quarto render started.");
     } else {
       vscode.window.showWarningMessage("Prozen: No active preview session found.");
     }
@@ -208,7 +218,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }, 150);
   });
 
-  context.subscriptions.push(startCmd, syncCmd, scrollCmd, stopCmd, onTextChange, onSelection);
+  context.subscriptions.push(startCmd, syncCmd, renderCmd, scrollCmd, stopCmd, onTextChange, onSelection);
 }
 
 export function deactivate(): void {

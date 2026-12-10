@@ -20,6 +20,7 @@ import {
   scanInlineExecutions,
   splitByIncludes,
 } from "@prozen/shared";
+import { loadPass1Cache, savePass1Cache } from "./cache.ts";
 
 export interface ShadowBuildResult {
   shadowContent: string;
@@ -51,8 +52,12 @@ export interface QuartoPass1Result {
   htmlPath: string;
   htmlContent: string;
   sidecar: LuaFilterSidecar | null;
-  /** Temp directory holding relocated `prozen-shadow-*_files/` when cacheLoc === "tmp" */
+  /** Directory holding relocated `prozen-shadow-*_files/` when cacheLoc === "tmp" */
   cacheDir: string | null;
+  /** True when loaded from the persistent on-disk Pass-1 cache */
+  fromCache: boolean;
+  /** Timestamp (ms) of when this Pass-1 HTML was rendered */
+  renderedAtMs: number;
   cleanupPaths: string[];
   durationMs: number;
 }
@@ -526,9 +531,74 @@ export interface RunPass1Options {
   quartoBin?: string;
   /** Where to keep Pass-1 rendered support assets (`_files/`): "tmp" (default) or "adjacent" */
   cacheLoc?: CacheLocation;
+  /** Read/write persistent Pass-1 cache on disk (default: true when cacheLoc === "tmp") */
+  useCache?: boolean;
+  /** Force a fresh Pass-1 render even if a persistent cache exists */
+  forceRender?: boolean;
   /** Optional: reuse an already rendered HTML file without invoking Quarto */
   reuseHtmlPath?: string;
   onLog?: (line: string) => void;
+}
+
+export interface RunFullRenderOptions {
+  rootPath: string;
+  /** Optional custom shell command (e.g. `julia --project -e 'using Archer; make_targets()'`) */
+  renderCmd?: string;
+  quartoBin?: string;
+  extraQuartoArgs?: string[];
+  cwd?: string;
+  onLog?: (line: string) => void;
+}
+
+/**
+ * Run a real full Quarto render (or custom `--render-cmd`) that produces the
+ * document's actual final output file (e.g., self-contained HTML).
+ */
+export async function runFullQuartoRender(
+  options: RunFullRenderOptions,
+): Promise<{ durationMs: number }> {
+  const started = performance.now();
+  const rootAbsPath = resolve(options.rootPath);
+  if (!existsSync(rootAbsPath)) {
+    throw new Error(`Quarto document not found: ${rootAbsPath}`);
+  }
+
+  let cmd: string[];
+  let cwd: string;
+  if (options.renderCmd && options.renderCmd.trim()) {
+    cmd =
+      process.platform === "win32"
+        ? ["cmd", "/c", options.renderCmd]
+        : ["sh", "-c", options.renderCmd];
+    cwd = options.cwd ?? process.cwd();
+  } else {
+    const quartoBin = options.quartoBin ?? "quarto";
+    cmd = [quartoBin, "render", rootAbsPath, ...(options.extraQuartoArgs ?? [])];
+    cwd = options.cwd ?? dirname(rootAbsPath);
+  }
+
+  const proc = Bun.spawn(cmd, {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdoutText, stderrText, exitCode] = await Promise.all([
+    typeof proc.stdout === "object" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+    typeof proc.stderr === "object" && proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+    proc.exited,
+  ]);
+
+  if (options.onLog && stderrText.trim()) {
+    options.onLog(stderrText.trim());
+  }
+
+  if (exitCode !== 0) {
+    const detail = (stderrText || stdoutText || `exit code ${exitCode}`).trim();
+    throw new Error(`Full render failed (exit ${exitCode}):\n${detail}`);
+  }
+
+  return { durationMs: Math.round(performance.now() - started) };
 }
 
 function moveDirSafe(src: string, dest: string): void {
@@ -550,6 +620,9 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
   const started = performance.now();
   const shadow = buildShadowDocument(options.rootPath);
 
+  const cacheLoc: CacheLocation = options.cacheLoc ?? "tmp";
+  const usePersistentCache = options.useCache !== false && cacheLoc === "tmp";
+
   if (options.reuseHtmlPath) {
     const resolvedHtml = resolve(options.reuseHtmlPath);
     if (!existsSync(resolvedHtml)) {
@@ -561,9 +634,28 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
       htmlContent: readFileSync(resolvedHtml, "utf8"),
       sidecar: null,
       cacheDir: null,
+      fromCache: false,
+      renderedAtMs: Date.now(),
       cleanupPaths: [],
       durationMs: Math.round(performance.now() - started),
     };
+  }
+
+  if (usePersistentCache && !options.forceRender) {
+    const cached = loadPass1Cache(shadow.rootAbsPath);
+    if (cached) {
+      return {
+        shadow,
+        htmlPath: join(cached.cacheDir, "pass1.html"),
+        htmlContent: cached.htmlContent,
+        sidecar: cached.sidecar,
+        cacheDir: cached.cacheDir,
+        fromCache: true,
+        renderedAtMs: cached.renderedAtMs,
+        cleanupPaths: [],
+        durationMs: Math.round(performance.now() - started),
+      };
+    }
   }
 
   const baseName = basename(shadow.rootAbsPath, extname(shadow.rootAbsPath));
@@ -671,7 +763,27 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
   }
 
   const htmlContent = readFileSync(shadowHtmlPath, "utf8");
-  const cacheLoc: CacheLocation = options.cacheLoc ?? "tmp";
+
+  if (usePersistentCache) {
+    cleanupPathsList([shadowHtmlPath]);
+    const saved = savePass1Cache(shadow.rootAbsPath, {
+      htmlContent,
+      sidecar,
+      shadowFilesDir: existsSync(shadowFilesDir) ? shadowFilesDir : null,
+    });
+    return {
+      shadow,
+      htmlPath: join(saved.cacheDir, "pass1.html"),
+      htmlContent,
+      sidecar,
+      cacheDir: saved.cacheDir,
+      fromCache: false,
+      renderedAtMs: saved.renderedAtMs,
+      // Persistent cache intentionally survives shutdown for instant next launch
+      cleanupPaths: [],
+      durationMs: Math.round(performance.now() - started),
+    };
+  }
 
   if (cacheLoc === "tmp") {
     const cacheDir = join(tmpdir(), `prozen-cache-${stamp}`);
@@ -687,6 +799,8 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
       htmlContent,
       sidecar,
       cacheDir,
+      fromCache: false,
+      renderedAtMs: Date.now(),
       cleanupPaths: [cacheDir],
       durationMs: Math.round(performance.now() - started),
     };
@@ -698,6 +812,8 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
     htmlContent,
     sidecar,
     cacheDir: null,
+    fromCache: false,
+    renderedAtMs: Date.now(),
     cleanupPaths: [shadowHtmlPath, shadowFilesDir],
     durationMs: Math.round(performance.now() - started),
   };

@@ -1,13 +1,16 @@
 #!/usr/bin/env bun
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { getBundledAssets, LUA_FILTER_SOURCE } from "./assets.ts";
+import { findModifiedQmdFilesSince } from "./cache.ts";
 import { registerSession, unregisterSession } from "./lockfile.ts";
 import { extractManifest } from "./manifest.ts";
 import {
   type CacheLocation,
   cleanupPathsList,
   pruneStaleShadowFiles,
+  runFullQuartoRender,
   runQuartoPass1,
+  toPosixRel,
 } from "./quarto.ts";
 import { ProzenServer } from "./server.ts";
 
@@ -21,6 +24,10 @@ interface CliArgs {
   host: string;
   openBrowser: boolean;
   cacheLoc: CacheLocation;
+  useCache: boolean;
+  forceRender: boolean;
+  fullRender: boolean;
+  renderCmd?: string;
   reuseHtmlPath?: string;
   quartoBin: string;
   extraQuartoArgs: string[];
@@ -37,7 +44,11 @@ Options:
       --host <host>          Host address to bind on (default: 127.0.0.1)
   -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
       --no-browser           Do not open a browser tab (default)
+      --render               Force a fresh Pass-1 shadow render on launch (bypassing persistent cache)
+      --full-render          Run a real full quarto render (or --render-cmd) before launching
+      --render-cmd <cmd>     Custom shell command for --full-render and the web UI Render button
       --cache-loc <loc>      Where to keep Pass-1 rendered _files/: tmp (default) or adjacent
+      --no-cache             Disable persistent on-disk Pass-1 caching
       --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
       --quarto-bin <path>    Path to the quarto executable (default: quarto)
       --quarto-args <args>   Extra space-separated arguments passed to quarto render
@@ -53,6 +64,10 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let host = "127.0.0.1";
   let openBrowser = false;
   let cacheLoc: CacheLocation = "tmp";
+  let useCache = true;
+  let forceRender = false;
+  let fullRender = false;
+  let renderCmd: string | undefined;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
   let quartoBin = "quarto";
@@ -101,6 +116,24 @@ export function parseCliArgs(argv: string[]): CliArgs {
         throw new Error(`Invalid --cache-loc value: ${next ?? "(missing)"} (expected "tmp" or "adjacent")`);
       }
       cacheLoc = next;
+      continue;
+    }
+    if (arg === "--render") {
+      forceRender = true;
+      continue;
+    }
+    if (arg === "--full-render") {
+      fullRender = true;
+      continue;
+    }
+    if (arg === "--render-cmd") {
+      const next = argv[++i];
+      if (!next) throw new Error("Missing value for --render-cmd");
+      renderCmd = next;
+      continue;
+    }
+    if (arg === "--no-cache") {
+      useCache = false;
       continue;
     }
     if (arg === "--reuse-html") {
@@ -156,6 +189,10 @@ export function parseCliArgs(argv: string[]): CliArgs {
     host,
     openBrowser,
     cacheLoc,
+    useCache,
+    forceRender,
+    fullRender,
+    renderCmd,
     reuseHtmlPath,
     quartoBin,
     extraQuartoArgs,
@@ -189,12 +226,30 @@ async function main(): Promise<void> {
   const docDir = dirname(args.docPath);
   pruneStaleShadowFiles(docDir);
 
+  if (args.fullRender) {
+    console.log(
+      args.renderCmd
+        ? `[prozen] Running full render command: ${args.renderCmd}`
+        : `[prozen] Running full Quarto render on ${args.docPath}...`,
+    );
+    const fullRes = await runFullQuartoRender({
+      rootPath: args.docPath,
+      renderCmd: args.renderCmd,
+      quartoBin: args.quartoBin,
+      extraQuartoArgs: args.extraQuartoArgs,
+      onLog: (line) => console.error(`[quarto] ${line}`),
+    });
+    console.log(`[prozen] Full render complete in ${fullRes.durationMs} ms`);
+  }
+
   let activeCleanupPaths: string[] = [];
 
   console.log(
     args.reuseHtmlPath
       ? `[prozen] Reusing rendered HTML: ${args.reuseHtmlPath}`
-      : `[prozen] Running Pass-1 Quarto render on ${args.docPath}...`,
+      : args.forceRender
+        ? `[prozen] Running fresh Pass-1 Quarto render on ${args.docPath}...`
+        : `[prozen] Preparing Pass-1 preview for ${args.docPath}...`,
   );
 
   const pass1 = await runQuartoPass1({
@@ -203,17 +258,29 @@ async function main(): Promise<void> {
     extraQuartoArgs: args.extraQuartoArgs,
     quartoBin: args.quartoBin,
     cacheLoc: args.cacheLoc,
+    useCache: args.useCache,
+    forceRender: args.forceRender,
     reuseHtmlPath: args.reuseHtmlPath,
     onLog: (line) => console.error(`[quarto] ${line}`),
   });
   activeCleanupPaths = pass1.cleanupPaths;
 
   const manifest = extractManifest(pass1.shadow, pass1.htmlContent, pass1.sidecar);
+  const initialPatches = pass1.fromCache
+    ? findModifiedQmdFilesSince(pass1.shadow.watchedQmdFiles, pass1.renderedAtMs).map((m) => ({
+        file: toPosixRel(pass1.shadow.docDir, m.absPath),
+        content: m.content,
+      }))
+    : [];
+
   console.log(
-    `[prozen] Pass 1 complete in ${pass1.durationMs} ms ` +
-      `(${pass1.shadow.watchedQmdFiles.length} .qmd, ${Object.keys(manifest.cells).length} cells, ` +
+    (pass1.fromCache
+      ? `[prozen] Loaded cached Pass 1 in ${pass1.durationMs} ms (use --render to force a fresh Pass 1)`
+      : `[prozen] Pass 1 complete in ${pass1.durationMs} ms`) +
+      ` (${pass1.shadow.watchedQmdFiles.length} .qmd, ${Object.keys(manifest.cells).length} cells, ` +
       `${Object.keys(manifest.inlines).length} inlines, ${Object.keys(manifest.xrefs).length} xrefs, ` +
-      `${Object.keys(manifest.citations).length} citations)`,
+      `${Object.keys(manifest.citations).length} citations)` +
+      (initialPatches.length > 0 ? ` — queuing ${initialPatches.length} modified file(s)` : ""),
   );
 
   const createServer = (bindPort: number) =>
@@ -224,11 +291,28 @@ async function main(): Promise<void> {
       manifest,
       cacheDir: pass1.cacheDir,
       serveRoot: pass1.shadow.serveRoot,
+      initialPatches,
       watchedFiles: pass1.shadow.watchedFiles,
       watchedQmdFiles: pass1.shadow.watchedQmdFiles,
       watchedBibFiles: pass1.shadow.watchedBibFiles,
       assets: getBundledAssets(),
       onLog: (msg) => console.error(`[prozen] ${msg}`),
+      onFullRender: async () => {
+        console.log(
+          args.renderCmd
+            ? `[prozen] Background full render started: ${args.renderCmd}`
+            : `[prozen] Background full Quarto render started on ${args.docPath}...`,
+        );
+        const res = await runFullQuartoRender({
+          rootPath: args.docPath,
+          renderCmd: args.renderCmd,
+          quartoBin: args.quartoBin,
+          extraQuartoArgs: args.extraQuartoArgs,
+          onLog: (line) => console.error(`[quarto] ${line}`),
+        });
+        console.log(`[prozen] Full render complete in ${res.durationMs} ms`);
+        return res;
+      },
       onResync: async () => {
         console.log("[prozen] Background Pass-1 re-sync started...");
         const next = await runQuartoPass1({
@@ -237,6 +321,8 @@ async function main(): Promise<void> {
           extraQuartoArgs: args.extraQuartoArgs,
           quartoBin: args.quartoBin,
           cacheLoc: args.cacheLoc,
+          useCache: args.useCache,
+          forceRender: true,
           onLog: (line) => console.error(`[quarto] ${line}`),
         });
         const prevCleanup = activeCleanupPaths;

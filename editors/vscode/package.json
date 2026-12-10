@@ -24,7 +24,11 @@
       },
       {
         "command": "prozen.sync",
-        "title": "Prozen: Re-sync Quarto"
+        "title": "Prozen: Re-sync Preview"
+      },
+      {
+        "command": "prozen.render",
+        "title": "Prozen: Full Quarto Render"
       },
       {
         "command": "prozen.toggleScrollSync",

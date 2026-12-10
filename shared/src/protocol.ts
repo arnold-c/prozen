@@ -114,15 +114,25 @@ export type ClientToServerMessage =
   | { type: "hello"; role: "editor" | "browser"; editor?: string }
   | { type: "buffer_update"; file: string; content: string; cursorLine?: number }
   | { type: "cursor_move"; file: string; line: number }
-  | { type: "resync_request" };
+  | { type: "resync_request" }
+  | { type: "render_request" };
 
 export type ServerToClientMessage =
-  | { type: "connected"; manifest: PreviewManifest; syncing: boolean; editors: string[] }
+  | {
+      type: "connected";
+      manifest: PreviewManifest;
+      syncing: boolean;
+      rendering?: boolean;
+      editors: string[];
+    }
   | { type: "patch_file"; file: string; content: string; cursorLine?: number; source: "editor" | "watcher" }
   | { type: "scroll_to"; file: string; line: number }
   | { type: "sync_started" }
   | { type: "sync_complete"; manifest: PreviewManifest }
   | { type: "sync_error"; message: string }
+  | { type: "render_started" }
+  | { type: "render_complete"; durationMs: number }
+  | { type: "render_error"; message: string }
   | { type: "css_reload"; file: string }
   | { type: "citations_update"; citations: Record<string, CitationInfo> }
   | { type: "editor_status"; editors: string[] };

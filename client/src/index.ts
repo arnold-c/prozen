@@ -20,6 +20,9 @@ class ProzenClient {
 
   private connected = false;
   private syncing = false;
+  private rendering = false;
+  private renderNotice: string | null = null;
+  private renderNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   private editors: string[] = [];
   private scrollSyncEnabled = true;
   private unsyncedByFile = new Map<string, string[]>();
@@ -33,6 +36,7 @@ class ProzenClient {
   private statusTextEl!: HTMLSpanElement;
   private unsyncedEl!: HTMLSpanElement;
   private resyncBtn!: HTMLButtonElement;
+  private renderBtn!: HTMLButtonElement;
   private scrollBtn!: HTMLButtonElement;
   private popoverEl!: HTMLDivElement;
 
@@ -79,7 +83,8 @@ class ProzenClient {
       <span class="prozen-status-text">Connecting…</span>
       <span class="prozen-pill-details">
         <span class="prozen-unsynced-count" style="display:none"></span>
-        <button type="button" class="prozen-btn prozen-resync-btn" title="Run Quarto Pass-1 sync">Re-sync</button>
+        <button type="button" class="prozen-btn prozen-resync-btn" title="Refresh Pass-1 preview &amp; cache (resolves new links, cross-refs, citations, and code outputs)">Re-sync</button>
+        <button type="button" class="prozen-btn prozen-render-btn" title="Run a real full Quarto render (writes final output HTML)">Full Render</button>
         <button type="button" class="prozen-btn prozen-scroll-btn active" title="Toggle cursor scroll sync">Scroll: On</button>
       </span>
       <button type="button" class="prozen-toggle-btn" title="Collapse/expand">▾</button>
@@ -90,6 +95,7 @@ class ProzenClient {
     this.statusTextEl = pill.querySelector(".prozen-status-text")!;
     this.unsyncedEl = pill.querySelector(".prozen-unsynced-count")!;
     this.resyncBtn = pill.querySelector(".prozen-resync-btn")!;
+    this.renderBtn = pill.querySelector(".prozen-render-btn")!;
     this.scrollBtn = pill.querySelector(".prozen-scroll-btn")!;
     const toggleBtn = pill.querySelector<HTMLButtonElement>(".prozen-toggle-btn")!;
 
@@ -114,6 +120,14 @@ class ProzenClient {
       }
     });
 
+    this.renderBtn.addEventListener("click", () => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: "render_request" }));
+      } else {
+        void fetch("/api/render", { method: "POST" });
+      }
+    });
+
     this.scrollBtn.addEventListener("click", () => {
       this.scrollSyncEnabled = !this.scrollSyncEnabled;
       this.scrollBtn.textContent = this.scrollSyncEnabled ? "Scroll: On" : "Scroll: Off";
@@ -135,20 +149,34 @@ class ProzenClient {
       this.dotEl.classList.add("disconnected");
       this.statusTextEl.textContent = "Disconnected";
       this.resyncBtn.disabled = true;
+      this.renderBtn.disabled = true;
     } else if (this.syncing) {
       this.dotEl.classList.add("syncing");
-      this.statusTextEl.textContent = "Syncing Quarto…";
+      this.statusTextEl.textContent = "Syncing preview…";
       this.resyncBtn.disabled = true;
+      this.renderBtn.disabled = this.rendering;
+    } else if (this.rendering) {
+      this.dotEl.classList.add("syncing");
+      this.statusTextEl.textContent = "Full rendering…";
+      this.resyncBtn.disabled = false;
+      this.renderBtn.disabled = true;
     } else if (errorMsg) {
       this.dotEl.classList.add("disconnected");
-      this.statusTextEl.textContent = "Sync error";
+      this.statusTextEl.textContent = "Render error";
       this.pillEl.title = errorMsg;
       this.resyncBtn.disabled = false;
+      this.renderBtn.disabled = false;
+    } else if (this.renderNotice) {
+      this.pillEl.title = "";
+      this.statusTextEl.textContent = this.renderNotice;
+      this.resyncBtn.disabled = false;
+      this.renderBtn.disabled = false;
     } else {
       this.pillEl.title = "";
       this.statusTextEl.textContent =
         this.editors.length > 0 ? `Live (${this.editors.join(", ")})` : "Watching files";
       this.resyncBtn.disabled = false;
+      this.renderBtn.disabled = false;
     }
 
     const allReasons: string[] = [];
@@ -260,6 +288,7 @@ class ProzenClient {
         const prev = this.manifest;
         this.manifest = msg.manifest;
         this.syncing = msg.syncing;
+        this.rendering = Boolean(msg.rendering);
         this.editors = msg.editors;
         // If reconnecting after a server restart with a fresh Pass-1 render or different document,
         // reload the existing tab in place while preserving scroll position.
@@ -312,6 +341,30 @@ class ProzenClient {
       case "sync_error": {
         this.syncing = false;
         console.error("[prozen] Quarto sync failed:\n" + msg.message);
+        this.updatePillUI(msg.message);
+        break;
+      }
+      case "render_started": {
+        this.rendering = true;
+        this.renderNotice = null;
+        this.updatePillUI();
+        break;
+      }
+      case "render_complete": {
+        this.rendering = false;
+        const secs = (msg.durationMs / 1000).toFixed(1);
+        this.renderNotice = `Rendered (${secs}s)`;
+        if (this.renderNoticeTimer) clearTimeout(this.renderNoticeTimer);
+        this.renderNoticeTimer = setTimeout(() => {
+          this.renderNotice = null;
+          this.updatePillUI();
+        }, 4000);
+        this.updatePillUI();
+        break;
+      }
+      case "render_error": {
+        this.rendering = false;
+        console.error("[prozen] Full Quarto render failed:\n" + msg.message);
         this.updatePillUI(msg.message);
         break;
       }

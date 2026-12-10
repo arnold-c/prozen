@@ -391,7 +391,16 @@ function M.sync()
     return
   end
   send_ws_json({ type = "resync_request" })
-  vim.notify("[prozen] Triggered background Quarto re-sync", vim.log.levels.INFO)
+  vim.notify("[prozen] Triggered background Pass-1 preview re-sync", vim.log.levels.INFO)
+end
+
+function M.render()
+  if not ensure_connected_for_buf(vim.api.nvim_get_current_buf()) then
+    vim.notify("[prozen] No active preview server found for this buffer", vim.log.levels.WARN)
+    return
+  end
+  send_ws_json({ type = "render_request" })
+  vim.notify("[prozen] Triggered background full Quarto render", vim.log.levels.INFO)
 end
 
 function M.toggle_scroll_sync()
