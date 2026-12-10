@@ -259,4 +259,98 @@ describe("DOM hydration & surgical morphing", () => {
       Object.assign(globalThis, prevGlobals);
     }
   });
+
+  test("hydrates and independently morphs multi-level includes with continuation prose and sibling headings", () => {
+    const win = new Window();
+    const domGlobals = [
+      "document",
+      "Document",
+      "DOMParser",
+      "Node",
+      "Element",
+      "HTMLElement",
+      "HTMLHeadElement",
+      "HTMLBodyElement",
+      "HTMLHtmlElement",
+      "HTMLInputElement",
+      "HTMLTextAreaElement",
+      "HTMLOptionElement",
+      "HTMLSelectElement",
+      "HTMLTemplateElement",
+      "DocumentFragment",
+      "Comment",
+      "Text",
+      "SVGElement",
+    ] as const;
+
+    const prevGlobals: Record<string, unknown> = {};
+    for (const key of domGlobals) {
+      prevGlobals[key] = (globalThis as Record<string, unknown>)[key];
+      (globalThis as Record<string, unknown>)[key] = (win as unknown as Record<string, unknown>)[key];
+    }
+
+    try {
+      const rClim0 = makeRegionId("sections/_methods-climate.qmd", 0);
+      const rTraits = makeRegionId("../paper/sections/_thermal-traits.qmd", 0);
+      const rClim1 = makeRegionId("sections/_methods-climate.qmd", 1);
+      const rClim2 = makeRegionId("sections/_methods-climate.qmd", 2);
+      const rClim3 = makeRegionId("sections/_methods-climate.qmd", 3);
+
+      // Exact Pandoc --section-divs DOM for _methods-climate.qmd (with nested _thermal-traits.qmd)
+      win.document.body.innerHTML = `
+        <main>
+          <section id="sec-methods" class="level1">
+            <h1>Methods</h1>
+            <!-- prozen:region-start file="sections/_methods-climate.qmd" region="${rClim0}" -->
+            <section id="sec-traits" class="level2">
+              <h2>Temperature-dependent traits</h2>
+              <p>Before table.</p>
+              <!-- prozen:region-end file="sections/_methods-climate.qmd" region="${rClim0}" -->
+              <!-- prozen:region-start file="../paper/sections/_thermal-traits.qmd" region="${rTraits}" -->
+              <div id="tbl-traits"><table><tr><td>Biting rate</td></tr></table></div>
+              <!-- prozen:region-end file="../paper/sections/_thermal-traits.qmd" region="${rTraits}" -->
+              <!-- prozen:region-start file="sections/_methods-climate.qmd" region="${rClim1}" -->
+              <p>Combined in Ross-Macdonald.</p>
+              <!-- prozen:region-end file="sections/_methods-climate.qmd" region="${rClim1}" -->
+              <!-- prozen:region-start file="sections/_methods-climate.qmd" region="${rClim2}" -->
+            </section>
+            <section id="sec-damped" class="level2">
+              <h2>Damped temperature</h2>
+              <p>Damped prose.</p>
+              <!-- prozen:region-end file="sections/_methods-climate.qmd" region="${rClim2}" -->
+              <!-- prozen:region-start file="sections/_methods-climate.qmd" region="${rClim3}" -->
+            </section>
+            <section id="sec-habitat" class="level2">
+              <h2>Rainfall-driven larval habitat</h2>
+              <p>Habitat prose.</p>
+              <!-- prozen:region-end file="sections/_methods-climate.qmd" region="${rClim3}" -->
+            </section>
+          </section>
+        </main>
+      `;
+
+      const hydrated = hydrateDocument(win.document as unknown as Document);
+
+      expect(hydrated.regionHosts.has(rClim0)).toBe(true);
+      expect(hydrated.regionHosts.has(rTraits)).toBe(true);
+      expect(hydrated.regionHosts.has(rClim1)).toBe(true);
+      expect(hydrated.regionHosts.has(rClim2)).toBe(true);
+      expect(hydrated.regionHosts.has(rClim3)).toBe(true);
+
+      // Live-editing the 2nd-level include AND continuation/subsequent sections in _methods-climate.qmd
+      expect(morphRegion(hydrated, "../paper/sections/_thermal-traits.qmd", rTraits, "<table><tr><td>UPDATED TRAIT</td></tr></table>")).toBe(true);
+      expect(morphRegion(hydrated, "sections/_methods-climate.qmd", rClim1, "<p>UPDATED ROSS-MACDONALD</p>")).toBe(true);
+      expect(morphRegion(hydrated, "sections/_methods-climate.qmd", rClim2, "<h2>Damped temperature</h2><p>UPDATED DAMPED</p>")).toBe(true);
+      expect(morphRegion(hydrated, "sections/_methods-climate.qmd", rClim3, "<h2>Habitat</h2><p>UPDATED HABITAT</p>")).toBe(true);
+
+      const text = win.document.body.textContent ?? "";
+      expect(text).toContain("Before table.");
+      expect(text).toContain("UPDATED TRAIT");
+      expect(text).toContain("UPDATED ROSS-MACDONALD");
+      expect(text).toContain("UPDATED DAMPED");
+      expect(text).toContain("UPDATED HABITAT");
+    } finally {
+      Object.assign(globalThis, prevGlobals);
+    }
+  });
 });

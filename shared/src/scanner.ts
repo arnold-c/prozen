@@ -226,10 +226,19 @@ export function parseIncludeDirective(line: string): string | null {
   return (m[1] ?? m[2] ?? m[3] ?? "").trim() || null;
 }
 
+export function parseAtxHeadingLevel(line: string): number | null {
+  const m = line.match(/^ {0,3}(#{1,6})(?:[ \t]|$)/);
+  return m ? m[1]!.length : null;
+}
+
 /**
  * Split a Quarto file (after optional YAML frontmatter) into contiguous prose chunks
- * and `{{< include >}}` directives, respecting fenced code blocks so includes inside
- * code examples are ignored.
+ * and `{{< include >}}` directives, respecting fenced code blocks and fenced divs.
+ *
+ * Also splits prose chunks at ATX heading boundaries when a chunk would otherwise
+ * straddle a Pandoc `--section-divs` boundary (e.g. continuation prose after an
+ * include followed by a `##` heading, a higher-level heading after a lower-level one,
+ * or headings inside a file containing top-level includes).
  */
 export function splitByIncludes(rawText: string, stripFrontmatter = true): {
   frontmatter: FrontmatterSpan | null;
@@ -240,29 +249,59 @@ export function splitByIncludes(rawText: string, stripFrontmatter = true): {
   const lines = text.split("\n");
 
   const startIdx = frontmatter ? frontmatter.endLine + 1 : 0;
+
+  // Quick pre-scan: does this file contain any top-level `{{< include >}}` (outside fences/divs)?
+  let hasTopLevelInclude = false;
+  {
+    let preFence: { fenceChar: "`" | "~"; fenceLen: number } | null = null;
+    let preDivDepth = 0;
+    for (let i = startIdx; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (preFence) {
+        if (isFenceClose(line, preFence.fenceChar, preFence.fenceLen)) preFence = null;
+        continue;
+      }
+      const fo = parseFenceOpen(line);
+      if (fo) {
+        preFence = { fenceChar: fo.fenceChar, fenceLen: fo.fenceLen };
+        continue;
+      }
+      const dm = line.match(/^ {0,3}(:{3,})\s*(.*)$/);
+      if (dm) {
+        if (dm[2]!.trim().length > 0) preDivDepth++;
+        else if (preDivDepth > 0) preDivDepth--;
+        continue;
+      }
+      if (preDivDepth === 0 && parseIncludeDirective(line) !== null) {
+        hasTopLevelInclude = true;
+        break;
+      }
+    }
+  }
+
   const chunks: FileChunk[] = [];
   let currentLines: string[] = [];
   let currentStartLine = startIdx + 1; // 1-based
   let chunkIndex = 0;
+  // null = no non-blank content yet; Infinity = started with non-heading prose; 1..6 = opening heading level
+  let chunkHeadingLevel: number | null = null;
 
   let activeFence: { fenceChar: "`" | "~"; fenceLen: number } | null = null;
   let divDepth = 0;
 
   const flushProse = (endLine1Based: number) => {
     const content = currentLines.join("\n");
-    if (content.trim().length > 0 || chunks.length === 0) {
-      // Only emit empty initial chunk if there are no includes at all; handled below
-      if (content.trim().length > 0) {
-        chunks.push({
-          type: "prose",
-          chunkIndex: chunkIndex++,
-          content,
-          startLine: currentStartLine,
-          endLine: endLine1Based,
-        });
-      }
+    if (content.trim().length > 0) {
+      chunks.push({
+        type: "prose",
+        chunkIndex: chunkIndex++,
+        content,
+        startLine: currentStartLine,
+        endLine: endLine1Based,
+      });
     }
     currentLines = [];
+    chunkHeadingLevel = null;
   };
 
   for (let i = startIdx; i < lines.length; i++) {
@@ -278,6 +317,8 @@ export function splitByIncludes(rawText: string, stripFrontmatter = true): {
 
     const fenceOpen = parseFenceOpen(line);
     if (fenceOpen) {
+      if (currentLines.length === 0) currentStartLine = i + 1;
+      if (chunkHeadingLevel === null) chunkHeadingLevel = Infinity;
       activeFence = { fenceChar: fenceOpen.fenceChar, fenceLen: fenceOpen.fenceLen };
       currentLines.push(line);
       continue;
@@ -295,6 +336,7 @@ export function splitByIncludes(rawText: string, stripFrontmatter = true): {
       if (currentLines.length === 0) {
         currentStartLine = i + 1;
       }
+      if (chunkHeadingLevel === null) chunkHeadingLevel = Infinity;
       currentLines.push(line);
       continue;
     }
@@ -311,8 +353,31 @@ export function splitByIncludes(rawText: string, stripFrontmatter = true): {
       continue;
     }
 
+    if (divDepth === 0) {
+      const headingLevel = parseAtxHeadingLevel(line);
+      if (headingLevel !== null) {
+        if (chunkHeadingLevel === null) {
+          currentStartLine = i + 1;
+          chunkHeadingLevel = headingLevel;
+        } else if (
+          hasTopLevelInclude ||
+          chunkHeadingLevel === Infinity ||
+          headingLevel < chunkHeadingLevel
+        ) {
+          flushProse(i);
+          currentStartLine = i + 1;
+          chunkHeadingLevel = headingLevel;
+        }
+        currentLines.push(line);
+        continue;
+      }
+    }
+
     if (currentLines.length === 0) {
       currentStartLine = i + 1;
+    }
+    if (line.trim().length > 0 && chunkHeadingLevel === null) {
+      chunkHeadingLevel = Infinity;
     }
     currentLines.push(line);
   }
