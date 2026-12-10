@@ -1,6 +1,6 @@
 import { Idiomorph } from "idiomorph";
 import { MARKERS } from "@prozen/shared";
-import { makeCellDomId } from "./renderer.ts";
+import { makeCellDomId, makeInlineDomId } from "./renderer.ts";
 
 /**
  * Surgical DOM hydration and morphing with live cell subtree preservation.
@@ -20,6 +20,8 @@ export interface HydratedState {
   regionHosts: Map<string, HTMLElement>;
   /** file -> Map<cellId, preserved live wrapper element> */
   cellCache: Map<string, Map<string, HTMLElement>>;
+  /** file -> Map<inlineDomId, preserved live inline element (e.g. reactive OJS spans)> */
+  inlineCache: Map<string, Map<string, HTMLElement>>;
 }
 
 const REGION_START_RE = new RegExp(
@@ -177,6 +179,8 @@ function wrapBetweenComments(
 export function hydrateDocument(doc: Document): HydratedState {
   const regionHosts = new Map<string, HTMLElement>();
   const cellCache = new Map<string, Map<string, HTMLElement>>();
+  const inlineCache = new Map<string, Map<string, HTMLElement>>();
+  const inlineOccurrencesByFile = new Map<string, Map<string, number>>();
 
   const root = doc.body ?? doc.documentElement;
   const allComments = collectAllComments(root);
@@ -262,9 +266,37 @@ export function hydrateDocument(doc: Document): HydratedState {
         fileCells.set(pair.cellId, wrapper);
       }
     }
+
+    // 3. Assign deterministic IDs and cache live `.prozen-inline` elements (important for reactive OJS inlines)
+    let fileInlines = inlineCache.get(file);
+    if (!fileInlines) {
+      fileInlines = new Map();
+      inlineCache.set(file, fileInlines);
+    }
+    let fileInlineOcc = inlineOccurrencesByFile.get(file);
+    if (!fileInlineOcc) {
+      fileInlineOcc = new Map();
+      inlineOccurrencesByFile.set(file, fileInlineOcc);
+    }
+
+    const hostInlines = host.querySelectorAll<HTMLElement>(
+      `.${MARKERS.inlineClass}[${MARKERS.inlineHashAttr}]`,
+    );
+    for (const el of hostInlines) {
+      if (el.closest(".prozen-cell-wrapper")) continue;
+      const inlineId = el.getAttribute(MARKERS.inlineHashAttr);
+      if (!inlineId) continue;
+      const occ = fileInlineOcc.get(inlineId) ?? 0;
+      fileInlineOcc.set(inlineId, occ + 1);
+      const domId = makeInlineDomId(file, inlineId, occ);
+      if (!el.id) {
+        el.id = domId;
+      }
+      fileInlines.set(el.id, el);
+    }
   }
 
-  return { regionHosts, cellCache };
+  return { regionHosts, cellCache, inlineCache };
 }
 
 /**
@@ -281,8 +313,9 @@ export function morphRegion(
   if (!host) return false;
 
   const fileCells = state.cellCache.get(file) ?? new Map<string, HTMLElement>();
+  const fileInlines = state.inlineCache.get(file) ?? new Map<string, HTMLElement>();
 
-  // Before morphing, ensure our cache holds references to any currently attached cells in this host
+  // Before morphing, ensure our cache holds references to any currently attached cells & live inlines in this host
   const currentWrappers = host.querySelectorAll<HTMLElement>(`.prozen-cell-wrapper[${MARKERS.cellIdAttr}]`);
   for (const el of currentWrappers) {
     const cid = el.getAttribute(MARKERS.cellIdAttr);
@@ -292,25 +325,58 @@ export function morphRegion(
   }
   state.cellCache.set(file, fileCells);
 
+  const currentInlines = host.querySelectorAll<HTMLElement>(
+    `.${MARKERS.inlineClass}[${MARKERS.inlineHashAttr}]`,
+  );
+  for (const el of currentInlines) {
+    if (el.closest(".prozen-cell-wrapper")) continue;
+    if (el.id && el.childNodes.length > 0) {
+      fileInlines.set(el.id, el);
+    }
+  }
+  state.inlineCache.set(file, fileInlines);
+
   Idiomorph.morph(host, compiledHtml, {
     morphStyle: "innerHTML",
     callbacks: {
       beforeNodeMorphed(oldNode: Node, newNode: Node) {
-        if (
-          oldNode.nodeType === 1 &&
-          newNode.nodeType === 1 &&
-          (oldNode as Element).classList.contains("prozen-cell-wrapper") &&
-          (newNode as Element).classList.contains("prozen-cell-wrapper")
-        ) {
-          const oldCid = (oldNode as Element).getAttribute(MARKERS.cellIdAttr);
-          const newCid = (newNode as Element).getAttribute(MARKERS.cellIdAttr);
-          if (oldCid && oldCid === newCid && oldNode.childNodes.length > 0) {
-            // Update line mapping attribute for scroll sync, then skip morphing children!
-            const newLine = (newNode as Element).getAttribute(MARKERS.lineAttr);
-            if (newLine) {
-              (oldNode as Element).setAttribute(MARKERS.lineAttr, newLine);
+        if (oldNode.nodeType === 1 && newNode.nodeType === 1) {
+          const oldEl = oldNode as Element;
+          const newEl = newNode as Element;
+
+          if (
+            oldEl.classList.contains("prozen-cell-wrapper") &&
+            newEl.classList.contains("prozen-cell-wrapper")
+          ) {
+            const oldCid = oldEl.getAttribute(MARKERS.cellIdAttr);
+            const newCid = newEl.getAttribute(MARKERS.cellIdAttr);
+            if (oldCid && oldCid === newCid && oldEl.childNodes.length > 0) {
+              // Update line mapping attribute for scroll sync, then skip morphing children!
+              const newLine = newEl.getAttribute(MARKERS.lineAttr);
+              if (newLine) {
+                oldEl.setAttribute(MARKERS.lineAttr, newLine);
+              }
+              return false;
             }
-            return false;
+          }
+
+          if (
+            oldEl.classList.contains(MARKERS.inlineClass) &&
+            newEl.classList.contains(MARKERS.inlineClass)
+          ) {
+            const oldHash = oldEl.getAttribute(MARKERS.inlineHashAttr);
+            const newHash = newEl.getAttribute(MARKERS.inlineHashAttr);
+            if (
+              oldHash &&
+              oldHash === newHash &&
+              (!oldEl.id || !newEl.id || oldEl.id === newEl.id) &&
+              oldEl.childNodes.length > 0
+            ) {
+              if (newEl.id && !oldEl.id) {
+                oldEl.id = newEl.id;
+              }
+              return false;
+            }
           }
         }
         return true;
@@ -330,6 +396,20 @@ export function morphRegion(
         if (line) cached.setAttribute(MARKERS.lineAttr, line);
         el.replaceWith(cached);
       }
+    }
+  }
+
+  // Restore any cached live `.prozen-inline` elements (e.g., reactive OJS spans) that were
+  // temporarily absent on a broken backtick and just reappeared as fresh static spans!
+  const postInlines = host.querySelectorAll<HTMLElement>(
+    `.${MARKERS.inlineClass}[${MARKERS.inlineHashAttr}]`,
+  );
+  for (const el of postInlines) {
+    if (el.closest(".prozen-cell-wrapper")) continue;
+    if (!el.id) continue;
+    const cached = fileInlines.get(el.id);
+    if (cached && cached !== el && !cached.isConnected) {
+      el.replaceWith(cached);
     }
   }
 

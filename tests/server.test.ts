@@ -69,10 +69,12 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     mkdirSync(fakeFilesDir, { recursive: true });
     writeFileSync(join(fakeFilesDir, "theme.css"), "/* cached theme */");
 
-    // Simulate a Julia-generated PNG living above `paperDir` inside `workDir` (repo root)
+    // Simulate a Julia-generated PNG and WASM/CSV assets living above/in `paperDir`
     const pipelinesDir = join(workDir, "pipelines", "default");
     mkdirSync(pipelinesDir, { recursive: true });
     writeFileSync(join(pipelinesDir, "cases.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(paperDir, "duckdb.wasm"), new Uint8Array([0x00, 0x61, 0x73, 0x6d]));
+    writeFileSync(join(paperDir, "data.csv"), "x,y\n1,2\n");
 
     const shadow = buildShadowDocument(rootQmd);
     const pass1Html = `<!doctype html><html><head><link rel="stylesheet" href="custom.css"/></head><body><main>Hello Pass 1 <img src="../pipelines/default/cases.png" /></main></body></html>`;
@@ -155,6 +157,14 @@ describe("ProzenServer + Watcher + Lockfile end-to-end", () => {
     expect(pngRes.status).toBe(200);
     expect(pngRes.headers.get("content-type")).toBe("image/png");
     expect((await pngRes.arrayBuffer()).byteLength).toBe(4);
+
+    // WASM & CSV MIME types (used by OJS FileAttachment, DuckDB-WASM, WebR, Pyodide)
+    const wasmRes = await fetch(`${server.url}/duckdb.wasm`);
+    expect(wasmRes.status).toBe(200);
+    expect(wasmRes.headers.get("content-type")).toBe("application/wasm");
+    const csvRes = await fetch(`${server.url}/data.csv`);
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.headers.get("content-type")).toBe("text/csv; charset=utf-8");
 
     // 3. Path traversal blocked (encoded slash prevents client URL normalization)
     const traversalRes = await fetch(`${server.url}/..%2f..%2f..%2f..%2fetc%2fpasswd`);

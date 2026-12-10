@@ -74,6 +74,9 @@ const MIME_TYPES: Record<string, string> = {
   ".ico": "image/x-icon",
   ".pdf": "application/pdf",
   ".map": "application/json",
+  ".wasm": "application/wasm",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
 };
 
 function mimeFor(filePath: string): string {

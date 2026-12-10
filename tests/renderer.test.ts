@@ -142,4 +142,42 @@ describe("Quarto client renderer", () => {
     // Unsynced items: new_expr(), @fig-missing, #eq-brand-new, new_plot() = 4
     expect(res.unsyncedCount).toBe(4);
   });
+
+  test("renders classic knitr `r expr` inlines when manifest.knitrInlineR is true and leaves them literal otherwise", () => {
+    const rInlineId = makeInlineId(computeInlineHash("r", "nrow(mtcars)"));
+    const baseManifest = makeTestManifest();
+    baseManifest.inlines[rInlineId] = {
+      hash: rInlineId,
+      html: "32",
+      source: "nrow(mtcars)",
+    };
+
+    const src = "Rows: `r nrow(mtcars)`, new: `r ncol(mtcars)`, escaped: ``r nrow(mtcars)``.";
+
+    // Disabled (e.g., Julia/Python doc): bare `r ...` renders as literal <code>
+    const nonKnitr = renderQuartoChunk(md, src, {
+      manifest: { ...baseManifest, knitrInlineR: false },
+      file: "paper.qmd",
+      lineOffset: 1,
+      cellOccurrences: new Map(),
+      liveCellIds: new Set(),
+      unsyncedCount: 0,
+    });
+    expect(nonKnitr.html).toContain("<code>r nrow(mtcars)</code>");
+    expect(nonKnitr.unsyncedCount).toBe(0);
+
+    // Enabled (knitr doc): single-tick bare `r ...` resolves cached output & flags unsynced new exprs
+    const knitrRes = renderQuartoChunk(md, src, {
+      manifest: { ...baseManifest, knitrInlineR: true },
+      file: "paper.qmd",
+      lineOffset: 1,
+      cellOccurrences: new Map(),
+      liveCellIds: new Set(),
+      unsyncedCount: 0,
+    });
+    expect(knitrRes.html).toContain(`data-prozen-hash="${rInlineId}">32</span>`);
+    expect(knitrRes.html).toContain("[unsynced: ncol(mtcars)]");
+    expect(knitrRes.html).toContain("<code>r nrow(mtcars)</code>"); // double-backtick escaped stays literal
+    expect(knitrRes.unsyncedCount).toBe(1);
+  });
 });

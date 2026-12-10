@@ -192,11 +192,12 @@ export function parseExecutableFenceLang(info: string): string | null {
 }
 
 /**
- * Detect whether an executable cell is hidden (`#| include: false` or knitr `include=FALSE`).
+ * Detect whether an executable cell is hidden (`#| include: false`, OJS `//| include: false`,
+ * Mermaid `%%| include: false`, or knitr `include=FALSE` / `include=F`).
  */
 export function isCellHidden(info: string, body: string): boolean {
-  // Check knitr-style chunk header option: {r, include=FALSE} or {r include = false}
-  if (/\binclude\s*=\s*(?:FALSE|false)\b/.test(info)) {
+  // Check knitr-style chunk header option: {r, include=FALSE}, {r include = false}, {r, include=F}
+  if (/\binclude\s*=\s*(?:FALSE|false|F)\b/.test(info)) {
     return true;
   }
 
@@ -204,13 +205,13 @@ export function isCellHidden(info: string, body: string): boolean {
   const lines = normalizeLineEndings(body).split("\n");
   for (const line of lines) {
     if (line.trim() === "") continue;
-    const optMatch = line.match(/^\s*(?:#|\/\/|--|%)\|\s*(.*)$/);
+    const optMatch = line.match(/^\s*(?:#|\/\/|--|%%?)\|\s*(.*)$/);
     if (!optMatch) {
       // First non-option code line reached
       break;
     }
     const opt = optMatch[1]!.trim();
-    if (/^include\s*:\s*false(?:\s*(?:#.*)?)?$/i.test(opt)) {
+    if (/^include\s*:\s*false(?:\s*(?:(?:#|\/\/).*)?)?$/i.test(opt)) {
       return true;
     }
   }
@@ -399,25 +400,46 @@ export function splitByIncludes(rawText: string, stripFrontmatter = true): {
   return { frontmatter, chunks };
 }
 
+export interface ParseInlineOptions {
+  /** Also recognize classic knitr inline R syntax: `` `r expr` `` (without curly braces). */
+  allowBareR?: boolean;
+}
+
 /**
- * Parse an inline executable code span body: `{lang} expr`.
+ * Parse an inline executable code span body: `{lang} expr` (or `r expr` when `allowBareR` is true).
  * Rejects `{{lang}} expr`, `{.lang} expr`, `{=html} ...`, or empty expressions.
  */
-export function parseInlineExecutable(spanBody: string): { lang: string; expr: string } | null {
-  if (!spanBody.startsWith("{") || spanBody.startsWith("{{")) {
-    return null;
+export function parseInlineExecutable(
+  spanBody: string,
+  options?: ParseInlineOptions,
+): { lang: string; expr: string } | null {
+  if (spanBody.startsWith("{")) {
+    if (spanBody.startsWith("{{")) {
+      return null;
+    }
+    const m = spanBody.match(/^\{([a-zA-Z][a-zA-Z0-9_-]*)\}\s+([\s\S]+)$/);
+    if (!m) return null;
+    const lang = m[1]!;
+    const expr = m[2]!.trim();
+    if (!expr) return null;
+    return { lang, expr };
   }
-  const m = spanBody.match(/^\{([a-zA-Z][a-zA-Z0-9_-]*)\}\s+([\s\S]+)$/);
-  if (!m) return null;
-  const lang = m[1]!;
-  const expr = m[2]!.trim();
-  if (!expr) return null;
-  return { lang, expr };
+
+  if (options?.allowBareR) {
+    const m = spanBody.match(/^r\s+([\s\S]+)$/);
+    if (!m) return null;
+    const expr = m[1]!.trim();
+    if (!expr) return null;
+    return { lang: "r", expr };
+  }
+
+  return null;
 }
 
 /**
  * Scan prose text (outside fenced code blocks and frontmatter) for inline executable
- * code expressions `` `{lang} expr` ``, safely skipping:
+ * code expressions `` `{lang} expr` `` (and `` `r expr` `` when `options.allowBareR` is true),
+ * safely skipping:
  * - display math `$$...$$`
  * - inline math `$...$`
  * - HTML comments `<!-- ... -->`
@@ -425,7 +447,10 @@ export function parseInlineExecutable(spanBody: string): { lang: string; expr: s
  * - escaped backticks `\`
  * - non-executable code spans
  */
-export function scanInlineExecutions(text: string): InlineCodeMatch[] {
+export function scanInlineExecutions(
+  text: string,
+  options?: ParseInlineOptions,
+): InlineCodeMatch[] {
   const matches: InlineCodeMatch[] = [];
   const len = text.length;
   let i = 0;
@@ -555,7 +580,11 @@ export function scanInlineExecutions(text: string): InlineCodeMatch[] {
         if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) {
           body = body.slice(1, -1);
         }
-        const parsed = parseInlineExecutable(body);
+        const parsed = parseInlineExecutable(body, {
+          // Classic knitr `` `r expr` `` only executes with single backticks;
+          // multi-backtick spans (e.g. `` ``r expr`` ``) remain literal code.
+          allowBareR: Boolean(options?.allowBareR) && tickLen === 1,
+        });
         if (parsed) {
           const hash = computeInlineHash(parsed.lang, parsed.expr);
           matches.push({
@@ -587,7 +616,11 @@ export function scanInlineExecutions(text: string): InlineCodeMatch[] {
  * Occurrence counts for duplicate cells are scoped to this file so Pass 1 and Pass 2+
  * always agree.
  */
-export function scanQuartoDocument(rawText: string, stripFrontmatter = true): {
+export function scanQuartoDocument(
+  rawText: string,
+  stripFrontmatter = true,
+  inlineOptions?: ParseInlineOptions,
+): {
   frontmatter: FrontmatterSpan | null;
   cells: ExecutableCellMatch[];
   inlines: InlineCodeMatch[];
@@ -613,7 +646,7 @@ export function scanQuartoDocument(rawText: string, stripFrontmatter = true): {
   const flushProseForInlines = () => {
     if (proseBuffer.length === 0) return;
     const proseText = proseBuffer.join("\n");
-    const found = scanInlineExecutions(proseText);
+    const found = scanInlineExecutions(proseText, inlineOptions);
     for (const m of found) {
       inlines.push({
         ...m,

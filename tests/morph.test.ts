@@ -4,7 +4,9 @@ import {
   type PreviewManifest,
   MANIFEST_VERSION,
   computeCellHash,
+  computeInlineHash,
   makeCellId,
+  makeInlineId,
   makeRegionId,
 } from "@prozen/shared";
 import { createQuartoRenderer, renderQuartoChunk } from "../client/src/renderer.ts";
@@ -349,6 +351,143 @@ describe("DOM hydration & surgical morphing", () => {
       expect(text).toContain("UPDATED ROSS-MACDONALD");
       expect(text).toContain("UPDATED DAMPED");
       expect(text).toContain("UPDATED HABITAT");
+    } finally {
+      Object.assign(globalThis, prevGlobals);
+    }
+  });
+
+  test("preserves live reactive OJS inline DOM nodes across prose edits, paragraph splits, and broken backticks", () => {
+    const win = new Window();
+    const domGlobals = [
+      "document",
+      "Document",
+      "DOMParser",
+      "Node",
+      "Element",
+      "HTMLElement",
+      "HTMLHeadElement",
+      "HTMLBodyElement",
+      "HTMLHtmlElement",
+      "HTMLInputElement",
+      "HTMLTextAreaElement",
+      "HTMLOptionElement",
+      "HTMLSelectElement",
+      "HTMLTemplateElement",
+      "DocumentFragment",
+      "Comment",
+      "Text",
+      "SVGElement",
+    ] as const;
+
+    const prevGlobals: Record<string, unknown> = {};
+    for (const key of domGlobals) {
+      prevGlobals[key] = (globalThis as Record<string, unknown>)[key];
+      (globalThis as Record<string, unknown>)[key] = (win as unknown as Record<string, unknown>)[key];
+    }
+
+    try {
+      const file = "ojs-paper.qmd";
+      const regionId = makeRegionId(file, 0);
+      const inlineId = makeInlineId(computeInlineHash("ojs", "radius"));
+
+      // Simulate Pass-1 HTML AFTER Observable runtime has mounted its reactive output
+      // inside Quarto's empty `#ojs-element-id-1` placeholder span!
+      win.document.body.innerHTML = `
+        <main>
+          <!-- prozen:region-start file="${file}" region="${regionId}" -->
+          <p>The radius is <span class="prozen-inline" data-prozen-hash="${inlineId}"><span id="ojs-element-id-1"><span class="observablehq">42</span></span></span> meters.</p>
+          <!-- prozen:region-end file="${file}" region="${regionId}" -->
+        </main>
+      `;
+
+      const liveOjsEl = win.document.getElementById("ojs-element-id-1")!;
+      expect(liveOjsEl).not.toBeNull();
+      (liveOjsEl as unknown as { __ojsInspectorBound: boolean }).__ojsInspectorBound = true;
+
+      const hydrated = hydrateDocument(win.document as unknown as Document);
+
+      // Manifest scraped from static Pass-1 HTML only has the empty OJS placeholder!
+      const manifest: PreviewManifest = {
+        version: MANIFEST_VERSION,
+        rootFile: file,
+        projectDir: "/tmp",
+        docDir: "/tmp",
+        renderedAt: "2026-12-10T00:00:00Z",
+        watchedFiles: [file],
+        regions: {},
+        cells: {},
+        inlines: {
+          [inlineId]: {
+            hash: inlineId,
+            html: '<span id="ojs-element-id-1"></span>',
+            source: "radius",
+          },
+        },
+        xrefs: {},
+        citations: {},
+      };
+      const md = createQuartoRenderer();
+
+      // Edit 1: edit prose around the inline OJS expression
+      const compiled1 = renderQuartoChunk(md, "Updated prose with `{ojs} radius` live value!", {
+        manifest,
+        file,
+        lineOffset: 1,
+        cellOccurrences: new Map(),
+        inlineOccurrences: new Map(),
+        liveCellIds: new Set(),
+        unsyncedCount: 0,
+      });
+      morphRegion(hydrated, file, regionId, compiled1.html);
+
+      expect(win.document.body.textContent).toContain("Updated prose with 42 live value!");
+      const after1 = win.document.getElementById("ojs-element-id-1");
+      expect(after1).toBe(liveOjsEl);
+      expect((after1 as unknown as { __ojsInspectorBound: boolean }).__ojsInspectorBound).toBe(true);
+
+      // Edit 2: split paragraph so the inline OJS expression moves to a new <p>
+      const compiled2 = renderQuartoChunk(md, "First paragraph.\n\nSecond paragraph with `{ojs} radius`.", {
+        manifest,
+        file,
+        lineOffset: 1,
+        cellOccurrences: new Map(),
+        inlineOccurrences: new Map(),
+        liveCellIds: new Set(),
+        unsyncedCount: 0,
+      });
+      morphRegion(hydrated, file, regionId, compiled2.html);
+
+      const after2 = win.document.getElementById("ojs-element-id-1");
+      expect(after2).toBe(liveOjsEl);
+      expect(after2?.textContent).toBe("42");
+
+      // Edit 3: break backtick mid-keystroke, then restore it
+      const compiledBroken = renderQuartoChunk(md, "Second paragraph with `{ojs} radius.", {
+        manifest,
+        file,
+        lineOffset: 1,
+        cellOccurrences: new Map(),
+        inlineOccurrences: new Map(),
+        liveCellIds: new Set(),
+        unsyncedCount: 0,
+      });
+      morphRegion(hydrated, file, regionId, compiledBroken.html);
+      expect(win.document.getElementById("ojs-element-id-1")).toBeNull();
+
+      const compiledRestored = renderQuartoChunk(md, "Second paragraph with `{ojs} radius`!", {
+        manifest,
+        file,
+        lineOffset: 1,
+        cellOccurrences: new Map(),
+        inlineOccurrences: new Map(),
+        liveCellIds: new Set(),
+        unsyncedCount: 0,
+      });
+      morphRegion(hydrated, file, regionId, compiledRestored.html);
+
+      const restored = win.document.getElementById("ojs-element-id-1");
+      expect(restored).toBe(liveOjsEl);
+      expect(restored?.textContent).toBe("42");
     } finally {
       Object.assign(globalThis, prevGlobals);
     }

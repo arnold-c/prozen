@@ -24,6 +24,8 @@ export interface RenderContext {
   lineOffset: number;
   /** Shared across chunks of the same file */
   cellOccurrences: Map<string, number>;
+  /** Shared across chunks of the same file for deterministic inline DOM IDs */
+  inlineOccurrences?: Map<string, number>;
   /** Known live cell IDs for this file */
   liveCellIds: Set<string>;
   unsyncedCount: number;
@@ -56,6 +58,10 @@ function escapeHtml(str: string): string {
 
 export function makeCellDomId(file: string, cellId: string): string {
   return `prozen-cell-${shortHash(file, 6)}-${cellId}`;
+}
+
+export function makeInlineDomId(file: string, inlineId: string, occurrence: number): string {
+  return `prozen-inline-${shortHash(file, 6)}-${inlineId}-${occurrence}`;
 }
 
 /**
@@ -699,7 +705,8 @@ export function createQuartoRenderer(): MarkdownIt {
 
   md.renderer.rules.code_inline = (tokens, idx, options, env: RenderContext, self) => {
     const token = tokens[idx]!;
-    const parsed = parseInlineExecutable(token.content);
+    const allowBareR = Boolean(env?.manifest?.knitrInlineR) && token.markup === "`";
+    const parsed = parseInlineExecutable(token.content, { allowBareR });
     if (!parsed) {
       return defaultCodeInline(tokens, idx, options, env, self);
     }
@@ -709,7 +716,11 @@ export function createQuartoRenderer(): MarkdownIt {
     const cached = env?.manifest?.inlines?.[inlineId];
 
     if (cached) {
-      return `<span class="${MARKERS.inlineClass}" ${MARKERS.inlineHashAttr}="${escapeHtml(inlineId)}">${cached.html}</span>`;
+      const occurrences = (env.inlineOccurrences ??= new Map<string, number>());
+      const occ = occurrences.get(inlineId) ?? 0;
+      occurrences.set(inlineId, occ + 1);
+      const domId = makeInlineDomId(env.file, inlineId, occ);
+      return `<span id="${escapeHtml(domId)}" class="${MARKERS.inlineClass}" ${MARKERS.inlineHashAttr}="${escapeHtml(inlineId)}">${cached.html}</span>`;
     }
 
     recordUnsynced(env, `inline {${parsed.lang}} ${parsed.expr}`);

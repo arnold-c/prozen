@@ -293,6 +293,7 @@ export function extractManifest(
     renderedAt: new Date().toISOString(),
     watchedFiles: shadow.watchedFiles.map((abs) => toPosixRel(shadow.docDir, abs)),
     regions,
+    knitrInlineR: shadow.knitrInlineR,
     cells: shadow.cells,
     inlines,
     xrefs,

@@ -40,10 +40,14 @@ describe("parseExecutableFenceLang", () => {
 });
 
 describe("isCellHidden", () => {
-  test("detects Quarto #| include: false and knitr include=FALSE", () => {
+  test("detects Quarto #| include: false, OJS //|, Mermaid %%|, and knitr include=FALSE/F", () => {
     expect(isCellHidden("{julia}", "#| include: false\nx = 1")).toBe(true);
     expect(isCellHidden("{python}", "\n#| echo: false\n#| include: false # comment\nx = 1")).toBe(true);
     expect(isCellHidden("{r, include=FALSE}", "x <- 1")).toBe(true);
+    expect(isCellHidden("{r, include=F}", "x <- 1")).toBe(true);
+    expect(isCellHidden("{r, include=FOO}", "x <- 1")).toBe(false);
+    expect(isCellHidden("{ojs}", "//| include: false // hidden\nx = 1")).toBe(true);
+    expect(isCellHidden("{mermaid}", "%%| include: false\ngraph TD\n  A --> B")).toBe(true);
     expect(isCellHidden("{julia}", "x = 1\n#| include: false")).toBe(false);
     expect(isCellHidden("{julia}", "#| include: true\nx = 1")).toBe(false);
   });
@@ -69,6 +73,23 @@ describe("scanInlineExecutions", () => {
       "python:1 + 1",
     ]);
     expect(matches[0]!.hash).toBe(computeInlineHash("julia", "round(x, digits=2)"));
+  });
+
+  test("supports classic knitr `r expr` inline syntax only when allowBareR is enabled", () => {
+    const src = [
+      "Rows: `r nrow(df)` and unified `{r} nrow(df)`.",
+      "Escaped: ``r nrow(df)`` and `` `r nrow(df)` ``.",
+      "Non-code: `r`, `return x`, `R nrow(df)`.",
+    ].join("\n");
+
+    const disabled = scanInlineExecutions(src, { allowBareR: false });
+    expect(disabled.map((m) => `${m.lang}:${m.expr}`)).toEqual(["r:nrow(df)"]);
+
+    const enabled = scanInlineExecutions(src, { allowBareR: true });
+    expect(enabled.map((m) => `${m.lang}:${m.expr}`)).toEqual(["r:nrow(df)", "r:nrow(df)"]);
+    // Both syntaxes hash identically
+    expect(enabled[0]!.hash).toBe(enabled[1]!.hash);
+    expect(enabled[0]!.hash).toBe(computeInlineHash("r", "nrow(df)"));
   });
 });
 

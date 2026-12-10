@@ -67,6 +67,8 @@ export interface PreviewManifest {
   watchedFiles: string[];
   /** Relative POSIX path (from docDir) -> ordered prose regions belonging to that file */
   regions: Record<string, RegionInfo[]>;
+  /** True when the document uses knitr (enables bare `` `r expr` `` inline R syntax) */
+  knitrInlineR?: boolean;
   /** Cell ID (scoped per file) -> metadata */
   cells: Record<string, CellInfo>;
   /** Inline ID (i_<hash>) -> evaluated HTML + original expression */

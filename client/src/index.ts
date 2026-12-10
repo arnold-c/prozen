@@ -387,6 +387,7 @@ class ProzenClient {
     const { chunks } = splitByIncludes(content, true);
     const proseChunks = chunks.filter((c) => c.type === "prose");
     const cellOccurrences = new Map<string, number>();
+    const inlineOccurrences = new Map<string, number>();
     const liveCellIds = new Set<string>(this.hydrated.cellCache.get(file)?.keys() ?? []);
 
     const fileReasons: string[] = [];
@@ -398,6 +399,7 @@ class ProzenClient {
         file,
         lineOffset: chunk.startLine,
         cellOccurrences,
+        inlineOccurrences,
         liveCellIds,
         unsyncedCount: 0,
         unsyncedReasons: [],

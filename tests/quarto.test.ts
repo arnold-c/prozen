@@ -114,4 +114,74 @@ describe("buildShadowDocument", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("detects knitr engine for bare `r expr` inlines while respecting jupyter/engine overrides and OJS cells", () => {
+    const dir = mkdtempSync(join(tmpdir(), "prozen-langs-"));
+    try {
+      const { mkdirSync } = require("node:fs") as typeof import("node:fs");
+      mkdirSync(join(dir, "sections"), { recursive: true });
+
+      // 1. Auto-detected knitr via `{r}` in an included file enables bare `r expr` in root prose
+      writeFileSync(
+        join(dir, "r-paper.qmd"),
+        "---\ntitle: R Paper\n---\n\nCount is `r nrow(df)`.\n\n{{< include sections/_r.qmd >}}\n",
+      );
+      writeFileSync(
+        join(dir, "sections", "_r.qmd"),
+        "```{r, include=F}\ndf <- mtcars\n```\n\n```{r}\nplot(df)\n```\n",
+      );
+      const rShadow = buildShadowDocument(join(dir, "r-paper.qmd"));
+      expect(rShadow.knitrInlineR).toBe(true);
+      expect(Object.values(rShadow.inlineSources)).toContain("nrow(df)");
+      expect(rShadow.shadowContent).toContain("[`r nrow(df)`]{.");
+      // Only the visible `{r}` cell should be wrapped (`include=F` setup cell skipped)
+      expect(Object.keys(rShadow.cells)).toHaveLength(1);
+
+      // 2. Explicit `engine: knitr` enables bare `r expr` even with no code blocks
+      writeFileSync(
+        join(dir, "knitr-only.qmd"),
+        "---\ntitle: Inline Only\nengine: knitr\n---\n\nValue is `r 2 + 2`.\n",
+      );
+      const knitrOnly = buildShadowDocument(join(dir, "knitr-only.qmd"));
+      expect(knitrOnly.knitrInlineR).toBe(true);
+      expect(Object.values(knitrOnly.inlineSources)).toContain("2 + 2");
+
+      // 3. Explicit `jupyter: ir` disables bare `r expr` so literal `r = 5` is untouched
+      writeFileSync(
+        join(dir, "ir-jupyter.qmd"),
+        "---\ntitle: IRkernel\njupyter: ir\n---\n\nLiteral `r = 5` and inline `{r} 2 + 2`.\n\n```{r}\nx <- 1\n```\n",
+      );
+      const irShadow = buildShadowDocument(join(dir, "ir-jupyter.qmd"));
+      expect(irShadow.knitrInlineR).toBe(false);
+      expect(Object.values(irShadow.inlineSources)).toEqual(["2 + 2"]);
+
+      // 4. OJS hidden cell (`//| include: false`), visible cell, and inline `{ojs}`
+      writeFileSync(
+        join(dir, "ojs-doc.qmd"),
+        [
+          "---",
+          "title: OJS Doc",
+          "---",
+          "",
+          "```{ojs}",
+          "//| include: false",
+          "hiddenVal = 1",
+          "```",
+          "",
+          "Radius is `{ojs} radius`.",
+          "",
+          "```{ojs}",
+          "viewof radius = Inputs.range([1, 10])",
+          "```",
+        ].join("\n"),
+      );
+      const ojsShadow = buildShadowDocument(join(dir, "ojs-doc.qmd"));
+      expect(ojsShadow.knitrInlineR).toBe(false);
+      expect(Object.values(ojsShadow.cells)).toHaveLength(1);
+      expect(Object.values(ojsShadow.cells)[0]!.lang).toBe("ojs");
+      expect(Object.values(ojsShadow.inlineSources)).toEqual(["radius"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

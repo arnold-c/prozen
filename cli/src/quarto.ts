@@ -39,6 +39,8 @@ export interface ShadowBuildResult {
   watchedCssFiles: string[];
   /** Relative POSIX path (from docDir) -> ordered regions */
   regions: Record<string, RegionInfo[]>;
+  /** True when document uses knitr (enables bare `` `r expr` `` inline R syntax) */
+  knitrInlineR: boolean;
   /** Keyed by `${relFile}::${cellId}` and also accessible per file */
   cells: Record<string, CellInfo>;
   /** inlineId -> original expression */
@@ -123,15 +125,26 @@ function extractYamlResourcePaths(yamlText: string): {
   bibs: string[];
   css: string[];
   htmlFormat: string | null;
+  engine: string | null;
+  hasJupyter: boolean;
 } {
   const bibs: string[] = [];
   const css: string[] = [];
   let htmlFormat: string | null = null;
-  if (!yamlText.trim()) return { bibs, css, htmlFormat };
+  let engine: string | null = null;
+  let hasJupyter = false;
+  if (!yamlText.trim()) return { bibs, css, htmlFormat, engine, hasJupyter };
 
   try {
     const parsed = YAML.parse(yamlText) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== "object") return { bibs, css, htmlFormat };
+    if (!parsed || typeof parsed !== "object") return { bibs, css, htmlFormat, engine, hasJupyter };
+
+    if (typeof parsed.engine === "string" && parsed.engine.trim()) {
+      engine = parsed.engine.trim().toLowerCase();
+    }
+    if (parsed.jupyter !== undefined && parsed.jupyter !== null && parsed.jupyter !== false) {
+      hasJupyter = true;
+    }
 
     bibs.push(...asStringArray(parsed.bibliography));
     css.push(...asStringArray(parsed.css));
@@ -165,7 +178,7 @@ function extractYamlResourcePaths(yamlText: string): {
     // Malformed YAML frontmatter shouldn't crash discovery; Quarto itself will report syntax errors.
   }
 
-  return { bibs, css, htmlFormat };
+  return { bibs, css, htmlFormat, engine, hasJupyter };
 }
 
 function escapeCommentAttr(val: string): string {
@@ -182,8 +195,9 @@ function makeRawHtmlBlock(comment: string): string {
 function instrumentInlineProse(
   proseText: string,
   inlineSources: Record<string, string>,
+  allowBareR = false,
 ): string {
-  const matches = scanInlineExecutions(proseText);
+  const matches = scanInlineExecutions(proseText, { allowBareR });
   if (matches.length === 0) return proseText;
 
   let out = proseText;
@@ -207,6 +221,7 @@ export function instrumentProseChunk(
   cellsOut: Record<string, CellInfo>,
   inlineSources: Record<string, string>,
   expandEmbeddedInclude?: (targetPath: string, line: number) => string,
+  allowBareInlineR = false,
 ): string {
   const lines = normalizeLineEndings(chunkContent).split("\n");
   const outParts: string[] = [];
@@ -214,7 +229,7 @@ export function instrumentProseChunk(
 
   const flushProse = () => {
     if (proseBuf.length === 0) return;
-    outParts.push(instrumentInlineProse(proseBuf.join("\n"), inlineSources));
+    outParts.push(instrumentInlineProse(proseBuf.join("\n"), inlineSources, allowBareInlineR));
     proseBuf = [];
   };
 
@@ -323,11 +338,15 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
   const cells: Record<string, CellInfo> = {};
   const inlineSources: Record<string, string> = {};
 
-  // Check project-level _quarto.yml for bibliography / css
+  // Check project-level _quarto.yml for bibliography / css / engine
+  let projectEngine: string | null = null;
+  let projectHasJupyter = false;
   for (const cfgName of ["_quarto.yml", "_quarto.yaml"]) {
     const cfgPath = join(projectDir, cfgName);
     if (existsSync(cfgPath)) {
-      const { bibs, css } = extractYamlResourcePaths(readFileSync(cfgPath, "utf8"));
+      const { bibs, css, engine, hasJupyter } = extractYamlResourcePaths(readFileSync(cfgPath, "utf8"));
+      if (engine && !projectEngine) projectEngine = engine;
+      if (hasJupyter) projectHasJupyter = true;
       for (const b of bibs) {
         const abs = resolve(projectDir, b);
         if (existsSync(abs)) watchedBibSet.add(abs);
@@ -342,6 +361,15 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
   let rootFrontmatterRaw: string | null = null;
   let targetFormat = "html";
   const activeStack = new Set<string>();
+  const fileTextCache = new Map<string, string>();
+
+  function readCachedQmd(canonical: string): string {
+    const hit = fileTextCache.get(canonical);
+    if (hit !== undefined) return hit;
+    const content = normalizeLineEndings(readFileSync(canonical, "utf8"));
+    fileTextCache.set(canonical, content);
+    return content;
+  }
 
   function resolveIncludeTarget(currentFile: string, targetPath: string): string {
     // 1. Project-root relative path (leading `/`), e.g. `{{< include /_includes/foo.qmd >}}`
@@ -370,6 +398,62 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     return fromDoc;
   }
 
+  function detectKnitrInlineR(): boolean {
+    const rootRaw = readCachedQmd(rootAbsPath);
+    const { frontmatter: rootFm } = splitByIncludes(rootRaw, true);
+    const rootYaml = rootFm ? extractYamlResourcePaths(rootFm.yaml) : null;
+    const effectiveEngine = rootYaml?.engine ?? projectEngine;
+    if (effectiveEngine === "knitr") return true;
+    if (effectiveEngine !== null) return false;
+    if (rootYaml?.hasJupyter || projectHasJupyter) return false;
+
+    const visited = new Set<string>();
+    const hasRCellInTree = (absPath: string): boolean => {
+      const canonical = resolve(absPath);
+      if (visited.has(canonical) || !existsSync(canonical)) return false;
+      visited.add(canonical);
+
+      const raw = readCachedQmd(canonical);
+      const { chunks } = splitByIncludes(raw, true);
+      for (const chunk of chunks) {
+        if (chunk.type === "include") {
+          const targetAbs = resolveIncludeTarget(canonical, chunk.targetPath);
+          if (hasRCellInTree(targetAbs)) return true;
+        } else {
+          const lines = chunk.content.split("\n");
+          let activeFence: { fenceChar: "`" | "~"; fenceLen: number } | null = null;
+          for (const line of lines) {
+            if (activeFence) {
+              if (isFenceClose(line, activeFence.fenceChar, activeFence.fenceLen)) {
+                activeFence = null;
+              }
+              continue;
+            }
+            const fence = parseFenceOpen(line);
+            if (fence) {
+              const lang = parseExecutableFenceLang(fence.info);
+              if (lang && lang.toLowerCase() === "r") {
+                return true;
+              }
+              activeFence = { fenceChar: fence.fenceChar, fenceLen: fence.fenceLen };
+              continue;
+            }
+            const embeddedInc = parseIncludeDirective(line);
+            if (embeddedInc) {
+              const targetAbs = resolveIncludeTarget(canonical, embeddedInc);
+              if (hasRCellInTree(targetAbs)) return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    return hasRCellInTree(rootAbsPath);
+  }
+
+  const knitrInlineR = detectKnitrInlineR();
+
   function expandFile(
     absPath: string,
     isRoot: boolean,
@@ -388,7 +472,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     activeStack.add(canonical);
     watchedQmdSet.add(canonical);
 
-    const raw = normalizeLineEndings(readFileSync(canonical, "utf8"));
+    const raw = readCachedQmd(canonical);
     const relFile = toPosixRel(docDir, canonical);
     const { frontmatter, chunks } = splitByIncludes(raw, true);
 
@@ -443,6 +527,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
               false,
             );
           },
+          knitrInlineR,
         );
 
         if (wrapRegions) {
@@ -493,6 +578,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     watchedBibFiles,
     watchedCssFiles,
     regions,
+    knitrInlineR,
     cells,
     inlineSources,
   };
