@@ -417,9 +417,22 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
     const domGlobals = [
       "window",
       "document",
+      "Document",
+      "DocumentFragment",
+      "DOMParser",
+      "Comment",
       "HTMLElement",
+      "HTMLInputElement",
+      "HTMLTextAreaElement",
+      "HTMLTemplateElement",
+      "HTMLHeadElement",
+      "HTMLStyleElement",
+      "HTMLOptionElement",
+      "HTMLSelectElement",
+      "Text",
       "Element",
       "Node",
+      "NodeFilter",
       "localStorage",
       "sessionStorage",
       "location",
@@ -472,6 +485,100 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
       horizBtn.click();
       expect(win.document.documentElement.getAttribute("data-prozen-edit-layout")).toBe("split");
       expect(configBtn.textContent).toBe("Edit: H-Split ⚙");
+    } finally {
+      win.close();
+      for (const [k, v] of Object.entries(prevGlobals)) {
+        (globalThis as Record<string, unknown>)[k] = v;
+      }
+    }
+  });
+
+  test("ProzenClient.bootLocalSandbox renders offline without network and preserves frozen cell DOM nodes", () => {
+    const win = new Window({ url: "http://localhost:4321/demo-frame/" });
+    const domGlobals = [
+      "window",
+      "document",
+      "Document",
+      "DocumentFragment",
+      "DOMParser",
+      "Comment",
+      "HTMLElement",
+      "HTMLInputElement",
+      "HTMLTextAreaElement",
+      "HTMLTemplateElement",
+      "HTMLHeadElement",
+      "HTMLStyleElement",
+      "HTMLOptionElement",
+      "HTMLSelectElement",
+      "Text",
+      "Element",
+      "Node",
+      "NodeFilter",
+      "localStorage",
+      "sessionStorage",
+      "location",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+    ] as const;
+
+    const prevGlobals: Record<string, unknown> = {};
+    for (const key of domGlobals) {
+      prevGlobals[key] = (globalThis as Record<string, unknown>)[key];
+      (globalThis as Record<string, unknown>)[key] = (win as unknown as Record<string, unknown>)[key];
+    }
+
+    try {
+      const file = "demo.qmd";
+      const regionId = makeRegionId(file, 0);
+      const cellHash = computeCellHash("{r}", "plot(x, y)");
+      const cellId = makeCellId(cellHash, 0);
+      const qmd = ["# Demo", "", "Original prose.", "", "```{r}", "plot(x, y)", "```"].join("\n");
+
+      win.document.write(
+        `<!doctype html><html><head></head><body><main>` +
+          `<!-- ${MARKERS.regionStartPrefix} file="${file}" region="${regionId}" -->` +
+          `<p>Initial</p>` +
+          `<!-- ${MARKERS.cellStartPrefix} id="${cellId}" -->` +
+          `<div class="cell"><div id="live-widget" data-state="untouched">widget</div></div>` +
+          `<!-- ${MARKERS.cellEndPrefix} id="${cellId}" -->` +
+          `<!-- ${MARKERS.regionEndPrefix} file="${file}" region="${regionId}" -->` +
+          `</main></body></html>`,
+      );
+      win.document.close();
+
+      const widgetBefore = win.document.getElementById("live-widget")!;
+      const manifest: PreviewManifest = {
+        ...makeManifest(),
+        rootFile: file,
+        watchedFiles: [file],
+        cells: {
+          [cellId]: {
+            id: cellId,
+            file,
+            lang: "{r}",
+            hash: cellHash,
+            occurrence: 0,
+          },
+        },
+      };
+
+      const client = new ProzenClient({ autoConnect: false });
+      client.bootLocalSandbox({ manifest, files: { [file]: qmd }, statusLabel: "Live Sandbox" });
+
+      const doc = win.document as unknown as Document;
+      expect(doc.querySelector(".prozen-status-text")?.textContent).toBe("Live Sandbox");
+      expect(doc.querySelector<HTMLButtonElement>(".prozen-resync-btn")?.style.display).toBe("none");
+      expect(doc.querySelector<HTMLButtonElement>(".prozen-render-btn")?.style.display).toBe("none");
+      expect(doc.querySelector<HTMLButtonElement>(".prozen-comments-btn")?.style.display).not.toBe("none");
+      expect(doc.body.textContent).toContain("Original prose.");
+
+      // Frozen cell DOM node is identical object reference (never detached or reset)
+      expect(win.document.getElementById("live-widget")).toBe(widgetBefore);
+
+      // Resetting restores original text while keeping frozen widget untouched
+      client.resetLocalSandbox({ [file]: qmd.replace("Original prose.", "Reset prose.") });
+      expect(doc.body.textContent).toContain("Reset prose.");
+      expect(win.document.getElementById("live-widget")).toBe(widgetBefore);
     } finally {
       win.close();
       for (const [k, v] of Object.entries(prevGlobals)) {

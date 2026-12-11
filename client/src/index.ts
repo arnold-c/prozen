@@ -18,6 +18,7 @@ import {
   encodeSyncStep1Frame,
   encodeSyncUpdateFrame,
   encoding,
+  getCommentsArray,
   getFilesMap,
   makeRegionId,
   splitByIncludes,
@@ -215,6 +216,13 @@ function defaultCapabilitiesForMode(mode: "local" | "relay", browserEdit: boolea
   };
 }
 
+export interface LocalSandboxConfig {
+  manifest: PreviewManifest;
+  files: Record<string, string>;
+  /** Optional custom status pill label (defaults to "Live Sandbox") */
+  statusLabel?: string;
+}
+
 export class ProzenClient {
   private md = createQuartoRenderer();
   private hydrated: HydratedState;
@@ -259,6 +267,7 @@ export class ProzenClient {
   private previewCursor = new PreviewCursorController();
 
   private connected = false;
+  private sandboxStatusLabel: string | null = null;
   private syncing = false;
   private rendering = false;
   private renderNotice: string | null = null;
@@ -1004,6 +1013,8 @@ export class ProzenClient {
         this.transport === "sse" ? "Connected via HTTP/SSE fallback (proxy-safe)" : "";
       if (this.isPreviewingRevision) {
         this.statusTextEl.textContent = `Previewing history`;
+      } else if (this.sandboxStatusLabel) {
+        this.statusTextEl.textContent = this.sandboxStatusLabel;
       } else if (this.mode === "relay" && !this.capabilities.canEdit) {
         const roleLabel = this.role === "commenter" ? "Commenter" : "Viewer";
         this.statusTextEl.textContent = `${roleLabel}${peerSuffix}`;
@@ -1959,6 +1970,72 @@ export class ProzenClient {
     }
   }
 
+  public bootLocalSandbox(config: LocalSandboxConfig): void {
+    this.connected = true;
+    this.sandboxStatusLabel = config.statusLabel ?? "Live Sandbox";
+    this.scrollBtn.style.display = "none";
+
+    this.handleMessage({
+      type: "connected",
+      manifest: config.manifest,
+      syncing: false,
+      rendering: false,
+      editors: [],
+      browserEdit: true,
+      crdt: false,
+      mode: "local",
+      capabilities: {
+        canEdit: true,
+        canComment: true,
+        commentLevel: "moderate",
+        canResync: false,
+        canFullRender: false,
+        canCheckpoint: false,
+        canRollback: false,
+        canViewHistory: false,
+        canBranch: false,
+      },
+    });
+
+    const filesMap = getFilesMap(this.ydoc);
+    this.ydoc.transact(() => {
+      for (const [relFile, content] of Object.entries(config.files)) {
+        const yText = new Y.Text();
+        yText.insert(0, content);
+        filesMap.set(relFile, yText);
+        this.staleFiles.add(relFile);
+      }
+    }, REMOTE_WS_ORIGIN);
+
+    this.onInitialCrdtSynced();
+  }
+
+  public resetLocalSandbox(files: Record<string, string>): void {
+    if (this.activeEditor) {
+      this.closeBlockEditor();
+    }
+    const filesMap = getFilesMap(this.ydoc);
+    const commentsArray = getCommentsArray(this.ydoc);
+    this.ydoc.transact(() => {
+      for (const [relFile, content] of Object.entries(files)) {
+        let yText = filesMap.get(relFile);
+        if (!yText) {
+          yText = new Y.Text();
+          filesMap.set(relFile, yText);
+        }
+        if (yText.length > 0) {
+          yText.delete(0, yText.length);
+        }
+        yText.insert(0, content);
+      }
+      if (commentsArray.length > 0) {
+        commentsArray.delete(0, commentsArray.length);
+      }
+    }, REMOTE_WS_ORIGIN);
+    this.commentsPanel.refreshMarkers();
+    this.updateCommentsBadge();
+  }
+
   private reloadStylesheets(): void {
     const bust = `prozen_t=${Date.now()}`;
     const links = document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]');
@@ -1977,9 +2054,21 @@ if (
   typeof document !== "undefined" &&
   !(globalThis as { __PROZEN_NO_AUTOBOOT__?: boolean }).__PROZEN_NO_AUTOBOOT__
 ) {
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => new ProzenClient());
-  } else {
+  const boot = () => {
+    const sandboxCfg = (globalThis as { __PROZEN_SANDBOX__?: LocalSandboxConfig })
+      .__PROZEN_SANDBOX__;
+    if (sandboxCfg) {
+      const client = new ProzenClient({ autoConnect: false });
+      client.bootLocalSandbox(sandboxCfg);
+      (globalThis as { __PROZEN_SANDBOX_CLIENT__?: ProzenClient }).__PROZEN_SANDBOX_CLIENT__ =
+        client;
+      return;
+    }
     new ProzenClient();
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
   }
 }
