@@ -1,5 +1,5 @@
 ## Introduction {#sec-intro}
 
 Malaria transmission depends strongly on temperature [@mordecai2013; see @smith2020, p. 12].
-As shown by @mordecai2013, thermal optima govern vector competence, with baseline ratio `{julia} 3`.
+As shown by @mordecai2013, thermal optima govern vector competence, with baseline ratio `{julia} 4`.
 See @fig-cases and @sec-results for full details.
