@@ -6,6 +6,7 @@ import {
   type RelayRevisionDetail,
   MANIFEST_VERSION,
   Y,
+  addAnchoredComment,
   getOrCreateFileText,
   listAnchoredComments,
 } from "@prozen/shared";
@@ -881,6 +882,205 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(panel.markersLayerEl.querySelectorAll(".prozen-comment-bubble").length).toBe(0);
     expect(panel.popoverEl.style.display).toBe("none");
     expect(p1.hasAttribute("data-prozen-has-comments")).toBe(false);
+
+    panel.destroy();
+    doc.destroy();
+  });
+
+  test("ProzenClient hides History button when canViewHistory=false and ProzenCommentsPanel gates Resolve/Delete by commentLevel (own, resolve, moderate, none)", () => {
+    installDom(`<!doctype html>
+      <html>
+        <head>
+          <meta name="prozen-mode" content="relay" />
+          <meta name="prozen-base-path" content="/s/paper-perms" />
+          <meta name="prozen-branch" content="main" />
+        </head>
+        <body>
+          <main>
+            <p id="p1" data-prozen-editable="true" data-prozen-file="paper.qmd" data-prozen-line="3" data-prozen-line-end="4">Shared paragraph text for comments.</p>
+          </main>
+        </body>
+      </html>`);
+
+    const client = new ProzenClient();
+    const manifest = {
+      version: MANIFEST_VERSION,
+      rootFile: "paper.qmd",
+      projectDir: "/paper",
+      docDir: "/paper",
+      renderedAt: "2026-12-11T00:00:00Z",
+      watchedFiles: ["paper.qmd"],
+      regions: {},
+      cells: {},
+      inlines: {},
+      xrefs: {},
+      citations: {},
+    };
+
+    // 1. Default viewer (canViewHistory: false) -> History button is hidden
+    client.handleMessage({
+      type: "connected",
+      manifest,
+      syncing: false,
+      editors: [],
+      browserEdit: false,
+      crdt: true,
+      mode: "relay",
+      role: "viewer",
+      user: { name: "Reader", email: "reader@uni.edu" },
+      sessionId: "paper-perms",
+      branchId: "main",
+      branches: [
+        {
+          id: "main",
+          name: "main",
+          baseRevisionId: "rev_0",
+          headRevisionId: "rev_1",
+          pass1VersionId: "p1_1",
+          createdBy: "host@lab.org",
+          createdAt: "2026-12-11T00:00:00Z",
+          status: "active",
+        },
+      ],
+      capabilities: {
+        canEdit: false,
+        canComment: false,
+        canCheckpoint: false,
+        canRollback: false,
+        canBranch: false,
+        canResync: false,
+        canFullRender: false,
+        canViewHistory: false,
+        allowedBranches: "main",
+        commentLevel: "none",
+      },
+    });
+    const historyBtn = document.querySelector<HTMLButtonElement>(".prozen-history-btn")!;
+    expect(historyBtn.style.display).toBe("none");
+
+    // 2. Main-only commenter (canViewHistory: true, allowedBranches: "main") -> History button visible, branch selector disabled
+    client.handleMessage({
+      type: "connected",
+      manifest,
+      syncing: false,
+      editors: [],
+      browserEdit: false,
+      crdt: true,
+      mode: "relay",
+      role: "commenter",
+      user: { name: "Bob", email: "bob@uni.edu" },
+      sessionId: "paper-perms",
+      branchId: "main",
+      branches: [
+        {
+          id: "main",
+          name: "main",
+          baseRevisionId: "rev_0",
+          headRevisionId: "rev_1",
+          pass1VersionId: "p1_1",
+          createdBy: "host@lab.org",
+          createdAt: "2026-12-11T00:00:00Z",
+          status: "active",
+        },
+      ],
+      capabilities: {
+        canEdit: false,
+        canComment: true,
+        canCheckpoint: false,
+        canRollback: false,
+        canBranch: false,
+        canResync: false,
+        canFullRender: false,
+        canViewHistory: true,
+        allowedBranches: "main",
+        commentLevel: "own",
+      },
+    });
+    expect(historyBtn.style.display).not.toBe("none");
+    const branchSelect = document.querySelector<HTMLSelectElement>("#prozen-branch-select")!;
+    expect(branchSelect.disabled).toBe(true);
+
+    // 3. Verify ProzenCommentsPanel per-comment Resolve/Delete button gating for own / resolve / moderate / none
+    const doc = new Y.Doc();
+    getOrCreateFileText(doc, "paper.qmd", "# Title\n\nShared paragraph text for comments.\n");
+    const aliceComment = addAnchoredComment(doc, {
+      file: "paper.qmd",
+      startOffset: 9,
+      endOffset: 25,
+      exactQuote: "Shared paragraph",
+      body: "Alice's thread",
+      author: { name: "Alice", color: "#2563eb", email: "alice@uni.edu" },
+    })!;
+    const bobComment = addAnchoredComment(doc, {
+      file: "paper.qmd",
+      startOffset: 26,
+      endOffset: 43,
+      exactQuote: "text for comments",
+      body: "Bob's own thread",
+      author: { name: "Bob", color: "#059669", email: "bob@uni.edu" },
+    })!;
+
+    const panel = new ProzenCommentsPanel({
+      doc,
+      canComment: true,
+      commentLevel: "own",
+      getUser: () => ({ name: "Bob", color: "#059669", email: "bob@uni.edu" }),
+      onJumpToFileLine: () => {},
+    });
+    panel.open();
+
+    // Level "own": Bob can reply to Alice's card, CANNOT resolve/delete Alice's card, CAN resolve/delete own card
+    const aliceCardOwn = panel.drawerEl.querySelector<HTMLElement>(
+      `.prozen-comment-card[data-comment-id="${aliceComment.id}"]`,
+    )!;
+    const bobCardOwn = panel.drawerEl.querySelector<HTMLElement>(
+      `.prozen-comment-card[data-comment-id="${bobComment.id}"]`,
+    )!;
+    expect(aliceCardOwn.querySelector(".prozen-comment-resolve-btn")).toBeNull();
+    expect(aliceCardOwn.querySelector(".prozen-comment-delete-btn")).toBeNull();
+    expect(aliceCardOwn.querySelector(".prozen-reply-form")).not.toBeNull();
+    expect(bobCardOwn.querySelector(".prozen-comment-resolve-btn")).not.toBeNull();
+    expect(bobCardOwn.querySelector(".prozen-comment-delete-btn")).not.toBeNull();
+
+    // Check inline hover popover matches "own" level too!
+    const bubble = panel.markersLayerEl.querySelector<HTMLButtonElement>(".prozen-comment-bubble")!;
+    bubble.dispatchEvent(new window.MouseEvent("mouseenter", { bubbles: false }));
+    const alicePopOwn = panel.popoverEl.querySelector<HTMLElement>(
+      `.prozen-comment-popover-item[data-comment-id="${aliceComment.id}"]`,
+    )!;
+    const bobPopOwn = panel.popoverEl.querySelector<HTMLElement>(
+      `.prozen-comment-popover-item[data-comment-id="${bobComment.id}"]`,
+    )!;
+    expect(alicePopOwn.querySelector(".prozen-popover-resolve-btn")).toBeNull();
+    expect(alicePopOwn.querySelector(".prozen-popover-delete-btn")).toBeNull();
+    expect(alicePopOwn.querySelector(".prozen-popover-reply-form")).not.toBeNull();
+    expect(bobPopOwn.querySelector(".prozen-popover-resolve-btn")).not.toBeNull();
+    expect(bobPopOwn.querySelector(".prozen-popover-delete-btn")).not.toBeNull();
+
+    // Level "resolve": Bob CAN resolve Alice's thread, still CANNOT delete Alice's thread (can delete own)
+    panel.setCommentPermissions({ canComment: true, commentLevel: "resolve" });
+    const aliceCardResolve = panel.drawerEl.querySelector<HTMLElement>(
+      `.prozen-comment-card[data-comment-id="${aliceComment.id}"]`,
+    )!;
+    expect(aliceCardResolve.querySelector(".prozen-comment-resolve-btn")).not.toBeNull();
+    expect(aliceCardResolve.querySelector(".prozen-comment-delete-btn")).toBeNull();
+
+    // Level "moderate": Bob CAN resolve AND delete Alice's thread
+    panel.setCommentPermissions({ canComment: true, commentLevel: "moderate" });
+    const aliceCardMod = panel.drawerEl.querySelector<HTMLElement>(
+      `.prozen-comment-card[data-comment-id="${aliceComment.id}"]`,
+    )!;
+    expect(aliceCardMod.querySelector(".prozen-comment-resolve-btn")).not.toBeNull();
+    expect(aliceCardMod.querySelector(".prozen-comment-delete-btn")).not.toBeNull();
+
+    // Level "none": read-only (no reply, resolve, or delete anywhere)
+    panel.setCommentPermissions({ canComment: false, commentLevel: "none" });
+    const bobCardNone = panel.drawerEl.querySelector<HTMLElement>(
+      `.prozen-comment-card[data-comment-id="${bobComment.id}"]`,
+    )!;
+    expect(bobCardNone.querySelector(".prozen-comment-resolve-btn")).toBeNull();
+    expect(bobCardNone.querySelector(".prozen-comment-delete-btn")).toBeNull();
+    expect(bobCardNone.querySelector(".prozen-reply-form")).toBeNull();
 
     panel.destroy();
     doc.destroy();

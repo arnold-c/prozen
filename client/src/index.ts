@@ -182,6 +182,12 @@ function defaultCapabilitiesForMode(mode: "local" | "relay", browserEdit: boolea
       canBranch: browserEdit,
       canResync: false,
       canFullRender: false,
+      canViewHistory: true,
+      canViewAllBranches: false,
+      allowedBranches: "main",
+      commentLevel: browserEdit ? "moderate" : "own",
+      canResolveAnyComment: browserEdit,
+      canDeleteAnyComment: browserEdit,
     };
   }
   return {
@@ -192,6 +198,12 @@ function defaultCapabilitiesForMode(mode: "local" | "relay", browserEdit: boolea
     canBranch: false,
     canResync: true,
     canFullRender: true,
+    canViewHistory: false,
+    canViewAllBranches: false,
+    allowedBranches: "main",
+    commentLevel: "moderate",
+    canResolveAnyComment: true,
+    canDeleteAnyComment: true,
   };
 }
 
@@ -643,6 +655,7 @@ export class ProzenClient {
     this.commentsPanel = new ProzenCommentsPanel({
       doc: this.ydoc,
       canComment: this.capabilities.canComment,
+      commentLevel: this.capabilities.commentLevel,
       getUser: () => this.userIdentity,
       getUserIdentity: () => ({
         name: this.userIdentity.name,
@@ -666,7 +679,7 @@ export class ProzenClient {
       },
     });
 
-    if (this.mode === "relay") {
+    if (this.mode === "relay" && this.capabilities.canViewHistory !== false) {
       this.ensureHistoryPanel();
     }
   }
@@ -789,10 +802,12 @@ export class ProzenClient {
     this.resyncBtn.style.display = this.capabilities.canResync ? "" : "none";
     this.renderBtn.style.display = this.capabilities.canFullRender ? "" : "none";
 
-    // History button visible in relay mode with active branch label
-    if (this.mode === "relay") {
+    const canViewHistory = this.capabilities.canViewHistory !== false;
+    // History button visible in relay mode once capabilities arrive (or if restored open on branch switch)
+    if (this.mode === "relay" && canViewHistory) {
       this.ensureHistoryPanel();
-      this.historyBtn.style.display = "";
+      const showBtn = this.manifest !== null || Boolean(this.historyPanel?.isOpen());
+      this.historyBtn.style.display = showBtn ? "" : "none";
       this.historyBtn.textContent =
         this.branchId && this.branchId !== "main"
           ? `History (${this.branchId})`
@@ -800,11 +815,14 @@ export class ProzenClient {
       this.historyPanel?.updateCapabilities(this.capabilities);
     } else {
       this.historyBtn.style.display = "none";
+      this.historyBtn.classList.remove("active");
+      this.historyPanel?.exitPreview();
+      this.historyPanel?.close();
     }
 
     // Comments button visible whenever commenting is permitted or comments exist
     this.updateCommentsBadge();
-    this.commentsPanel?.setCanComment(this.capabilities.canComment);
+    this.commentsPanel?.setCapabilities(this.capabilities);
 
     // Hide Edit config button for read-only viewer/commenter roles on relay
     if (this.mode === "relay" && !this.capabilities.canEdit) {

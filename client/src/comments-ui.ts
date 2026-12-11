@@ -1,10 +1,13 @@
 import {
+  type CommentPermissionLevel,
   type ProzenCommentAnchor,
   type ProzenUserIdentity,
+  type SessionCapabilities,
   MARKERS,
   Y,
   addAnchoredComment,
   deleteAnchoredComment,
+  effectiveCommentLevel,
   getCommentsArray,
   getFilesMap,
   listAnchoredComments,
@@ -24,6 +27,8 @@ export interface CommentTargetDraft {
 export interface CommentsPanelOptions {
   doc: Y.Doc;
   canComment: boolean;
+  /** Granular comment permission level (defaults to `"moderate"` when `canComment` is true, else `"none"`). */
+  commentLevel?: CommentPermissionLevel;
   getUser: () => ProzenUserIdentity;
   getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   onUpdateDisplayName?: (name: string) => void;
@@ -185,6 +190,7 @@ export function findQuoteRangeInElement(rootEl: HTMLElement, exactQuote: string)
 export class ProzenCommentsPanel {
   private readonly doc: Y.Doc;
   private canComment: boolean;
+  private commentLevel: CommentPermissionLevel;
   private readonly getUser: () => ProzenUserIdentity;
   private readonly getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   private readonly onUpdateDisplayName?: (name: string) => void;
@@ -221,7 +227,9 @@ export class ProzenCommentsPanel {
 
   constructor(options: CommentsPanelOptions) {
     this.doc = options.doc;
-    this.canComment = options.canComment;
+    this.commentLevel =
+      options.commentLevel ?? (options.canComment ? "moderate" : "none");
+    this.canComment = options.canComment && this.commentLevel !== "none";
     this.getUser = options.getUser;
     this.getUserIdentity = options.getUserIdentity;
     this.onUpdateDisplayName = options.onUpdateDisplayName;
@@ -281,6 +289,7 @@ export class ProzenCommentsPanel {
     document.addEventListener("click", this.onDocumentClickOutsidePopover);
 
     this.syncIdentityUI();
+    this.updateCommentHint();
     this.renderComments();
   }
 
@@ -457,6 +466,7 @@ export class ProzenCommentsPanel {
     this.onOpen?.();
     this.drawerEl.classList.add("open");
     this.syncIdentityUI();
+    this.updateCommentHint();
     this.renderComments();
   }
 
@@ -500,19 +510,74 @@ export class ProzenCommentsPanel {
     else this.open();
   }
 
-  public setCanComment(canComment: boolean): void {
-    this.canComment = canComment;
-    if (!canComment) {
+  private isOwnComment(c: ProzenCommentAnchor): boolean {
+    const me = this.getUser();
+    if (me.email) {
+      return Boolean(
+        c.author.email && c.author.email.trim().toLowerCase() === me.email.trim().toLowerCase(),
+      );
+    }
+    return !c.author.email;
+  }
+
+  private canResolveComment(c: ProzenCommentAnchor): boolean {
+    if (!this.canComment || this.commentLevel === "none") return false;
+    if (this.commentLevel === "moderate" || this.commentLevel === "resolve") return true;
+    return this.isOwnComment(c);
+  }
+
+  private canDeleteComment(c: ProzenCommentAnchor): boolean {
+    if (!this.canComment || this.commentLevel === "none") return false;
+    if (this.commentLevel === "moderate") return true;
+    return this.isOwnComment(c);
+  }
+
+  private updateCommentHint(): void {
+    const hint = this.drawerEl.querySelector<HTMLElement>(".prozen-comments-hint");
+    if (!hint) return;
+    if (!this.canComment || this.commentLevel === "none") {
+      hint.textContent = "Read-only view of anchored comments.";
+    } else if (this.commentLevel === "own") {
+      hint.textContent =
+        "Select prose text to comment. You can reply to any thread and resolve or delete your own comments.";
+    } else if (this.commentLevel === "resolve") {
+      hint.textContent =
+        "Select prose text to comment. You can reply to and resolve any thread, and delete your own comments.";
+    } else {
+      hint.textContent = "Select prose text in the document to anchor a new comment.";
+    }
+  }
+
+  public setCommentPermissions(opts: {
+    canComment: boolean;
+    commentLevel?: CommentPermissionLevel;
+  }): void {
+    const level: CommentPermissionLevel = opts.canComment
+      ? (opts.commentLevel ?? "moderate")
+      : "none";
+    this.commentLevel = level;
+    this.canComment = opts.canComment && level !== "none";
+    if (!this.canComment) {
       this.hideSelectionButton();
       this.clearDraft();
     }
-    const hint = this.drawerEl.querySelector<HTMLElement>(".prozen-comments-hint");
-    if (hint) {
-      hint.textContent = canComment
-        ? "Select prose text in the document to anchor a new comment."
-        : "Read-only view of anchored comments.";
-    }
+    this.updateCommentHint();
     this.renderComments();
+  }
+
+  public setCapabilities(capabilities: SessionCapabilities): void {
+    const level = effectiveCommentLevel(capabilities);
+    this.setCommentPermissions({
+      canComment: capabilities.canComment && level !== "none",
+      commentLevel: level,
+    });
+  }
+
+  public setCanComment(canComment: boolean): void {
+    this.setCommentPermissions({
+      canComment,
+      commentLevel: canComment ? (this.commentLevel === "none" ? "moderate" : this.commentLevel) : "none",
+    });
   }
 
   public startCommentOnBlock(file: string, startLine: number, endLine: number, quoteHint?: string): void {
@@ -953,6 +1018,9 @@ export class ProzenCommentsPanel {
         )
         .join("");
 
+      const canResolveThis = this.canResolveComment(c);
+      const canDeleteThis = this.canDeleteComment(c);
+
       itemEl.innerHTML = `
         <div class="prozen-comment-author-row">
           <span class="prozen-author-dot" style="background:${escapeHtml(c.author.color)}"></span>
@@ -969,9 +1037,13 @@ export class ProzenCommentsPanel {
         ${repliesHtml ? `<div class="prozen-comment-popover-replies">${repliesHtml}</div>` : ""}
         <div class="prozen-comment-popover-actions">
           ${
-            this.canComment
-              ? `<button type="button" class="prozen-link-btn prozen-popover-resolve-btn">Resolve</button>
-                 <button type="button" class="prozen-link-btn danger prozen-popover-delete-btn">Delete</button>`
+            canResolveThis
+              ? `<button type="button" class="prozen-link-btn prozen-popover-resolve-btn">Resolve</button>`
+              : ""
+          }
+          ${
+            canDeleteThis
+              ? `<button type="button" class="prozen-link-btn danger prozen-popover-delete-btn">Delete</button>`
               : ""
           }
           <button type="button" class="prozen-link-btn prozen-popover-open-btn">Open in panel →</button>
@@ -1098,6 +1170,26 @@ export class ProzenCommentsPanel {
       )
       .join("");
 
+    const canResolveThis = this.canResolveComment(c);
+    const canDeleteThis = this.canDeleteComment(c);
+    const actionButtonsHtml =
+      canResolveThis || canDeleteThis
+        ? `<div class="prozen-comment-actions">
+             ${
+               canResolveThis
+                 ? `<button type="button" class="prozen-link-btn prozen-comment-resolve-btn">
+                      ${c.resolved ? "Reopen" : "Resolve"}
+                    </button>`
+                 : ""
+             }
+             ${
+               canDeleteThis
+                 ? `<button type="button" class="prozen-link-btn danger prozen-comment-delete-btn">Delete</button>`
+                 : ""
+             }
+           </div>`
+        : "";
+
     card.innerHTML = `
       <div class="prozen-comment-author-row">
         <span class="prozen-author-dot" style="background:${escapeHtml(c.author.color)}"></span>
@@ -1111,15 +1203,10 @@ export class ProzenCommentsPanel {
       </button>
       <div class="prozen-comment-body">${escapeHtml(c.body)}</div>
       ${repliesHtml ? `<div class="prozen-comment-replies">${repliesHtml}</div>` : ""}
+      ${actionButtonsHtml}
       ${
         this.canComment
-          ? `<div class="prozen-comment-actions">
-               <button type="button" class="prozen-link-btn prozen-comment-resolve-btn">
-                 ${c.resolved ? "Reopen" : "Resolve"}
-               </button>
-               <button type="button" class="prozen-link-btn danger prozen-comment-delete-btn">Delete</button>
-             </div>
-             <form class="prozen-reply-form">
+          ? `<form class="prozen-reply-form">
                <input type="text" class="prozen-reply-input" placeholder="Reply…" />
                <button type="submit" class="prozen-secondary-btn">Reply</button>
              </form>`

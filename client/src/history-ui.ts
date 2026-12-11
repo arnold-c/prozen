@@ -968,6 +968,11 @@ export class ProzenHistoryPanel {
       opt.selected = b.id === this.currentBranchId;
       this.branchSelectEl.appendChild(opt);
     }
+    const restrictedSingle = branches.length <= 1 && !this.capabilities.canBranch;
+    this.branchSelectEl.disabled = restrictedSingle;
+    this.branchSelectEl.title = restrictedSingle
+      ? "Branch switching is limited to your permitted branch on this session"
+      : "Switch active branch";
   }
 
   private getCurrentActiveRevisionId(): string | null {
