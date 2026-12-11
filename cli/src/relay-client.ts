@@ -213,6 +213,7 @@ export interface PullFromRelayOptions {
   dryRun?: boolean;
   allowUnsafe?: boolean;
   createJjChange?: boolean;
+  createGitCommit?: boolean;
   configDir?: string;
   onLog?: (line: string) => void;
 }
@@ -231,6 +232,7 @@ export interface PullFromRelayResult {
   conflictedFiles: string[];
   wroteFiles: boolean;
   jjChangeCreated: boolean;
+  gitCommitCreated: boolean;
 }
 
 export interface PullAllBranchesOptions {
@@ -1336,14 +1338,37 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
     options.allowUnsafe,
   );
 
+  if (options.createJjChange && options.createGitCommit) {
+    throw new Error("Cannot pass both --jj and --git.");
+  }
+
   let jjChangeCreated = false;
+  let gitCommitCreated = false;
   let wroteFiles = false;
+  const conflictedFiles = files.filter((f) => f.hasConflicts).map((f) => f.file);
 
   if (!options.dryRun && pendingWrites.length > 0) {
+    const authorsLabel =
+      exported.authors.length > 0 ? ` by ${exported.authors.join(", ")}` : "";
+    const commitMsg = `Prozen pull: ${exported.sessionId} (${exported.branchId}@${exported.revisionId})${authorsLabel}`;
+
+    if (options.createGitCommit) {
+      detectPullVcs(docDir, "git");
+      const staged = runSyncOrThrow(
+        ["git", "diff", "--cached", "--name-only"],
+        docDir,
+        "Checking git staged changes",
+      );
+      if (staged.length > 0) {
+        throw new Error(
+          "Git index already has staged changes. Commit or unstage them before running " +
+            "'prozen pull --git' (or run with --dry-run to preview diffs).",
+        );
+      }
+    }
+
     if (options.createJjChange) {
-      const authorsLabel =
-        exported.authors.length > 0 ? ` by ${exported.authors.join(", ")}` : "";
-      const commitMsg = `Prozen pull: ${exported.sessionId} (${exported.branchId}@${exported.revisionId})${authorsLabel}`;
+      detectPullVcs(docDir, "jj");
       runSyncOrThrow(["jj", "--no-pager", "new", "-m", commitMsg], docDir, "Creating jj change");
       jjChangeCreated = true;
     }
@@ -1353,6 +1378,37 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
       writeFileSync(w.absPath, w.content, "utf8");
     }
     wroteFiles = true;
+
+    if (options.createGitCommit) {
+      if (conflictedFiles.length > 0) {
+        options.onLog?.(
+          `Skipped git commit because merge conflicts require manual resolution in: ${conflictedFiles.join(", ")}`,
+        );
+      } else {
+        const hasUserName =
+          Bun.spawnSync(["git", "config", "user.name"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
+            .exitCode === 0;
+        const hasUserEmail =
+          Bun.spawnSync(["git", "config", "user.email"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
+            .exitCode === 0;
+        const gitIdentityFlags =
+          hasUserName && hasUserEmail
+            ? []
+            : ["-c", "user.name=Prozen", "-c", "user.email=prozen@local"];
+
+        runSyncOrThrow(
+          ["git", "add", "--", ...pendingWrites.map((w) => w.absPath)],
+          docDir,
+          "Staging pulled files for git commit",
+        );
+        runSyncOrThrow(
+          ["git", ...gitIdentityFlags, "commit", "-m", commitMsg],
+          docDir,
+          "Creating git commit",
+        );
+        gitCommitCreated = true;
+      }
+    }
   }
 
   return {
@@ -1366,9 +1422,10 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
     comments: exported.comments,
     files,
     changedFiles: files.filter((f) => f.changed).map((f) => f.file),
-    conflictedFiles: files.filter((f) => f.hasConflicts).map((f) => f.file),
+    conflictedFiles,
     wroteFiles,
     jjChangeCreated,
+    gitCommitCreated,
   };
 }
 

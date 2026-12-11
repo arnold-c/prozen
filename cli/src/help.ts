@@ -329,7 +329,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
             { flags: "--all-branches", description: "Pull EVERY remote branch into its own jj bookmark or git branch" },
             { flags: "--branch-prefix", arg: "<pfx>", description: "Prefix for --all-branches names (default: prozen/)" },
             { flags: "--jj", description: "Single branch: create a new jj change; --all-branches: force jj bookmarks" },
-            { flags: "--git", description: "With --all-branches: force git branches (requires clean working tree)" },
+            { flags: "--git", description: "Single branch: commit pulled files in git; --all-branches: force git branches" },
           ],
         },
         {
@@ -349,6 +349,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       examples: [
         "prozen pull paper.qmd --dry-run",
         "prozen pull paper.qmd --jj",
+        "prozen pull paper.qmd --git",
         "prozen pull paper.qmd --all-branches             # auto-detects jj or git",
         "prozen pull paper-0cfb551b --branch alt-draft --dry-run",
       ],

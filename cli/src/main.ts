@@ -548,6 +548,10 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       return;
     }
 
+    if (createJjChange && useGit) {
+      throw new Error("Cannot pass both --jj and --git.");
+    }
+
     const res = await pullFromRelay({
       target,
       relay: {
@@ -562,6 +566,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       dryRun,
       allowUnsafe,
       createJjChange,
+      createGitCommit: useGit,
       onLog: (line) => console.error(`[prozen] ${line}`),
     });
 
@@ -573,6 +578,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     }
     if (res.jjChangeCreated) {
       console.log(`[prozen] Created new jj change before applying pulled edits.`);
+    }
+    if (res.gitCommitCreated) {
+      console.log(`[prozen] Created new git commit with pulled edits.`);
     }
     if (res.changedFiles.length === 0) {
       console.log("[prozen] No prose changes relative to local files.");

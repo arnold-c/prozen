@@ -732,5 +732,35 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     );
     expect(gitMainContent).toContain("Main branch revised intro.");
     expect(gitAltContent).toContain("Alternative draft bold intro.");
+
+    // Single-branch `prozen pull --git` commits pulled edits cleanly on current git branch
+    writeFileSync(join(gitDir, "staged.txt"), "staged\n");
+    expect(Bun.spawnSync(["git", "add", "staged.txt"], { cwd: gitDir }).exitCode).toBe(0);
+    await expect(
+      pullFromRelay({
+        target: gitSetup.paperPath,
+        relay: { hostToken },
+        createGitCommit: true,
+        configDir: gitCfg,
+      }),
+    ).rejects.toThrow(/staged changes/i);
+    expect(Bun.spawnSync(["git", "reset", "HEAD", "staged.txt"], { cwd: gitDir }).exitCode).toBe(0);
+    rmSync(join(gitDir, "staged.txt"));
+
+    const singleGitPull = await pullFromRelay({
+      target: gitSetup.paperPath,
+      relay: { hostToken },
+      createGitCommit: true,
+      configDir: gitCfg,
+    });
+    expect(singleGitPull.wroteFiles).toBe(true);
+    expect(singleGitPull.gitCommitCreated).toBe(true);
+    expect(readFileSync(gitSetup.paperPath, "utf8")).toContain("Main branch revised intro.");
+    const lastCommitMsg = new TextDecoder()
+      .decode(
+        Bun.spawnSync(["git", "log", "-1", "--pretty=%s"], { cwd: gitDir, stdout: "pipe" }).stdout,
+      )
+      .trim();
+    expect(lastCommitMsg).toContain(`Prozen pull: ${gitSetup.pub.sessionId}`);
   });
 });
