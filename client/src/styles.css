@@ -418,8 +418,41 @@
 
 /* MD-only mode: hide rendered preview target(s) while editing */
 [data-prozen-edit-layout="source"] .prozen-split-preview,
-[data-prozen-edit-layout="source"] [data-prozen-editing-target="true"] {
+[data-prozen-edit-layout="source"] [data-prozen-editing-target="true"],
+[data-prozen-edit-layout="source"] .prozen-preview-cursor {
   display: none !important;
+}
+
+/* Synced preview cursor caret mirroring the Markdown editor's active caret position */
+.prozen-preview-cursor {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 1.15em;
+  vertical-align: -0.18em;
+  overflow: visible;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.prozen-preview-cursor::after {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--prozen-preview-cursor-color, #2563eb);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55);
+  animation: prozen-preview-cursor-blink 1.1s steps(1, end) infinite;
+  pointer-events: none;
+}
+
+@keyframes prozen-preview-cursor-blink {
+  0%, 55% { opacity: 1; }
+  55.01%, 100% { opacity: 0.15; }
 }
 
 /* Inline raw-Markdown CodeMirror editor card */
@@ -640,6 +673,9 @@
   }
   [data-prozen-edit-layout="split-vertical"] .prozen-split-wrapper[data-prozen-split-empty="true"] .prozen-split-preview::after {
     color: #94a3b8;
+  }
+  .prozen-preview-cursor::after {
+    box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.7);
   }
   .cm-prozen-inline-code {
     background: rgba(245, 158, 11, 0.2);

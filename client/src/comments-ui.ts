@@ -123,7 +123,7 @@ export function findQuoteRangeInElement(rootEl: HTMLElement, exactQuote: string)
     if (
       parentEl &&
       !parentEl.closest(
-        `.prozen-peer-badge, .prozen-editor-slot, .prozen-comment-bubble, .prozen-comment-popover`,
+        `.prozen-peer-badge, .prozen-editor-slot, .prozen-preview-cursor, .prozen-comment-bubble, .prozen-comment-popover`,
       )
     ) {
       const value = cur.nodeValue ?? "";

@@ -35,6 +35,7 @@ import {
   resolveSliceAnchors,
   scanInlineExecutions,
 } from "@prozen/shared";
+import type { EditorCursorSnapshot } from "./preview-cursor.ts";
 
 export const LOCAL_EDIT_ORIGIN = Symbol("prozen:local-block-edit");
 
@@ -238,6 +239,7 @@ export interface BlockEditorOptions {
   user: ProzenUserIdentity;
   initialCursor?: "start" | "end";
   onRangeChange: (range: { startLine: number; endLine: number; isEmpty: boolean }) => void;
+  onCursorChange?: (snapshot: EditorCursorSnapshot) => void;
   onToggleLayout: (next: EditLayoutMode) => void;
   onClose: () => void;
   onNavigateSibling?: (direction: "prev" | "next") => void;
@@ -308,6 +310,7 @@ export class ProzenBlockEditor {
   private destroyed = false;
 
   private readonly onRangeChange: BlockEditorOptions["onRangeChange"];
+  private readonly onCursorChange?: BlockEditorOptions["onCursorChange"];
   private readonly onToggleLayout: BlockEditorOptions["onToggleLayout"];
   private readonly onClose: BlockEditorOptions["onClose"];
   private readonly onNavigateSibling?: BlockEditorOptions["onNavigateSibling"];
@@ -320,6 +323,7 @@ export class ProzenBlockEditor {
     this.layout = options.layout;
     this.user = options.user;
     this.onRangeChange = options.onRangeChange;
+    this.onCursorChange = options.onCursorChange;
     this.onToggleLayout = options.onToggleLayout;
     this.onClose = options.onClose;
     this.onNavigateSibling = options.onNavigateSibling;
@@ -506,6 +510,30 @@ export class ProzenBlockEditor {
     return { ...this.currentRange };
   }
 
+  public getCursorSnapshot(): EditorCursorSnapshot {
+    const range = this.getRange();
+    const sel = this.view.state.selection.main;
+    return {
+      file: this.file,
+      sliceText: this.view.state.doc.toString(),
+      startLine: range.startLine,
+      endLine: range.endLine,
+      isEmpty: range.isEmpty,
+      anchor: sel.anchor,
+      head: sel.head,
+    };
+  }
+
+  public setSelection(anchor: number, head: number = anchor): void {
+    if (this.destroyed) return;
+    const len = this.view.state.doc.length;
+    const a = Math.max(0, Math.min(len, anchor));
+    const h = Math.max(0, Math.min(len, head));
+    this.view.dispatch({
+      selection: EditorSelection.range(a, h),
+    });
+  }
+
   public setLayout(layout: EditLayoutMode): void {
     this.layout = layout;
     this.updateToolbarUI();
@@ -639,6 +667,7 @@ export class ProzenBlockEditor {
         this.publishAwareness(nextRange.startOffset, nextRange.endOffset, sel.anchor, sel.head);
         this.onRangeChange(nextState);
       }
+      this.onCursorChange?.(this.getCursorSnapshot());
       return;
     }
 
@@ -646,6 +675,7 @@ export class ProzenBlockEditor {
       const sel = update.state.selection.main;
       this.recordLocalCursorAnchors(range.startOffset, sel.anchor, sel.head);
       this.publishAwareness(range.startOffset, range.endOffset, sel.anchor, sel.head);
+      this.onCursorChange?.(this.getCursorSnapshot());
     }
   }
 
@@ -705,6 +735,7 @@ export class ProzenBlockEditor {
       this.onRangeChange(nextState);
     }
     this.refreshRemoteCursors();
+    this.onCursorChange?.(this.getCursorSnapshot());
   };
 
   private handleAwarenessChange = (): void => {

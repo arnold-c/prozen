@@ -28,6 +28,7 @@ import { LOCAL_EDIT_ORIGIN, ProzenBlockEditor } from "./editor.ts";
 import { HISTORY_KEEP_OPEN_KEY, ProzenHistoryPanel } from "./history-ui.ts";
 import { hydrateDocument, morphRegion, type HydratedState } from "./morph.ts";
 import { annotatePass1Region } from "./pass1-annotate.ts";
+import { PreviewCursorController } from "./preview-cursor.ts";
 import { type ActiveEditRange, createQuartoRenderer, renderQuartoChunk } from "./renderer.ts";
 import { ProzenTocSync } from "./toc.ts";
 
@@ -255,6 +256,7 @@ export class ProzenClient {
   private serverBrowserEdit = true;
   private activeEditor: ProzenBlockEditor | null = null;
   private activeEditFile: string | null = null;
+  private previewCursor = new PreviewCursorController();
 
   private connected = false;
   private syncing = false;
@@ -938,8 +940,31 @@ export class ProzenClient {
     saveUserPrefs(this.prefs);
     this.applyDomPrefs();
     this.activeEditor?.setLayout(layout);
+    this.syncPreviewCursor();
     this.syncConfigPopoverUI();
     this.updatePillUI();
+  }
+
+  private getActivePreviewRoot(): HTMLElement | null {
+    const wrapper = document.getElementById(MARKERS.editorSplitId);
+    if (!wrapper) return null;
+    return wrapper.querySelector<HTMLElement>(".prozen-split-preview");
+  }
+
+  private syncPreviewCursor(): void {
+    if (!this.activeEditor || this.isPreviewingRevision || this.prefs.editLayout === "source") {
+      this.previewCursor.clear();
+      return;
+    }
+    const previewRoot = this.getActivePreviewRoot();
+    if (!previewRoot) {
+      this.previewCursor.clear();
+      return;
+    }
+    this.previewCursor.sync(previewRoot, this.activeEditor.getCursorSnapshot(), {
+      color: this.userIdentity.color,
+      allowBareR: Boolean(this.manifest?.knitrInlineR),
+    });
   }
 
   private updatePillUI(errorMsg?: string): void {
@@ -1138,6 +1163,7 @@ export class ProzenClient {
       onRangeChange: () => {
         // Live range shifts are reflected directly via getRange() during patchFile()
       },
+      onCursorChange: () => this.syncPreviewCursor(),
       onToggleLayout: (next) => this.setEditLayout(next),
       onClose: () => this.closeBlockEditor(),
       onNavigateSibling: (dir) => this.navigateSiblingBlock(dir),
@@ -1154,6 +1180,7 @@ export class ProzenClient {
   }
 
   private closeBlockEditor(): void {
+    this.previewCursor.clear();
     if (!this.activeEditor) return;
     const prevFile = this.activeEditFile;
     this.activeEditor.destroy();
@@ -1857,6 +1884,11 @@ export class ProzenClient {
 
     const fileReasons: string[] = [];
 
+    // Strip any synced preview cursor caret before morphing so Idiomorph sees a clean DOM
+    if (this.activeEditFile === file) {
+      this.previewCursor.clear();
+    }
+
     for (const chunk of mergedChunks) {
       const result = renderQuartoChunk(this.md, chunk.content, {
         manifest: this.manifest,
@@ -1883,6 +1915,9 @@ export class ProzenClient {
     this.updatePillUI();
     this.tocSync.scheduleSync();
     this.commentsPanel.refreshMarkers();
+    if (this.activeEditFile === file) {
+      this.syncPreviewCursor();
+    }
 
     if (typeof cursorLine === "number") {
       this.scrollToLine(file, cursorLine);
