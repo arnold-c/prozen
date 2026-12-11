@@ -33,6 +33,8 @@ import { ProzenTocSync } from "./toc.ts";
 
 const SCROLL_STORAGE_KEY = "prozen:savedScrollY";
 const PREFS_STORAGE_KEY = "prozen:prefs:v1";
+const TAB_USER_NAME_KEY = "prozen:tabUserName";
+const TAB_USER_COLOR_KEY = "prozen:tabUserColor";
 const MANUAL_SCROLL_PAUSE_MS = 2500;
 const WS_FALLBACK_TIMEOUT_MS = 1800;
 const REMOTE_WS_ORIGIN = Symbol("prozen:remote-ws");
@@ -71,31 +73,46 @@ function loadUserPrefs(): UserPrefs {
     userName: "You",
     userColor: defaultColor,
   };
+  let base = defaults;
   try {
     const raw = localStorage.getItem(PREFS_STORAGE_KEY);
     if (!raw) {
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(defaults));
-      return defaults;
+    } else {
+      const parsed = JSON.parse(raw) as Partial<UserPrefs>;
+      base = {
+        browserEditEnabled:
+          typeof parsed.browserEditEnabled === "boolean"
+            ? parsed.browserEditEnabled
+            : defaults.browserEditEnabled,
+        editLayout: parsed.editLayout === "source" ? "source" : "split",
+        userName:
+          typeof parsed.userName === "string" && parsed.userName.trim()
+            ? parsed.userName.trim()
+            : defaults.userName,
+        userColor:
+          typeof parsed.userColor === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.userColor)
+            ? parsed.userColor
+            : defaults.userColor,
+      };
     }
-    const parsed = JSON.parse(raw) as Partial<UserPrefs>;
-    return {
-      browserEditEnabled:
-        typeof parsed.browserEditEnabled === "boolean"
-          ? parsed.browserEditEnabled
-          : defaults.browserEditEnabled,
-      editLayout: parsed.editLayout === "source" ? "source" : "split",
-      userName:
-        typeof parsed.userName === "string" && parsed.userName.trim()
-          ? parsed.userName.trim()
-          : defaults.userName,
-      userColor:
-        typeof parsed.userColor === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.userColor)
-          ? parsed.userColor
-          : defaults.userColor,
-    };
   } catch {
-    return defaults;
+    base = defaults;
   }
+
+  // Per-tab sessionStorage override lets two tabs in the same browser maintain distinct names/colors
+  // across branch switches and reloads without overwriting each other!
+  try {
+    const tabName = sessionStorage.getItem(TAB_USER_NAME_KEY)?.trim();
+    if (tabName) base = { ...base, userName: tabName };
+    const tabColor = sessionStorage.getItem(TAB_USER_COLOR_KEY)?.trim();
+    if (tabColor && /^#[0-9a-fA-F]{6}$/.test(tabColor)) {
+      base = { ...base, userColor: tabColor };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return base;
 }
 
 function saveUserPrefs(prefs: UserPrefs): void {
@@ -103,6 +120,15 @@ function saveUserPrefs(prefs: UserPrefs): void {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // Ignore storage errors (private mode, etc.)
+  }
+}
+
+function saveTabIdentity(name: string, color: string): void {
+  try {
+    sessionStorage.setItem(TAB_USER_NAME_KEY, name);
+    sessionStorage.setItem(TAB_USER_COLOR_KEY, color);
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -602,6 +628,7 @@ export class ProzenClient {
   private setUserDisplayName(raw: string): void {
     if (this.verifiedUser?.email) return;
     this.prefs.userName = raw.trim() || "You";
+    saveTabIdentity(this.prefs.userName, this.prefs.userColor);
     saveUserPrefs(this.prefs);
     this.publishBaseAwareness();
     this.activeEditor?.setUser(this.userIdentity);
@@ -617,6 +644,7 @@ export class ProzenClient {
       capabilities: this.capabilities,
       getUserIdentity: () => ({
         name: this.userIdentity.name,
+        color: this.userIdentity.color,
         email: this.verifiedUser?.email,
         verified: Boolean(this.verifiedUser?.email),
       }),

@@ -30,11 +30,23 @@ export interface RelayClientAssets {
   getKatexFont: (fontFile: string) => Uint8Array<ArrayBuffer> | null;
 }
 
+export interface RelayPeerPresenceState {
+  displayName?: string;
+  color?: string;
+  editing?: {
+    file: string;
+    startLine: number;
+    endLine: number;
+  } | null;
+}
+
 export interface RelayWsPeer {
   id: string;
   branchId: string;
   actor: AuthenticatedActor;
   crdt: boolean;
+  /** Optional persisted presence snapshot (survives Cloudflare Durable Object hibernation) */
+  presence?: RelayPeerPresenceState;
   sendText: (text: string) => void;
   sendBinary: (frame: Uint8Array) => void;
   close: (code?: number, reason?: string) => void;
@@ -188,22 +200,25 @@ export class RelaySessionController {
       branchId: string,
       actor: AuthenticatedActor,
       sender: unknown,
+      fallbackPresence?: RelayPeerPresenceState,
     ) => {
       const aw = this.store.getPeerAwarenessState(branchId, sender);
-      const rawAwName = aw?.user?.name?.trim();
+      const rawAwName = aw?.user?.name?.trim() || fallbackPresence?.displayName?.trim();
       const usableAwName =
         rawAwName && rawAwName !== "You" && rawAwName !== "Collaborator" ? rawAwName : undefined;
       const name = actor.email ? actor.name : usableAwName || actor.name;
       const email = actor.email;
-      const color = aw?.user?.color || colorForId(email || id);
-      const editing =
+      const color = aw?.user?.color || fallbackPresence?.color || colorForId(email || id);
+      const awEditing =
         aw?.editing && typeof aw.editing.file === "string"
           ? {
               file: aw.editing.file,
               startLine: aw.editing.startLine,
               endLine: aw.editing.endLine,
             }
-          : undefined;
+          : aw
+            ? undefined
+            : fallbackPresence?.editing ?? undefined;
       peers.push({
         id,
         branchId,
@@ -211,12 +226,12 @@ export class RelaySessionController {
         email,
         color,
         role: actor.role,
-        editing,
+        editing: awEditing,
       });
     };
 
     for (const peer of this.wsPeers) {
-      addPeer(peer.id, peer.branchId, peer.actor, peer);
+      addPeer(peer.id, peer.branchId, peer.actor, peer, peer.presence);
     }
     for (const peer of this.ssePeers.values()) {
       addPeer(`sse:${peer.id}`, peer.branchId, peer.actor, peer);
@@ -280,9 +295,11 @@ export class RelaySessionController {
 
   // --- WebSocket Lifecycle (shared between Cloudflare Hibernation API and Bun WebSockets) ---
 
-  public registerWsPeer(peer: RelayWsPeer): void {
+  public registerWsPeer(peer: RelayWsPeer, silent = false): void {
     this.wsPeers.add(peer);
-    this.broadcastBranchPresence();
+    if (!silent) {
+      this.broadcastBranchPresence();
+    }
   }
 
   public unregisterWsPeer(peer: RelayWsPeer): void {
@@ -301,6 +318,21 @@ export class RelaySessionController {
         (frame) => peer.sendBinary(frame),
       );
       if (res.mutatedAwareness) {
+        const aw = this.store.getPeerAwarenessState(peer.branchId, peer);
+        if (aw) {
+          peer.presence = {
+            displayName: aw.user?.name?.trim() || undefined,
+            color: aw.user?.color || undefined,
+            editing:
+              aw.editing && typeof aw.editing.file === "string"
+                ? {
+                    file: aw.editing.file,
+                    startLine: aw.editing.startLine,
+                    endLine: aw.editing.endLine,
+                  }
+                : null,
+          };
+        }
         this.broadcastBranchPresence();
       }
       if (!res.ok && res.rejected) {

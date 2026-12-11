@@ -21,8 +21,12 @@ import {
 } from "@prozen/shared";
 import { clearJwksCache } from "../relay/src/auth.ts";
 import { BunRelayServer } from "../relay/src/bun-server.ts";
+import { BunSqliteStorage } from "../relay/src/bun-storage.ts";
 import type { CfR2Bucket } from "../relay/src/cf-types.ts";
 import { CfR2AssetStore } from "../relay/src/durable-object.ts";
+import { RelaySessionController } from "../relay/src/session-controller.ts";
+import { RelaySessionStore } from "../relay/src/session-store.ts";
+import { MemoryAssetStore } from "../relay/src/storage.ts";
 
 function toBase64Url(bytes: Uint8Array): string {
   let bin = "";
@@ -799,5 +803,66 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
     expect(streamed!.contentType).toBe("image/svg+xml");
     expect(streamed!.size).toBe(payload.byteLength);
     expect(await new Response(streamed!.body).text()).toBe("<svg>STREAMED_FIGURE</svg>");
+  });
+
+  test("RelaySessionController preserves peer displayName and editing location across Durable Object hibernation", () => {
+    const sql = new BunSqliteStorage(":memory:");
+    const store = new RelaySessionStore(sql, { onBroadcastBinary: () => {} });
+    const ctrl = new RelaySessionController({
+      store,
+      assets: new MemoryAssetStore(),
+      clientAssets: {
+        clientJs: "",
+        clientCss: "",
+        katexCss: "",
+        getKatexFont: () => null,
+      },
+      auth: { hostSecret: "hibernation-test-secret-16" },
+    });
+
+    try {
+      // Simulate a WebSocket restored from Cloudflare DO `ws.deserializeAttachment()` after hibernation
+      // (in-memory `rt.awareness` is completely empty, only `peer.presence` was persisted in attachment!)
+      ctrl.registerWsPeer(
+        {
+          id: "ws-hibernated-1",
+          branchId: "test-branch",
+          actor: {
+            role: "editor",
+            name: "Collaborator",
+            capabilities: {
+              canEdit: true,
+              canComment: true,
+              canCheckpoint: true,
+              canRollback: true,
+              canBranch: true,
+              canResync: false,
+              canFullRender: false,
+            },
+            authMethod: "token",
+          },
+          crdt: true,
+          presence: {
+            displayName: "Callum",
+            color: "#2563eb",
+            editing: { file: "paper.qmd", startLine: 14, endLine: 18 },
+          },
+          sendText: () => {},
+          sendBinary: () => {},
+          close: () => {},
+        },
+        true,
+      );
+
+      const peers = ctrl.getActiveBranchPresence();
+      expect(peers.length).toBe(1);
+      expect(peers[0]!.name).toBe("Callum");
+      expect(peers[0]!.color).toBe("#2563eb");
+      expect(peers[0]!.branchId).toBe("test-branch");
+      expect(peers[0]!.editing).toEqual({ file: "paper.qmd", startLine: 14, endLine: 18 });
+    } finally {
+      store.close();
+      sql.close();
+    }
   });
 });

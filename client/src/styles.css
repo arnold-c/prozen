@@ -724,6 +724,12 @@
   gap: 4px;
 }
 
+.prozen-identity-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .prozen-identity-badge.verified {
   font-size: 11px;
   padding: 4px 8px;

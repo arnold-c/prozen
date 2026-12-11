@@ -2,6 +2,7 @@ import type { CfDurableObjectState, CfR2Bucket, CfWebSocket, CfWebSocketPair, Pr
 import { type AuthenticatedActor, type RelayAuthConfig, authenticateSessionRequest } from "./auth.ts";
 import {
   type RelayClientAssets,
+  type RelayPeerPresenceState,
   type RelayWsPeer,
   RelaySessionController,
 } from "./session-controller.ts";
@@ -92,6 +93,7 @@ interface WsAttachment {
   branchId: string;
   actor: AuthenticatedActor;
   crdt: boolean;
+  presence?: RelayPeerPresenceState;
 }
 
 /**
@@ -142,7 +144,7 @@ export class ProzenSessionDO {
     for (const ws of this.state.getWebSockets()) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
       if (att) {
-        this.controller.registerWsPeer(this.wrapSocket(ws, att));
+        this.controller.registerWsPeer(this.wrapSocket(ws, att), true);
       }
     }
   }
@@ -171,6 +173,13 @@ export class ProzenSessionDO {
       },
       set crdt(val: boolean) {
         att.crdt = val;
+        ws.serializeAttachment(att);
+      },
+      get presence() {
+        return att.presence;
+      },
+      set presence(val: RelayPeerPresenceState | undefined) {
+        att.presence = val;
         ws.serializeAttachment(att);
       },
       sendText: (text: string) => ws.send(text),

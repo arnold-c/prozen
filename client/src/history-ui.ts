@@ -18,7 +18,7 @@ export interface HistoryPanelOptions {
   currentBranchId: string;
   capabilities: SessionCapabilities;
   fetchFn?: FetchLike;
-  getUserIdentity?: () => { name: string; email?: string; verified: boolean };
+  getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   onUpdateDisplayName?: (name: string) => void;
   onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   onExitPreview: () => void;
@@ -550,7 +550,7 @@ export class ProzenHistoryPanel {
   private currentBranchId: string;
   private capabilities: SessionCapabilities;
   private readonly fetchFn: FetchLike;
-  private readonly getUserIdentity?: () => { name: string; email?: string; verified: boolean };
+  private readonly getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   private readonly onUpdateDisplayName?: (name: string) => void;
   private readonly onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   private readonly onExitPreview: () => void;
@@ -641,9 +641,12 @@ export class ProzenHistoryPanel {
 
     let input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input");
     if (!input) {
+      const dot = id.color
+        ? `<span class="prozen-author-dot" style="background:${escapeHtml(id.color)}"></span>`
+        : "";
       this.identityRowEl.innerHTML = `
-        <label class="prozen-drawer-field-label" for="prozen-history-name-input">Your display name (token session)</label>
-        <input id="prozen-history-name-input" class="prozen-checkpoint-input prozen-identity-name-input" type="text" maxlength="40" placeholder="Enter your name (e.g. Callum)…" />
+        <label class="prozen-drawer-field-label prozen-identity-label" for="prozen-history-name-input">${dot}<span>Your name</span></label>
+        <input id="prozen-history-name-input" class="prozen-checkpoint-input prozen-identity-name-input" type="text" maxlength="40" placeholder="Set your display name (e.g. Callum)…" />
       `;
       input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input")!;
       input.addEventListener("input", () => {
@@ -803,6 +806,7 @@ export class ProzenHistoryPanel {
   public open(): void {
     this.openState = true;
     this.drawerEl.classList.add("open");
+    this.syncIdentityUI();
     void this.refresh();
   }
 
@@ -899,6 +903,7 @@ export class ProzenHistoryPanel {
           this.activePeers = this.history.activePeers;
         }
         this.setStatus(null);
+        this.syncIdentityUI();
         this.renderBranchOptions(this.history.branches);
         this.renderCurrentRevBand();
         this.renderHistoryView();
