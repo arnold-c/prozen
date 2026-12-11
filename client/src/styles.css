@@ -178,7 +178,7 @@
   right: 16px;
   bottom: 58px;
   z-index: 99999;
-  width: 280px;
+  width: 300px;
   padding: 12px 14px;
   border-radius: 12px;
   background: rgba(24, 24, 27, 0.96);
@@ -247,6 +247,10 @@
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.prozen-config-seg[data-group="layout"] {
+  grid-template-columns: repeat(3, 1fr);
 }
 
 .prozen-config-opt {
@@ -335,7 +339,13 @@
   box-shadow: -3px 0 0 0 rgba(37, 99, 235, 0.45);
 }
 
-/* Rendered target block(s) beneath the active editor */
+/* Split wrapper pairing the inline Markdown editor and live rendered target block(s) */
+.prozen-split-wrapper,
+.prozen-split-preview {
+  display: contents;
+}
+
+/* Horizontal split (default): rendered target block(s) beneath the active editor */
 [data-prozen-edit-layout="split"] [data-prozen-editing-target="true"] {
   background-color: rgba(37, 99, 235, 0.04);
   box-shadow: -3px 0 0 0 rgba(37, 99, 235, 0.55);
@@ -344,6 +354,70 @@
   transition: background-color 120ms ease;
 }
 
+/* Vertical split: side-by-side Markdown editor (left) and live rendered preview (right) */
+[data-prozen-edit-layout="split-vertical"] .prozen-split-wrapper {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  margin: 0.75rem 0;
+}
+
+[data-prozen-edit-layout="split-vertical"] .prozen-editor-slot {
+  margin: 0;
+  min-width: 0;
+}
+
+[data-prozen-edit-layout="split-vertical"] .prozen-split-preview {
+  display: block;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1.5px dashed rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.03);
+  overflow-x: auto;
+}
+
+[data-prozen-edit-layout="split-vertical"] .prozen-split-preview::before {
+  content: "Live rendered preview";
+  display: block;
+  margin: -10px -12px 8px -12px;
+  padding: 4px 10px;
+  background: rgba(37, 99, 235, 0.06);
+  border-bottom: 1px dashed rgba(37, 99, 235, 0.22);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #2563eb;
+  user-select: none;
+}
+
+[data-prozen-edit-layout="split-vertical"] .prozen-split-wrapper[data-prozen-split-empty="true"] .prozen-split-preview::after {
+  content: "Empty block";
+  display: block;
+  font-style: italic;
+  font-size: 0.85rem;
+  color: #64748b;
+}
+
+[data-prozen-edit-layout="split-vertical"] .prozen-split-preview > :first-child {
+  margin-top: 0;
+}
+
+[data-prozen-edit-layout="split-vertical"] .prozen-split-preview > :last-child {
+  margin-bottom: 0;
+}
+
+@media (max-width: 640px) {
+  [data-prozen-edit-layout="split-vertical"] .prozen-split-wrapper {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* MD-only mode: hide rendered preview target(s) while editing */
+[data-prozen-edit-layout="source"] .prozen-split-preview,
 [data-prozen-edit-layout="source"] [data-prozen-editing-target="true"] {
   display: none !important;
 }
@@ -369,9 +443,10 @@
 
 .prozen-editor-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 5px 10px;
   background: rgba(37, 99, 235, 0.07);
   border-bottom: 1px solid rgba(37, 99, 235, 0.16);
@@ -553,6 +628,18 @@
     background: rgba(59, 130, 246, 0.1);
     border-top-color: rgba(96, 165, 250, 0.25);
     color: #93c5fd;
+  }
+  [data-prozen-edit-layout="split-vertical"] .prozen-split-preview {
+    border-color: rgba(96, 165, 250, 0.4);
+    background: rgba(59, 130, 246, 0.06);
+  }
+  [data-prozen-edit-layout="split-vertical"] .prozen-split-preview::before {
+    background: rgba(59, 130, 246, 0.12);
+    border-bottom-color: rgba(96, 165, 250, 0.25);
+    color: #93c5fd;
+  }
+  [data-prozen-edit-layout="split-vertical"] .prozen-split-wrapper[data-prozen-split-empty="true"] .prozen-split-preview::after {
+    color: #94a3b8;
   }
   .cm-prozen-inline-code {
     background: rgba(245, 158, 11, 0.2);

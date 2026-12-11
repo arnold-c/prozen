@@ -665,6 +665,74 @@ export function wrapCompiledHtmlWithSections(
 }
 
 /**
+ * Wrap the active inline editor slot (`#prozen-active-editor-slot`) together with its
+ * live-rendered target preview block(s) (`[data-prozen-editing-target="true"]`) inside a
+ * stable `#prozen-active-split-wrapper` container so horizontal split, vertical
+ * side-by-side split, and MD-only layouts switch via pure CSS without detaching the
+ * CodeMirror instance or losing focus.
+ */
+export function wrapActiveEditorSplit(doc: Document, html: string): string {
+  if (!html.includes(MARKERS.editorSlotId)) {
+    return html;
+  }
+
+  const container = doc.createElement("div");
+  container.innerHTML = html;
+
+  const slot = container.querySelector<HTMLElement>(`#${MARKERS.editorSlotId}`);
+  if (!slot || !slot.parentElement) {
+    return html;
+  }
+
+  const collectContiguousTargets = (start: Element | null): HTMLElement[] => {
+    const out: HTMLElement[] = [];
+    let cur = start;
+    while (cur && cur.getAttribute(MARKERS.editingTargetAttr) === "true") {
+      out.push(cur as HTMLElement);
+      cur = cur.nextElementSibling;
+    }
+    return out;
+  };
+
+  let targets = collectContiguousTargets(slot.nextElementSibling);
+  let mountParent: Element = slot.parentElement;
+  let insertBeforeNode: Node = slot;
+
+  // When editing a heading that begins a Pandoc `<section>`, `wrapCompiledHtmlWithSections`
+  // places the editor slot immediately before `<section>`. Move the split wrapper inside
+  // that `<section>` so the heading stays inside its `<section>` while pairing cleanly
+  // side-by-side with the editor.
+  if (targets.length === 0 && slot.nextElementSibling?.tagName === "SECTION") {
+    const section = slot.nextElementSibling;
+    const sectionTargets = collectContiguousTargets(section.firstElementChild);
+    if (sectionTargets.length > 0) {
+      targets = sectionTargets;
+      mountParent = section;
+      insertBeforeNode = sectionTargets[0]!;
+    }
+  }
+
+  const wrapper = doc.createElement("div");
+  wrapper.id = MARKERS.editorSplitId;
+  wrapper.className = "prozen-split-wrapper";
+  if (targets.length === 0) {
+    wrapper.setAttribute("data-prozen-split-empty", "true");
+  }
+
+  const preview = doc.createElement("div");
+  preview.className = "prozen-split-preview";
+
+  mountParent.insertBefore(wrapper, insertBeforeNode);
+  wrapper.appendChild(slot);
+  for (const target of targets) {
+    preview.appendChild(target);
+  }
+  wrapper.appendChild(preview);
+
+  return container.innerHTML;
+}
+
+/**
  * One-time hydration on Pass-1 HTML load: wraps every region and executable cell
  * in `display: contents` hosts and populates the live cell cache.
  */
@@ -852,12 +920,13 @@ export function morphRegion(
     }
   }
 
-  const morphHtml = wrapCompiledHtmlWithSections(
+  const sectionWrappedHtml = wrapCompiledHtmlWithSections(
     doc,
     compiledHtml,
     state.regionSections.get(regionId),
     state.usesSectionDivs,
   );
+  const morphHtml = wrapActiveEditorSplit(doc, sectionWrappedHtml);
 
   Idiomorph.morph(host, morphHtml, {
     morphStyle: "innerHTML",

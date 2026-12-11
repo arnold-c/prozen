@@ -21,14 +21,20 @@ export const MARKERS = {
   editableAttr: "data-prozen-editable",
   editingTargetAttr: "data-prozen-editing-target",
   editorSlotId: "prozen-active-editor-slot",
+  editorSplitId: "prozen-active-split-wrapper",
 } as const;
 
 /** Binary WebSocket frame prefixes for Yjs CRDT transport over `/__prozen/ws`. */
 export const CRDT_MSG_SYNC = 0 as const;
 export const CRDT_MSG_AWARENESS = 1 as const;
 
-/** Per-user display layout while editing a prose block in the browser. */
-export type EditLayoutMode = "split" | "source";
+/**
+ * Per-user display layout while editing a prose block in the browser:
+ * - `"split"`: horizontal split (Markdown editor above live rendered preview)
+ * - `"split-vertical"`: vertical split (Markdown editor beside live rendered preview)
+ * - `"source"`: Markdown editor only (rendered preview block hidden while editing)
+ */
+export type EditLayoutMode = "split" | "split-vertical" | "source";
 
 export interface ProzenUserIdentity {
   name: string;

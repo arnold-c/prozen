@@ -66,6 +66,13 @@ interface UserPrefs {
   userColor: string;
 }
 
+function normalizeEditLayout(value: unknown): EditLayoutMode {
+  if (value === "source" || value === "split-vertical" || value === "split") {
+    return value;
+  }
+  return "split";
+}
+
 function loadUserPrefs(): UserPrefs {
   const defaultColor = USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)] ?? "#2563eb";
   const defaults: UserPrefs = {
@@ -86,7 +93,7 @@ function loadUserPrefs(): UserPrefs {
           typeof parsed.browserEditEnabled === "boolean"
             ? parsed.browserEditEnabled
             : defaults.browserEditEnabled,
-        editLayout: parsed.editLayout === "source" ? "source" : "split",
+        editLayout: normalizeEditLayout(parsed.editLayout),
         userName:
           typeof parsed.userName === "string" && parsed.userName.trim()
             ? parsed.userName.trim()
@@ -464,7 +471,7 @@ export class ProzenClient {
         <span class="prozen-unsynced-count" style="display:none"></span>
         <button type="button" class="prozen-btn prozen-history-btn" style="display:none" title="View change history, diffs, rollback, and branches">History</button>
         <button type="button" class="prozen-btn prozen-comments-btn" title="Open anchored comments">Comments</button>
-        <button type="button" class="prozen-btn prozen-config-btn" title="Configure in-browser editing &amp; layout">Edit: Split ⚙</button>
+        <button type="button" class="prozen-btn prozen-config-btn" title="Configure in-browser editing &amp; layout">Edit: H-Split ⚙</button>
         <button type="button" class="prozen-btn prozen-resync-btn" title="Refresh Pass-1 preview &amp; cache (resolves new links, cross-refs, citations, and code outputs)">Re-sync</button>
         <button type="button" class="prozen-btn prozen-render-btn" title="Run a real full Quarto render (writes final output HTML)">Full Render</button>
         <button type="button" class="prozen-btn prozen-scroll-btn active" title="Toggle cursor scroll sync">Scroll: On</button>
@@ -571,8 +578,9 @@ export class ProzenClient {
       <div class="prozen-config-row prozen-layout-row">
         <div class="prozen-config-label">Block View (per user)</div>
         <div class="prozen-config-seg" data-group="layout">
-          <button type="button" class="prozen-config-opt" data-layout="split">Split (MD above)</button>
-          <button type="button" class="prozen-config-opt" data-layout="source">MD only</button>
+          <button type="button" class="prozen-config-opt" data-layout="split" title="Horizontal split: Markdown editor above rendered preview">Horizontal</button>
+          <button type="button" class="prozen-config-opt" data-layout="split-vertical" title="Vertical split: Markdown editor beside rendered preview">Vertical</button>
+          <button type="button" class="prozen-config-opt" data-layout="source" title="Show only the Markdown block while editing">MD only</button>
         </div>
       </div>
       <div class="prozen-config-row">
@@ -606,8 +614,7 @@ export class ProzenClient {
 
     panel.querySelectorAll<HTMLButtonElement>("[data-layout]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const nextLayout: EditLayoutMode = btn.dataset.layout === "source" ? "source" : "split";
-        this.setEditLayout(nextLayout);
+        this.setEditLayout(normalizeEditLayout(btn.dataset.layout));
       });
     });
 
@@ -989,7 +996,12 @@ export class ProzenClient {
 
     // Update config button label
     if (this.isBrowserEditActive()) {
-      const layoutLabel = this.prefs.editLayout === "split" ? "Split" : "MD";
+      const layoutLabel =
+        this.prefs.editLayout === "source"
+          ? "MD"
+          : this.prefs.editLayout === "split-vertical"
+            ? "V-Split"
+            : "H-Split";
       this.configBtn.textContent = `Edit: ${layoutLabel} ⚙`;
       this.configBtn.classList.add("active");
     } else {
@@ -1045,6 +1057,12 @@ export class ProzenClient {
       // Do not hijack text selection drags
       const selection = window.getSelection();
       if (selection && !selection.isCollapsed && selection.toString().trim().length > 0) {
+        return;
+      }
+
+      // Clicking empty padding inside the side-by-side preview pane keeps the active editor open
+      if (this.activeEditor && target.closest(".prozen-split-preview")) {
+        this.activeEditor.focus();
         return;
       }
 

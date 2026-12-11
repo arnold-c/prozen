@@ -12,13 +12,16 @@ import {
   makeRegionId,
 } from "@prozen/shared";
 import { ProzenBlockEditor } from "../client/src/editor.ts";
-import { hydrateDocument, morphRegion } from "../client/src/morph.ts";
+import { hydrateDocument, morphRegion, wrapActiveEditorSplit } from "../client/src/morph.ts";
 import { annotatePass1Region } from "../client/src/pass1-annotate.ts";
 import {
   createQuartoRenderer,
   extractEditableBlockMaps,
   renderQuartoChunk,
 } from "../client/src/renderer.ts";
+
+(globalThis as { __PROZEN_NO_AUTOBOOT__?: boolean }).__PROZEN_NO_AUTOBOOT__ = true;
+const { ProzenClient } = await import("../client/src/index.ts");
 
 function makeManifest(): PreviewManifest {
   return {
@@ -247,6 +250,12 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
       expect(win.document.getElementById("cm-live-instance")).toBe(fakeEditorInner);
       expect(win.document.getElementById("live-plot")).toBe(liveSvg);
       expect(host.querySelectorAll(`[${MARKERS.editingTargetAttr}="true"]`).length).toBe(2);
+
+      // Editor slot and target blocks are paired inside a stable split wrapper for H/V split CSS
+      const splitWrapper = host.querySelector(`#${MARKERS.editorSplitId}`);
+      expect(splitWrapper).not.toBeNull();
+      expect(splitWrapper?.querySelector(`#${MARKERS.editorSlotId}`)).toBe(editorSlot as unknown as Element);
+      expect(splitWrapper?.querySelectorAll(`.prozen-split-preview > [${MARKERS.editingTargetAttr}="true"]`).length).toBe(2);
     } finally {
       for (const [k, v] of Object.entries(prevGlobals)) {
         (globalThis as Record<string, unknown>)[k] = v;
@@ -329,12 +338,30 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
         "sections/_summary.qmd · L5",
       );
 
-      // Per-user layout toggle switches from split -> source (hiding split preview bar)
-      (editor.rootEl.querySelector('[data-layout="source"]') as HTMLButtonElement).click();
-      expect(layouts).toEqual(["source"]);
+      // Per-user layout toggle switches from split -> split-vertical -> source -> split
+      (editor.rootEl.querySelector('[data-layout="split-vertical"]') as HTMLButtonElement).click();
+      expect(layouts).toEqual(["split-vertical"]);
+      expect(
+        editor.rootEl.querySelector('[data-layout="split-vertical"]')?.classList.contains("active"),
+      ).toBe(true);
+      expect(
+        editor.rootEl.querySelector('[data-layout="split"]')?.classList.contains("active"),
+      ).toBe(false);
       expect(
         (editor.rootEl.querySelector(".prozen-editor-split-bar") as HTMLElement).style.display,
       ).toBe("none");
+
+      (editor.rootEl.querySelector('[data-layout="source"]') as HTMLButtonElement).click();
+      expect(layouts).toEqual(["split-vertical", "source"]);
+      expect(
+        (editor.rootEl.querySelector(".prozen-editor-split-bar") as HTMLElement).style.display,
+      ).toBe("none");
+
+      (editor.rootEl.querySelector('[data-layout="split"]') as HTMLButtonElement).click();
+      expect(layouts).toEqual(["split-vertical", "source", "split"]);
+      expect(
+        (editor.rootEl.querySelector(".prozen-editor-split-bar") as HTMLElement).style.display,
+      ).toBe("");
 
       // Done button closes editor cleanly
       (editor.rootEl.querySelector(".prozen-editor-done-btn") as HTMLButtonElement).click();
@@ -346,6 +373,107 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
       awareness.destroy();
       doc.destroy();
     } finally {
+      for (const [k, v] of Object.entries(prevGlobals)) {
+        (globalThis as Record<string, unknown>)[k] = v;
+      }
+    }
+  });
+
+  test("wrapActiveEditorSplit pairs headings inside Pandoc sections and marks empty blocks", () => {
+    const win = new Window();
+    const doc = win.document as unknown as Document;
+
+    // Heading starting a Pandoc <section>: slot moves inside <section> paired with target heading
+    const headingHtml = `
+      <div id="${MARKERS.editorSlotId}" class="prozen-editor-slot"></div>
+      <section id="sec-methods" class="level2">
+        <h2 ${MARKERS.editingTargetAttr}="true">Methods</h2>
+        <p>Body paragraph stays outside the split wrapper.</p>
+      </section>
+    `;
+    const wrappedHeading = wrapActiveEditorSplit(doc, headingHtml);
+    const div1 = doc.createElement("div");
+    div1.innerHTML = wrappedHeading;
+    const sec = div1.querySelector("section#sec-methods");
+    expect(sec).not.toBeNull();
+    expect(sec?.firstElementChild?.id).toBe(MARKERS.editorSplitId);
+    expect(sec?.querySelector(`#${MARKERS.editorSplitId} > #${MARKERS.editorSlotId}`)).not.toBeNull();
+    expect(sec?.querySelector(`#${MARKERS.editorSplitId} > .prozen-split-preview > h2`)?.textContent).toBe("Methods");
+    expect(sec?.lastElementChild?.tagName).toBe("P");
+
+    // Empty block still creates split wrapper with empty indicator
+    const emptyHtml = `<div id="${MARKERS.editorSlotId}" class="prozen-editor-slot"></div><p>Unrelated neighbor</p>`;
+    const wrappedEmpty = wrapActiveEditorSplit(doc, emptyHtml);
+    const div2 = doc.createElement("div");
+    div2.innerHTML = wrappedEmpty;
+    const emptyWrapper = div2.querySelector(`#${MARKERS.editorSplitId}`);
+    expect(emptyWrapper?.getAttribute("data-prozen-split-empty")).toBe("true");
+    expect(emptyWrapper?.querySelector(".prozen-split-preview")?.children.length).toBe(0);
+    expect(div2.lastElementChild?.tagName).toBe("P");
+  });
+
+  test("ProzenClient settings popover switches and persists horizontal/vertical/source layouts", () => {
+    const win = new Window({ url: "http://127.0.0.1:4343/" });
+    const domGlobals = [
+      "window",
+      "document",
+      "HTMLElement",
+      "Element",
+      "Node",
+      "localStorage",
+      "sessionStorage",
+      "location",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+    ] as const;
+
+    const prevGlobals: Record<string, unknown> = {};
+    for (const key of domGlobals) {
+      prevGlobals[key] = (globalThis as Record<string, unknown>)[key];
+      (globalThis as Record<string, unknown>)[key] = (win as unknown as Record<string, unknown>)[key];
+    }
+
+    try {
+      win.document.write("<!doctype html><html><head></head><body><main><p>Doc</p></main></body></html>");
+      win.document.close();
+
+      new ProzenClient({ autoConnect: false });
+
+      const doc = win.document as unknown as Document;
+      const configBtn = doc.querySelector<HTMLButtonElement>(".prozen-config-btn")!;
+      const popover = doc.querySelector<HTMLDivElement>(".prozen-config-popover")!;
+      const horizBtn = popover.querySelector<HTMLButtonElement>('[data-layout="split"]')!;
+      const vertBtn = popover.querySelector<HTMLButtonElement>('[data-layout="split-vertical"]')!;
+      const srcBtn = popover.querySelector<HTMLButtonElement>('[data-layout="source"]')!;
+
+      // Default is horizontal split
+      expect(win.document.documentElement.getAttribute("data-prozen-edit-layout")).toBe("split");
+      expect(horizBtn.classList.contains("active")).toBe(true);
+      expect(configBtn.textContent).toBe("Edit: H-Split ⚙");
+
+      // Switch to vertical split
+      vertBtn.click();
+      expect(win.document.documentElement.getAttribute("data-prozen-edit-layout")).toBe("split-vertical");
+      expect(vertBtn.classList.contains("active")).toBe(true);
+      expect(horizBtn.classList.contains("active")).toBe(false);
+      expect(configBtn.textContent).toBe("Edit: V-Split ⚙");
+
+      const saved = JSON.parse(win.localStorage.getItem("prozen:prefs:v1") || "{}") as {
+        editLayout?: string;
+      };
+      expect(saved.editLayout).toBe("split-vertical");
+
+      // Switch to MD only
+      srcBtn.click();
+      expect(win.document.documentElement.getAttribute("data-prozen-edit-layout")).toBe("source");
+      expect(configBtn.textContent).toBe("Edit: MD ⚙");
+
+      // Switch back to horizontal split
+      horizBtn.click();
+      expect(win.document.documentElement.getAttribute("data-prozen-edit-layout")).toBe("split");
+      expect(configBtn.textContent).toBe("Edit: H-Split ⚙");
+    } finally {
+      win.close();
       for (const [k, v] of Object.entries(prevGlobals)) {
         (globalThis as Record<string, unknown>)[k] = v;
       }

@@ -278,7 +278,8 @@ function minimalStringChange(
  * Inline raw-Markdown block editor backed by CodeMirror 6 and bound directly to a
  * sticky Y.RelativePosition slice of a file's Y.Text.
  *
- * - Supports live horizontal split (MD above rendered preview) or MD-only mode.
+ * - Supports live horizontal split (MD above rendered preview), vertical split
+ *   (MD beside rendered preview), or MD-only mode.
  * - Preserves CRDT undo/redo via Y.UndoManager even across concurrent remote edits.
  * - Publishes and renders live Yjs Awareness cursors (multi-user ready).
  */
@@ -294,7 +295,8 @@ export class ProzenBlockEditor {
   private readonly view: EditorView;
 
   private readonly metaEl: HTMLSpanElement;
-  private readonly splitBtn: HTMLButtonElement;
+  private readonly splitHBtn: HTMLButtonElement;
+  private readonly splitVBtn: HTMLButtonElement;
   private readonly sourceBtn: HTMLButtonElement;
   private readonly previewHintEl: HTMLDivElement;
 
@@ -354,8 +356,9 @@ export class ProzenBlockEditor {
         <span class="prozen-editor-meta"></span>
         <span class="prozen-editor-actions">
           <span class="prozen-seg" role="group" aria-label="Editor layout">
-            <button type="button" class="prozen-seg-btn" data-layout="split" title="Show Markdown editor above rendered block">Split</button>
-            <button type="button" class="prozen-seg-btn" data-layout="source" title="Show only the Markdown block while editing">MD only</button>
+            <button type="button" class="prozen-seg-btn" data-layout="split" title="Horizontal split: show Markdown editor above rendered block" aria-label="Horizontal split">H-Split</button>
+            <button type="button" class="prozen-seg-btn" data-layout="split-vertical" title="Vertical split: show Markdown editor beside rendered block" aria-label="Vertical split">V-Split</button>
+            <button type="button" class="prozen-seg-btn" data-layout="source" title="Show only the Markdown block while editing" aria-label="MD only">MD only</button>
           </span>
           <button type="button" class="prozen-editor-done-btn" title="Finish editing (Esc or Cmd/Ctrl+Enter)">Done</button>
         </span>
@@ -365,15 +368,21 @@ export class ProzenBlockEditor {
     `;
 
     this.metaEl = card.querySelector<HTMLSpanElement>(".prozen-editor-meta")!;
-    this.splitBtn = card.querySelector<HTMLButtonElement>('[data-layout="split"]')!;
+    this.splitHBtn = card.querySelector<HTMLButtonElement>('[data-layout="split"]')!;
+    this.splitVBtn = card.querySelector<HTMLButtonElement>('[data-layout="split-vertical"]')!;
     this.sourceBtn = card.querySelector<HTMLButtonElement>('[data-layout="source"]')!;
     this.previewHintEl = card.querySelector<HTMLDivElement>(".prozen-editor-split-bar")!;
     const doneBtn = card.querySelector<HTMLButtonElement>(".prozen-editor-done-btn")!;
     const mountEl = card.querySelector<HTMLDivElement>(".prozen-editor-mount")!;
 
-    this.splitBtn.addEventListener("click", (ev) => {
+    this.splitHBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.onToggleLayout("split");
+      this.focus();
+    });
+    this.splitVBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.onToggleLayout("split-vertical");
       this.focus();
     });
     this.sourceBtn.addEventListener("click", (ev) => {
@@ -543,7 +552,8 @@ export class ProzenBlockEditor {
     const lineLabel =
       inclusiveEnd > startLine ? `L${startLine}–${inclusiveEnd}` : `L${startLine}`;
     this.metaEl.textContent = `${this.file} · ${lineLabel}`;
-    this.splitBtn.classList.toggle("active", this.layout === "split");
+    this.splitHBtn.classList.toggle("active", this.layout === "split");
+    this.splitVBtn.classList.toggle("active", this.layout === "split-vertical");
     this.sourceBtn.classList.toggle("active", this.layout === "source");
     this.previewHintEl.style.display = this.layout === "split" ? "" : "none";
   }
