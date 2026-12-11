@@ -4,8 +4,21 @@ import * as decoding from "lib0/decoding";
 import * as awarenessProtocol from "y-protocols/awareness";
 import * as syncProtocol from "y-protocols/sync";
 import * as Y from "yjs";
-import { CRDT_MSG_AWARENESS, CRDT_MSG_SYNC } from "./protocol.ts";
-import { normalizeLineEndings, scanQuartoDocument, splitByIncludes } from "./scanner.ts";
+import {
+  type ProzenCommentAnchor,
+  type ProzenCommentReply,
+  type ProzenUserIdentity,
+  CRDT_MSG_AWARENESS,
+  CRDT_MSG_SYNC,
+} from "./protocol.ts";
+import {
+  isFenceClose,
+  normalizeLineEndings,
+  parseFenceOpen,
+  scanQuartoDocument,
+  splitByIncludes,
+} from "./scanner.ts";
+import { sha256 } from "./sha256.ts";
 
 export { Y, syncProtocol, awarenessProtocol, encoding, decoding };
 
@@ -277,10 +290,96 @@ export function arrayToRelPos(arr: number[] | undefined): Y.RelativePosition | n
 }
 
 /**
- * Verify that an edit did not modify YAML frontmatter, top-level `{{< include >}}` directives,
- * or executable code cells (```` ```{julia} ````, ```` ```{r} ````, etc.).
+ * Extract all Quarto shortcodes (`{{< ... >}}`), raw format fences (```` ```{=...} ````),
+ * and potentially active raw HTML tags/event handlers outside fenced code blocks.
+ */
+function extractProseSecuritySurface(rawText: string): {
+  rawBlocks: string[];
+  shortcodes: string[];
+  dangerousHtmlCount: number;
+} {
+  const norm = normalizeLineEndings(rawText);
+  const { frontmatter } = splitByIncludes(norm, true);
+  const lines = norm.split("\n");
+  const startIdx = frontmatter ? frontmatter.endLine + 1 : 0;
+
+  const rawBlocks: string[] = [];
+  const proseLines: string[] = [];
+  let activeFence: {
+    fenceChar: "`" | "~";
+    fenceLen: number;
+    isRawBlock: boolean;
+    info: string;
+    body: string[];
+  } | null = null;
+
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (activeFence) {
+      if (isFenceClose(line, activeFence.fenceChar, activeFence.fenceLen)) {
+        if (activeFence.isRawBlock) {
+          rawBlocks.push(sha256(`${activeFence.info}\n${activeFence.body.join("\n")}`));
+        }
+        activeFence = null;
+      } else {
+        activeFence.body.push(line);
+      }
+      continue;
+    }
+
+    const fence = parseFenceOpen(line);
+    if (fence) {
+      const trimmedInfo = fence.info.trim();
+      const isRawBlock = /^\{=[a-zA-Z0-9_-]+.*\}$/.test(trimmedInfo);
+      activeFence = {
+        fenceChar: fence.fenceChar,
+        fenceLen: fence.fenceLen,
+        isRawBlock,
+        info: trimmedInfo,
+        body: [],
+      };
+      continue;
+    }
+
+    proseLines.push(line);
+  }
+
+  // Handle unclosed raw block fence cleanly
+  if (activeFence?.isRawBlock) {
+    rawBlocks.push(sha256(`${activeFence.info}\n${activeFence.body.join("\n")}`));
+  }
+
+  const prose = proseLines.join("\n");
+
+  // Strip backtick code spans so literal code examples like `` `{{< include >}}` `` don't false-trigger
+  const proseWithoutCodeSpans = prose.replace(/(`+)([\s\S]*?)\1/g, " ");
+
+  const shortcodes: string[] = [];
+  const shortcodeRe = /\{\{<[\s\S]*?>\}\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = shortcodeRe.exec(proseWithoutCodeSpans)) !== null) {
+    shortcodes.push(m[0]!.replace(/\s+/g, " ").trim());
+  }
+
+  // Detect dangerous active HTML elements / inline event handlers / javascript: URIs
+  const dangerousMatches =
+    proseWithoutCodeSpans.match(
+      /<\s*(?:script|iframe|object|embed|applet|meta|base|link)\b|\bon[a-z]{2,}\s*=|\bjavascript\s*:/gi,
+    ) ?? [];
+
+  return {
+    rawBlocks,
+    shortcodes,
+    dangerousHtmlCount: dangerousMatches.length,
+  };
+}
+
+/**
+ * Verify that an edit did not modify YAML frontmatter, `{{< include >}}` directives,
+ * Quarto shortcodes, executable code cells, inline executable expressions, raw format
+ * blocks (`{=html}`/`{=latex}`), or inject active HTML (`<script>`, `onerror=`, etc.).
  *
- * Ready for future multi-user `--share` / guest prose-only enforcement.
+ * Enforced both on the remote relay AND locally during `prozen pull` for zero-trust safety.
  */
 export function checkComputationsUnchanged(
   prevContent: string,
@@ -321,5 +420,295 @@ export function checkComputationsUnchanged(
     }
   }
 
+  // Inline executable expressions: forbid introducing ANY new or altered inline code expression
+  // (also scan with allowBareR = true so bare `r expr` cannot be smuggled in either).
+  const prevInlineHashes = new Set<string>(prevScan.inlines.map((inl) => inl.hash));
+  const nextScanStrict = allowBareR
+    ? nextScan
+    : scanQuartoDocument(nextContent, true, { allowBareR: true });
+  const prevScanStrict = allowBareR
+    ? prevScan
+    : scanQuartoDocument(prevContent, true, { allowBareR: true });
+  for (const inl of prevScanStrict.inlines) {
+    prevInlineHashes.add(inl.hash);
+  }
+  for (const inl of nextScanStrict.inlines) {
+    if (!prevInlineHashes.has(inl.hash)) {
+      return {
+        ok: false,
+        reason: `Inline executable code (\`${inl.raw}\`) cannot be added or modified in prose-only mode`,
+      };
+    }
+  }
+
+  // Shortcodes (including div-embedded includes), raw `{=html}`/`{=latex}` blocks, and dangerous HTML
+  const prevSurface = extractProseSecuritySurface(prevContent);
+  const nextSurface = extractProseSecuritySurface(nextContent);
+
+  if (
+    prevSurface.rawBlocks.length !== nextSurface.rawBlocks.length ||
+    prevSurface.rawBlocks.some((h, i) => h !== nextSurface.rawBlocks[i])
+  ) {
+    return { ok: false, reason: "Raw format blocks ({=html}, {=latex}, etc.) cannot be modified in prose-only mode" };
+  }
+
+  const prevShortcodeSet = new Set(prevSurface.shortcodes);
+  for (const sc of nextSurface.shortcodes) {
+    if (!prevShortcodeSet.has(sc)) {
+      return { ok: false, reason: `Quarto shortcode (${sc}) cannot be added or modified in prose-only mode` };
+    }
+  }
+  if (prevSurface.shortcodes.length !== nextSurface.shortcodes.length) {
+    // Also prevent removing embedded {{< include ... >}} shortcodes
+    const prevEmbIncludes = prevSurface.shortcodes.filter((s) => /^\{\{<\s*include\b/i.test(s));
+    const nextEmbIncludes = nextSurface.shortcodes.filter((s) => /^\{\{<\s*include\b/i.test(s));
+    if (
+      prevEmbIncludes.length !== nextEmbIncludes.length ||
+      prevEmbIncludes.some((s, i) => s !== nextEmbIncludes[i])
+    ) {
+      return { ok: false, reason: "Embedded {{< include >}} directives cannot be modified in prose-only mode" };
+    }
+  }
+
+  if (nextSurface.dangerousHtmlCount > prevSurface.dangerousHtmlCount) {
+    return { ok: false, reason: "Active HTML tags/scripts/event handlers cannot be added in prose-only mode" };
+  }
+
   return { ok: true };
+}
+
+/**
+ * Verify that `relFile` is strictly in the session's allowlisted watched `.qmd` file set
+ * and does not attempt path traversal or unexpected file creation.
+ */
+export function isSafeWatchedFilePath(
+  relFile: string,
+  allowedFiles: ReadonlySet<string> | readonly string[],
+): boolean {
+  if (!relFile || relFile.includes("\0") || relFile.startsWith("/") || /^[a-zA-Z]:/.test(relFile)) {
+    return false;
+  }
+  const set = allowedFiles instanceof Set ? allowedFiles : new Set(allowedFiles);
+  return set.has(relFile);
+}
+
+/**
+ * Batch prose-only validation across all files in a session snapshot.
+ */
+export function validateProseOnlyFiles(
+  baseFiles: Record<string, string>,
+  nextFiles: Record<string, string>,
+  options: { allowBareR?: boolean } = {},
+): { ok: true } | { ok: false; file: string; reason: string } {
+  const allowed = new Set(Object.keys(baseFiles));
+
+  for (const file of Object.keys(nextFiles)) {
+    if (!isSafeWatchedFilePath(file, allowed)) {
+      return { ok: false, file, reason: `Unexpected or disallowed file path: ${file}` };
+    }
+  }
+
+  for (const file of allowed) {
+    if (!(file in nextFiles)) {
+      return { ok: false, file, reason: `Watched file cannot be deleted in prose-only mode: ${file}` };
+    }
+    const prev = baseFiles[file]!;
+    const next = nextFiles[file]!;
+    if (normalizeLineEndings(prev) === normalizeLineEndings(next)) continue;
+    const check = checkComputationsUnchanged(prev, next, Boolean(options.allowBareR));
+    if (!check.ok) {
+      return { ok: false, file, reason: check.reason ?? "Computation/frontmatter change blocked" };
+    }
+  }
+
+  return { ok: true };
+}
+
+// --- Anchored Comments CRDT Helpers (`comments: Y.Array`) ---
+
+function makeCommentId(): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `cmt_${Date.now().toString(36)}_${rand}`;
+}
+
+export interface CreateAnchoredCommentInput {
+  file: string;
+  startOffset: number;
+  endOffset: number;
+  exactQuote: string;
+  body: string;
+  author: ProzenUserIdentity;
+  id?: string;
+  createdAt?: string;
+}
+
+/**
+ * Append a new anchored comment thread to the session `Y.Doc`'s `comments` Y.Array
+ * using sticky Yjs RelativePositions into `files.get(file)`.
+ */
+export function addAnchoredComment(
+  doc: Y.Doc,
+  input: CreateAnchoredCommentInput,
+  origin?: unknown,
+): ProzenCommentAnchor | null {
+  const yText = getFilesMap(doc).get(input.file);
+  if (!yText) return null;
+
+  const anchors = createSliceAnchors(yText, input.startOffset, input.endOffset);
+  const startRel = relPosToArray(anchors.startRel);
+  const endRel = relPosToArray(anchors.endRel);
+  const id = input.id ?? makeCommentId();
+  const createdAt = input.createdAt ?? new Date().toISOString();
+
+  const entry: ProzenCommentAnchor = {
+    id,
+    file: input.file,
+    startRel,
+    endRel,
+    exactQuote: input.exactQuote,
+    author: { ...input.author },
+    createdAt,
+    body: input.body,
+    resolved: false,
+    replies: [],
+  };
+
+  doc.transact(() => {
+    const map = new Y.Map<unknown>();
+    map.set("id", entry.id);
+    map.set("file", entry.file);
+    map.set("startRel", entry.startRel);
+    map.set("endRel", entry.endRel);
+    map.set("exactQuote", entry.exactQuote);
+    map.set("author", entry.author);
+    map.set("createdAt", entry.createdAt);
+    map.set("body", entry.body);
+    map.set("resolved", false);
+    map.set("replies", new Y.Array<ProzenCommentReply>());
+    getCommentsArray(doc).push([map]);
+  }, origin);
+
+  return entry;
+}
+
+function findCommentMapById(doc: Y.Doc, commentId: string): { map: Y.Map<unknown>; index: number } | null {
+  const arr = getCommentsArray(doc);
+  for (let i = 0; i < arr.length; i++) {
+    const m = arr.get(i);
+    if (m && m.get("id") === commentId) {
+      return { map: m, index: i };
+    }
+  }
+  return null;
+}
+
+export function replyToAnchoredComment(
+  doc: Y.Doc,
+  commentId: string,
+  reply: { author: ProzenUserIdentity; body: string; id?: string; createdAt?: string },
+  origin?: unknown,
+): ProzenCommentReply | null {
+  const found = findCommentMapById(doc, commentId);
+  if (!found) return null;
+
+  const item: ProzenCommentReply = {
+    id: reply.id ?? `rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    author: { ...reply.author },
+    body: reply.body,
+    createdAt: reply.createdAt ?? new Date().toISOString(),
+  };
+
+  doc.transact(() => {
+    let replies = found.map.get("replies");
+    if (!(replies instanceof Y.Array)) {
+      const nextArr = new Y.Array<ProzenCommentReply>();
+      if (Array.isArray(replies)) {
+        nextArr.push(replies as ProzenCommentReply[]);
+      }
+      found.map.set("replies", nextArr);
+      replies = nextArr;
+    }
+    (replies as Y.Array<ProzenCommentReply>).push([item]);
+  }, origin);
+
+  return item;
+}
+
+export function setCommentResolved(
+  doc: Y.Doc,
+  commentId: string,
+  resolved: boolean,
+  origin?: unknown,
+): boolean {
+  const found = findCommentMapById(doc, commentId);
+  if (!found) return false;
+  doc.transact(() => {
+    found.map.set("resolved", resolved);
+  }, origin);
+  return true;
+}
+
+export function deleteAnchoredComment(doc: Y.Doc, commentId: string, origin?: unknown): boolean {
+  const found = findCommentMapById(doc, commentId);
+  if (!found) return false;
+  doc.transact(() => {
+    getCommentsArray(doc).delete(found.index, 1);
+  }, origin);
+  return true;
+}
+
+export function listAnchoredComments(doc: Y.Doc): ProzenCommentAnchor[] {
+  const arr = getCommentsArray(doc);
+  const out: ProzenCommentAnchor[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    const m = arr.get(i);
+    if (!m) continue;
+    const id = m.get("id");
+    const file = m.get("file");
+    const body = m.get("body");
+    if (typeof id !== "string" || typeof file !== "string" || typeof body !== "string") continue;
+
+    const rawReplies = m.get("replies");
+    const replies: ProzenCommentReply[] =
+      rawReplies instanceof Y.Array
+        ? rawReplies.toArray()
+        : Array.isArray(rawReplies)
+          ? (rawReplies as ProzenCommentReply[])
+          : [];
+
+    const rawAuthor = m.get("author") as ProzenUserIdentity | undefined;
+    out.push({
+      id,
+      file,
+      startRel: Array.isArray(m.get("startRel")) ? (m.get("startRel") as number[]) : [],
+      endRel: Array.isArray(m.get("endRel")) ? (m.get("endRel") as number[]) : [],
+      exactQuote: typeof m.get("exactQuote") === "string" ? (m.get("exactQuote") as string) : "",
+      author: rawAuthor ?? { name: "Unknown", color: "#64748b" },
+      createdAt: typeof m.get("createdAt") === "string" ? (m.get("createdAt") as string) : "",
+      body,
+      resolved: Boolean(m.get("resolved")),
+      replies,
+    });
+  }
+  return out;
+}
+
+/**
+ * Resolve an anchored comment's sticky relative positions back to current offsets and 1-based line range.
+ */
+export function resolveCommentRange(
+  doc: Y.Doc,
+  comment: ProzenCommentAnchor,
+): { offsets: OffsetRange; lines: LineRange } | null {
+  const yText = getFilesMap(doc).get(comment.file);
+  if (!yText) return null;
+  const startRel = arrayToRelPos(comment.startRel);
+  const endRel = arrayToRelPos(comment.endRel);
+  if (!startRel || !endRel) return null;
+  const offsets = resolveSliceAnchors(doc, yText, { startRel, endRel });
+  if (!offsets) return null;
+  return {
+    offsets,
+    lines: offsetsToLineRange(yText.toString(), offsets.startOffset, offsets.endOffset),
+  };
 }

@@ -10,7 +10,8 @@
     "./scanner": "./src/scanner.ts",
     "./sha256": "./src/sha256.ts",
     "./bibtex": "./src/bibtex.ts",
-    "./crdt": "./src/crdt.ts"
+    "./crdt": "./src/crdt.ts",
+    "./diff": "./src/diff.ts"
   },
   "dependencies": {
     "fast-diff": "^1.3.0",

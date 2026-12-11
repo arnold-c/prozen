@@ -33,6 +33,93 @@ export type EditLayoutMode = "split" | "source";
 export interface ProzenUserIdentity {
   name: string;
   color: string;
+  email?: string;
+}
+
+export type SessionRole = "host" | "editor" | "commenter" | "viewer";
+
+export interface SessionCapabilities {
+  canEdit: boolean;
+  canComment: boolean;
+  canResync: boolean;
+  canFullRender: boolean;
+  canCheckpoint: boolean;
+  canRollback: boolean;
+  canBranch: boolean;
+}
+
+export type RevisionKind = "publish" | "auto" | "named" | "rollback" | "branch";
+
+export interface RevisionDiffStats {
+  filesChanged: number;
+  linesAdded: number;
+  linesRemoved: number;
+}
+
+export interface RelayRevisionSummary {
+  id: string;
+  parentId: string | null;
+  branchId: string;
+  pass1VersionId: string;
+  kind: RevisionKind;
+  authors: string[];
+  message: string;
+  stats: RevisionDiffStats;
+  restoredFrom?: string | null;
+  createdAt: string;
+}
+
+export interface RelayBranchInfo {
+  id: string;
+  name: string;
+  baseRevisionId: string;
+  headRevisionId: string;
+  pass1VersionId: string;
+  createdBy: string;
+  createdAt: string;
+  status: "active" | "archived";
+}
+
+export interface RelayHistoryPayload {
+  sessionId: string;
+  rootFile: string;
+  branches: RelayBranchInfo[];
+  revisions: RelayRevisionSummary[];
+}
+
+export interface RelayRevisionDetail {
+  revision: RelayRevisionSummary;
+  files: Record<string, string>;
+  diffs: Array<{
+    file: string;
+    added: number;
+    removed: number;
+    unifiedDiff: string;
+  }>;
+}
+
+export interface ProzenCommentReply {
+  id: string;
+  author: ProzenUserIdentity;
+  body: string;
+  createdAt: string;
+}
+
+/**
+ * Anchored comment thread stored inside the shared session Y.Doc (`comments` Y.Array).
+ * `startRel` / `endRel` are encoded Y.RelativePositions into `files.get(file)`.
+ */
+export interface ProzenCommentAnchor {
+  id: string;
+  file: string;
+  startRel: number[];
+  endRel: number[];
+  exactQuote: string;
+  author: ProzenUserIdentity;
+  createdAt: string;
+  body: string;
+  resolved?: boolean;
+  replies?: ProzenCommentReply[];
 }
 
 /**
@@ -52,22 +139,6 @@ export interface ProzenAwarenessEditing {
 export interface ProzenAwarenessState {
   user?: ProzenUserIdentity;
   editing?: ProzenAwarenessEditing | null;
-}
-
-/**
- * Reserved CRDT schema contract for future Hypothes.is-style anchored comments
- * stored inside the shared session Y.Doc (`comments` Y.Array).
- */
-export interface ProzenCommentAnchor {
-  id: string;
-  file: string;
-  startRel: Uint8Array;
-  endRel: Uint8Array;
-  exactQuote: string;
-  author: ProzenUserIdentity;
-  createdAt: string;
-  body: string;
-  resolved?: boolean;
 }
 
 export interface RegionInfo {
@@ -180,15 +251,25 @@ export type ServerToClientMessage =
       browserEdit?: boolean;
       crdt?: boolean;
       staleFiles?: string[];
+      /** "local" (dev server) or "relay" (remote hosted collaboration session) */
+      mode?: "local" | "relay";
+      role?: SessionRole;
+      user?: { name: string; email?: string };
+      sessionId?: string;
+      branchId?: string;
+      branches?: RelayBranchInfo[];
+      capabilities?: SessionCapabilities;
     }
   | { type: "patch_file"; file: string; content: string; cursorLine?: number; source: "editor" | "watcher" }
   | { type: "scroll_to"; file: string; line: number }
   | { type: "sync_started" }
-  | { type: "sync_complete"; manifest: PreviewManifest }
+  | { type: "sync_complete"; manifest: PreviewManifest; pass1VersionId?: string }
   | { type: "sync_error"; message: string }
   | { type: "render_started" }
   | { type: "render_complete"; durationMs: number }
   | { type: "render_error"; message: string }
   | { type: "css_reload"; file: string }
   | { type: "citations_update"; citations: Record<string, CitationInfo> }
-  | { type: "editor_status"; editors: string[] };
+  | { type: "editor_status"; editors: string[] }
+  | { type: "prose_rejected"; file?: string; reason: string }
+  | { type: "history_updated"; branches: RelayBranchInfo[]; latestRevision?: RelayRevisionSummary };
