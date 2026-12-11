@@ -1,9 +1,9 @@
 import {
-  EMBEDDED_CLIENT_CSS,
-  EMBEDDED_CLIENT_JS,
-  EMBEDDED_KATEX_CSS,
-  EMBEDDED_KATEX_FONTS,
-} from "../../client/dist/embedded.ts";
+  WORKER_CLIENT_CSS,
+  WORKER_CLIENT_JS,
+  WORKER_KATEX_CSS,
+  WORKER_KATEX_FONTS_BASE64,
+} from "../../client/dist/worker-assets.ts";
 import { verifyHostAdminRequest } from "./auth.ts";
 import type { CfDurableObjectState, ProzenWorkerEnv } from "./cf-types.ts";
 import { CfR2AssetStore, ProzenSessionDO as BaseProzenSessionDO } from "./durable-object.ts";
@@ -13,26 +13,21 @@ import type { RelayClientAssets } from "./session-controller.ts";
  * Cloudflare Worker + Durable Object entrypoint for the Prozen Collaborative Relay.
  *
  * Deploy with:
- *   cd relay && wrangler deploy
+ *   bun run build:client && cd relay && npx wrangler deploy
  */
 
 const WORKER_CLIENT_ASSETS: RelayClientAssets = {
-  clientJs: EMBEDDED_CLIENT_JS,
-  clientCss: EMBEDDED_CLIENT_CSS,
-  katexCss: EMBEDDED_KATEX_CSS,
+  clientJs: WORKER_CLIENT_JS,
+  clientCss: WORKER_CLIENT_CSS,
+  katexCss: WORKER_KATEX_CSS,
   getKatexFont: (fontName: string) => {
-    // In Cloudflare Workers bundled assets, fonts are served via KaTeX CSS / R2 or base64 if embedded
-    const entry = EMBEDDED_KATEX_FONTS[fontName];
-    if (!entry) return null;
-    if (entry.startsWith("data:")) {
-      const b64 = entry.split(",")[1] ?? "";
-      const bin = atob(b64);
-      const buf = new ArrayBuffer(bin.length);
-      const bytes = new Uint8Array(buf);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return bytes;
-    }
-    return null;
+    const b64 = WORKER_KATEX_FONTS_BASE64[fontName];
+    if (!b64) return null;
+    const bin = atob(b64);
+    const buf = new ArrayBuffer(bin.length);
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
   },
 };
 
