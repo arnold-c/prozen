@@ -25,6 +25,9 @@ export interface CommentsPanelOptions {
   doc: Y.Doc;
   canComment: boolean;
   getUser: () => ProzenUserIdentity;
+  getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
+  onUpdateDisplayName?: (name: string) => void;
+  onOpen?: () => void;
   onJumpToFileLine: (file: string, line: number) => void;
   onCountChange?: (openCount: number, totalCount: number) => void;
 }
@@ -94,12 +97,16 @@ export class ProzenCommentsPanel {
   private readonly doc: Y.Doc;
   private canComment: boolean;
   private readonly getUser: () => ProzenUserIdentity;
+  private readonly getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
+  private readonly onUpdateDisplayName?: (name: string) => void;
+  private readonly onOpen?: () => void;
   private readonly onJumpToFileLine: (file: string, line: number) => void;
   private readonly onCountChange?: (openCount: number, totalCount: number) => void;
 
   public readonly drawerEl: HTMLDivElement;
   public readonly selectionBtnEl: HTMLButtonElement;
 
+  private identityRowEl!: HTMLDivElement;
   private composerEl!: HTMLFormElement;
   private composerQuoteEl!: HTMLDivElement;
   private composerTextareaEl!: HTMLTextAreaElement;
@@ -114,6 +121,9 @@ export class ProzenCommentsPanel {
     this.doc = options.doc;
     this.canComment = options.canComment;
     this.getUser = options.getUser;
+    this.getUserIdentity = options.getUserIdentity;
+    this.onUpdateDisplayName = options.onUpdateDisplayName;
+    this.onOpen = options.onOpen;
     this.onJumpToFileLine = options.onJumpToFileLine;
     this.onCountChange = options.onCountChange;
 
@@ -133,6 +143,7 @@ export class ProzenCommentsPanel {
     };
     document.addEventListener("mouseup", this.onSelectionUp);
 
+    this.syncIdentityUI();
     this.renderComments();
   }
 
@@ -146,6 +157,7 @@ export class ProzenCommentsPanel {
         <div class="prozen-drawer-title">Comments</div>
         <button type="button" class="prozen-drawer-icon-btn prozen-comments-close-btn" title="Close">×</button>
       </div>
+      <div class="prozen-comments-identity-row" style="display:none"></div>
       <div class="prozen-comments-tabs">
         <button type="button" class="prozen-tab-btn active" data-filter="open">Open</button>
         <button type="button" class="prozen-tab-btn" data-filter="resolved">Resolved</button>
@@ -165,6 +177,7 @@ export class ProzenCommentsPanel {
       <div class="prozen-comments-list"></div>
     `;
 
+    this.identityRowEl = el.querySelector<HTMLDivElement>(".prozen-comments-identity-row")!;
     this.composerEl = el.querySelector<HTMLFormElement>(".prozen-comment-composer")!;
     this.composerQuoteEl = el.querySelector<HTMLDivElement>(".prozen-composer-quote")!;
     this.composerTextareaEl = el.querySelector<HTMLTextAreaElement>(".prozen-composer-input")!;
@@ -218,13 +231,52 @@ export class ProzenCommentsPanel {
     return btn;
   }
 
+  public syncIdentityUI(): void {
+    const id = this.getUserIdentity?.();
+    if (!id) {
+      this.identityRowEl.style.display = "none";
+      return;
+    }
+    this.identityRowEl.style.display = "";
+    const dot = id.color
+      ? `<span class="prozen-author-dot" style="background:${escapeHtml(id.color)}"></span>`
+      : "";
+    const modeKey = id.verified && id.email ? `v:${id.email}` : "anon";
+    let input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-comments-name-input");
+    if (!input || this.identityRowEl.dataset.identityKey !== modeKey) {
+      this.identityRowEl.dataset.identityKey = modeKey;
+      this.identityRowEl.innerHTML = `
+        ${
+          id.verified && id.email
+            ? `<div class="prozen-comments-verified-email">${dot}<span>${escapeHtml(id.email)}</span></div>`
+            : ""
+        }
+        <div class="prozen-comments-name-field">
+          <label class="prozen-drawer-field-label" for="prozen-comments-name-input">${
+            id.verified && id.email ? "Display name" : `${dot} Your name`
+          }</label>
+          <input id="prozen-comments-name-input" class="prozen-checkpoint-input prozen-comments-name-input" type="text" maxlength="48" placeholder="Set display name…" />
+        </div>
+      `;
+      input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-comments-name-input")!;
+      input.addEventListener("input", () => {
+        this.onUpdateDisplayName?.(input!.value);
+      });
+    }
+    if (document.activeElement !== input) {
+      input.value = id.name === "You" ? "" : id.name;
+    }
+  }
+
   public isOpen(): boolean {
     return this.openState;
   }
 
   public open(): void {
     this.openState = true;
+    this.onOpen?.();
     this.drawerEl.classList.add("open");
+    this.syncIdentityUI();
     this.renderComments();
   }
 

@@ -35,6 +35,7 @@ const SCROLL_STORAGE_KEY = "prozen:savedScrollY";
 const PREFS_STORAGE_KEY = "prozen:prefs:v1";
 const TAB_USER_NAME_KEY = "prozen:tabUserName";
 const TAB_USER_COLOR_KEY = "prozen:tabUserColor";
+const VERIFIED_NAME_STORAGE_PREFIX = "prozen:verifiedDisplayName:";
 const MANUAL_SCROLL_PAUSE_MS = 2500;
 const WS_FALLBACK_TIMEOUT_MS = 1800;
 const REMOTE_WS_ORIGIN = Symbol("prozen:remote-ws");
@@ -132,6 +133,29 @@ function saveTabIdentity(name: string, color: string): void {
   }
 }
 
+function loadVerifiedDisplayName(email: string): string | null {
+  try {
+    const val = localStorage.getItem(`${VERIFIED_NAME_STORAGE_PREFIX}${email.trim().toLowerCase()}`)?.trim();
+    return val ? val.slice(0, 48) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveVerifiedDisplayName(email: string, name: string): void {
+  try {
+    const key = `${VERIFIED_NAME_STORAGE_PREFIX}${email.trim().toLowerCase()}`;
+    const cleaned = name.trim().slice(0, 48);
+    if (cleaned) {
+      localStorage.setItem(key, cleaned);
+    } else {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export interface RelayPageMeta {
   mode: "local" | "relay";
   basePath: string;
@@ -193,6 +217,8 @@ export class ProzenClient {
   private role: SessionRole = "host";
   private capabilities: SessionCapabilities;
   private verifiedUser: { name: string; email?: string } | null = null;
+  private verifiedCustomName: string | null = null;
+  private profileSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private isPreviewingRevision = false;
   private openCommentCount = 0;
   private totalCommentCount = 0;
@@ -273,10 +299,16 @@ export class ProzenClient {
   }
 
   private get userIdentity(): ProzenUserIdentity {
+    if (this.verifiedUser?.email) {
+      return {
+        name: this.verifiedCustomName || this.verifiedUser.name || "You",
+        color: this.prefs.userColor,
+        email: this.verifiedUser.email,
+      };
+    }
     return {
-      name: this.verifiedUser?.name || this.prefs.userName || "You",
+      name: this.prefs.userName || "You",
       color: this.prefs.userColor,
-      email: this.verifiedUser?.email,
     };
   }
 
@@ -531,8 +563,9 @@ export class ProzenClient {
         </div>
       </div>
       <div class="prozen-config-row">
-        <label class="prozen-config-label" for="prozen-user-name-input">Your Name</label>
-        <input id="prozen-user-name-input" class="prozen-config-input" type="text" maxlength="32" placeholder="You" />
+        <label class="prozen-config-label" for="prozen-user-name-input">Display Name</label>
+        <input id="prozen-user-name-input" class="prozen-config-input" type="text" maxlength="48" placeholder="You" />
+        <div class="prozen-config-email-note" style="display:none"></div>
       </div>
       <div class="prozen-config-hint">
         Click any prose block to edit raw Markdown. Code cells stay frozen.
@@ -610,6 +643,18 @@ export class ProzenClient {
       doc: this.ydoc,
       canComment: this.capabilities.canComment,
       getUser: () => this.userIdentity,
+      getUserIdentity: () => ({
+        name: this.userIdentity.name,
+        color: this.userIdentity.color,
+        email: this.verifiedUser?.email,
+        verified: Boolean(this.verifiedUser?.email),
+      }),
+      onUpdateDisplayName: (name) => this.setUserDisplayName(name),
+      onOpen: () => {
+        this.historyPanel?.close();
+        this.historyBtn?.classList.remove("active");
+        this.commentsBtn?.classList.add("active");
+      },
       onJumpToFileLine: (file, line) => {
         this.jumpToFileLine(file, line);
       },
@@ -625,15 +670,44 @@ export class ProzenClient {
     }
   }
 
+  private scheduleProfileSync(displayName: string): void {
+    if (this.mode !== "relay" || !this.verifiedUser?.email) return;
+    if (this.profileSyncTimer) clearTimeout(this.profileSyncTimer);
+    this.profileSyncTimer = setTimeout(() => {
+      this.profileSyncTimer = null;
+      void fetch(`${this.basePath}/__prozen/profile`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayName }),
+      }).catch(() => {
+        // Best-effort cosmetic label sync; localStorage + Awareness still preserve it
+      });
+    }, 350);
+  }
+
   private setUserDisplayName(raw: string): void {
-    if (this.verifiedUser?.email) return;
-    this.prefs.userName = raw.trim() || "You";
+    const cleaned = raw.trim().slice(0, 48);
+    if (this.verifiedUser?.email) {
+      this.verifiedCustomName = cleaned || null;
+      saveVerifiedDisplayName(this.verifiedUser.email, cleaned);
+      this.publishBaseAwareness();
+      this.activeEditor?.setUser(this.userIdentity);
+      this.syncConfigPopoverUI();
+      this.historyPanel?.updateDisplayNameLabel(this.verifiedUser.email, cleaned || null);
+      this.historyPanel?.syncIdentityUI();
+      this.commentsPanel?.syncIdentityUI();
+      this.scheduleProfileSync(cleaned);
+      return;
+    }
+    this.prefs.userName = cleaned || "You";
     saveTabIdentity(this.prefs.userName, this.prefs.userColor);
     saveUserPrefs(this.prefs);
     this.publishBaseAwareness();
     this.activeEditor?.setUser(this.userIdentity);
     this.syncConfigPopoverUI();
     this.historyPanel?.syncIdentityUI();
+    this.commentsPanel?.syncIdentityUI();
   }
 
   private ensureHistoryPanel(): void {
@@ -649,6 +723,11 @@ export class ProzenClient {
         verified: Boolean(this.verifiedUser?.email),
       }),
       onUpdateDisplayName: (name) => this.setUserDisplayName(name),
+      onOpen: () => {
+        this.commentsPanel?.close();
+        this.commentsBtn?.classList.remove("active");
+        this.historyBtn?.classList.add("active");
+      },
       onPreviewSnapshot: (detail) => this.enterRevisionPreview(detail),
       onExitPreview: () => this.exitRevisionPreview(),
       onSwitchBranch: (nextBranchId, opts) => this.switchBranch(nextBranchId, opts),
@@ -801,10 +880,19 @@ export class ProzenClient {
     const nameInput =
       this.configPopoverEl.querySelector<HTMLInputElement>("#prozen-user-name-input");
     if (nameInput && document.activeElement !== nameInput) {
-      nameInput.value = this.verifiedUser?.email
-        ? `${this.verifiedUser.name} (${this.verifiedUser.email})`
-        : this.prefs.userName;
-      nameInput.disabled = Boolean(this.verifiedUser?.email);
+      nameInput.value = this.userIdentity.name;
+      nameInput.disabled = false;
+    }
+    const emailNote =
+      this.configPopoverEl.querySelector<HTMLElement>(".prozen-config-email-note");
+    if (emailNote) {
+      if (this.verifiedUser?.email) {
+        emailNote.style.display = "";
+        emailNote.textContent = `Signed in as ${this.verifiedUser.email} (label only)`;
+      } else {
+        emailNote.style.display = "none";
+        emailNote.textContent = "";
+      }
     }
   }
 
@@ -1529,12 +1617,17 @@ export class ProzenClient {
         if (msg.role) {
           this.role = msg.role;
         }
-        // Only lock `verifiedUser` when backed by a verified OAuth / Access / OIDC email.
-        // In unauthenticated capability-token mode, keep user's own chosen display name!
+        // Keep verified email locked for access control while allowing a customizable display label!
         if (msg.user?.email) {
           this.verifiedUser = msg.user;
+          const localSaved = loadVerifiedDisplayName(msg.user.email);
+          this.verifiedCustomName = localSaved;
+          if (localSaved && localSaved !== msg.user.name && this.mode === "relay") {
+            this.scheduleProfileSync(localSaved);
+          }
         } else {
           this.verifiedUser = null;
+          this.verifiedCustomName = null;
         }
         if (msg.branchId) {
           this.branchId = msg.branchId;
@@ -1572,6 +1665,7 @@ export class ProzenClient {
         this.syncCapabilitiesUI();
         this.syncConfigPopoverUI();
         this.historyPanel?.syncIdentityUI();
+        this.commentsPanel?.syncIdentityUI();
         this.publishBaseAwareness();
         if (this.branches.length > 0) {
           this.historyPanel?.updateBranches(this.branches, this.branchId);

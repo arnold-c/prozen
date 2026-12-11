@@ -348,6 +348,45 @@ export class RelaySessionStore {
     this.updateAccessPolicy({ revoked: true });
   }
 
+  public getDisplayNames(): Record<string, string> {
+    const raw = this.getMeta("displayNames");
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const normKey = k.trim().toLowerCase();
+        if (normKey && typeof v === "string" && v.trim()) {
+          out[normKey] = v.trim().slice(0, 48);
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  public getDisplayName(email: string): string | undefined {
+    const norm = email.trim().toLowerCase();
+    if (!norm) return undefined;
+    return this.getDisplayNames()[norm];
+  }
+
+  public setDisplayName(email: string, displayName: string | null): Record<string, string> {
+    const norm = email.trim().toLowerCase();
+    if (!norm) return this.getDisplayNames();
+    const map = this.getDisplayNames();
+    const cleaned = typeof displayName === "string" ? displayName.trim().slice(0, 48) : "";
+    if (!cleaned || cleaned === "You" || cleaned === "Collaborator") {
+      delete map[norm];
+    } else {
+      map[norm] = cleaned;
+    }
+    this.setMeta("displayNames", JSON.stringify(map));
+    return map;
+  }
+
   public getSessionSummary(): RelaySessionIndexEntry {
     const policy = this.getAccessPolicy();
     const branches = this.listBranches();
@@ -800,11 +839,13 @@ export class RelaySessionStore {
   }
 
   public getHistoryTree(): RelayHistoryPayload {
+    const displayNames = this.getDisplayNames();
     return {
       sessionId: this.getSessionId(),
       rootFile: this.getRootFile(),
       branches: this.listBranches(),
       revisions: this.listRevisions(),
+      ...(Object.keys(displayNames).length > 0 ? { displayNames } : {}),
     };
   }
 

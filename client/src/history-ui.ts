@@ -20,6 +20,7 @@ export interface HistoryPanelOptions {
   fetchFn?: FetchLike;
   getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   onUpdateDisplayName?: (name: string) => void;
+  onOpen?: () => void;
   onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   onExitPreview: () => void;
   onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void;
@@ -552,6 +553,7 @@ export class ProzenHistoryPanel {
   private readonly fetchFn: FetchLike;
   private readonly getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   private readonly onUpdateDisplayName?: (name: string) => void;
+  private readonly onOpen?: () => void;
   private readonly onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   private readonly onExitPreview: () => void;
   private readonly onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void;
@@ -588,6 +590,7 @@ export class ProzenHistoryPanel {
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.getUserIdentity = options.getUserIdentity;
     this.onUpdateDisplayName = options.onUpdateDisplayName;
+    this.onOpen = options.onOpen;
     this.onPreviewSnapshot = options.onPreviewSnapshot;
     this.onExitPreview = options.onExitPreview;
     this.onSwitchBranch = options.onSwitchBranch;
@@ -630,23 +633,38 @@ export class ProzenHistoryPanel {
       return;
     }
     this.identityRowEl.style.display = "";
+    const dot = id.color
+      ? `<span class="prozen-author-dot" style="background:${escapeHtml(id.color)}"></span>`
+      : "";
+
     if (id.verified && id.email) {
-      this.identityRowEl.innerHTML = `
-        <span class="prozen-identity-badge verified">
-          Signed in as <strong>${escapeHtml(id.name)}</strong> (${escapeHtml(id.email)})
-        </span>
-      `;
+      let input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input");
+      if (!input || this.identityRowEl.dataset.verifiedEmail !== id.email) {
+        this.identityRowEl.dataset.verifiedEmail = id.email;
+        this.identityRowEl.innerHTML = `
+          <span class="prozen-identity-badge verified">
+            Signed in as <strong>${escapeHtml(id.email)}</strong>
+          </span>
+          <label class="prozen-drawer-field-label prozen-identity-label" for="prozen-history-name-input">${dot}<span>Display name (label only)</span></label>
+          <input id="prozen-history-name-input" class="prozen-checkpoint-input prozen-identity-name-input" type="text" maxlength="48" placeholder="Set display name…" />
+        `;
+        input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input")!;
+        input.addEventListener("input", () => {
+          this.onUpdateDisplayName?.(input!.value);
+        });
+      }
+      if (document.activeElement !== input) {
+        input.value = id.name === "You" ? "" : id.name;
+      }
       return;
     }
 
     let input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input");
-    if (!input) {
-      const dot = id.color
-        ? `<span class="prozen-author-dot" style="background:${escapeHtml(id.color)}"></span>`
-        : "";
+    if (!input || this.identityRowEl.dataset.verifiedEmail) {
+      delete this.identityRowEl.dataset.verifiedEmail;
       this.identityRowEl.innerHTML = `
         <label class="prozen-drawer-field-label prozen-identity-label" for="prozen-history-name-input">${dot}<span>Your name</span></label>
-        <input id="prozen-history-name-input" class="prozen-checkpoint-input prozen-identity-name-input" type="text" maxlength="40" placeholder="Set your display name (e.g. Callum)…" />
+        <input id="prozen-history-name-input" class="prozen-checkpoint-input prozen-identity-name-input" type="text" maxlength="48" placeholder="Set your display name (e.g. Callum)…" />
       `;
       input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input")!;
       input.addEventListener("input", () => {
@@ -656,6 +674,27 @@ export class ProzenHistoryPanel {
     if (document.activeElement !== input) {
       input.value = id.name === "You" ? "" : id.name;
     }
+  }
+
+  public updateDisplayNameLabel(email: string, displayName: string | null): void {
+    if (!this.history) return;
+    const norm = email.trim().toLowerCase();
+    if (!norm) return;
+    const map = { ...(this.history.displayNames ?? {}) };
+    const cleaned = displayName?.trim();
+    if (cleaned) map[norm] = cleaned;
+    else delete map[norm];
+    this.history = { ...this.history, displayNames: map };
+    this.renderHistoryView();
+  }
+
+  private formatAuthor(author: string): string {
+    const norm = author.trim().toLowerCase();
+    const label = this.history?.displayNames?.[norm];
+    if (label && label.toLowerCase() !== norm) {
+      return `${label} (${author})`;
+    }
+    return author;
   }
 
   private apiUrl(path: string): string {
@@ -805,6 +844,7 @@ export class ProzenHistoryPanel {
 
   public open(): void {
     this.openState = true;
+    this.onOpen?.();
     this.drawerEl.classList.add("open");
     this.syncIdentityUI();
     void this.refresh();
@@ -991,7 +1031,8 @@ export class ProzenHistoryPanel {
       if (isCurrent) item.classList.add("is-current");
       if (isSelected) item.classList.add("selected");
 
-      const authorLabel = rev.authors.length > 0 ? rev.authors.join(", ") : "unknown";
+      const authorLabel =
+        rev.authors.length > 0 ? rev.authors.map((a) => this.formatAuthor(a)).join(", ") : "unknown";
       const statsLabel = `+${rev.stats.linesAdded}/-${rev.stats.linesRemoved}`;
       const currentBadge = isCurrent
         ? `<span class="prozen-current-badge">${this.previewingDetail ? "PREVIEWING" : "CURRENT"}</span>`
@@ -1233,7 +1274,8 @@ export class ProzenHistoryPanel {
     anchorEl: HTMLElement,
     livePeers: RelayBranchPeerPresence[] = [],
   ): void {
-    const authors = rev.authors.length > 0 ? rev.authors.join(", ") : "unknown";
+    const authors =
+      rev.authors.length > 0 ? rev.authors.map((a) => this.formatAuthor(a)).join(", ") : "unknown";
     const exactTime = formatExactTime(rev.createdAt);
     const relTime = formatRelativeTime(rev.createdAt);
     const stats = `+${rev.stats.linesAdded}/-${rev.stats.linesRemoved}`;
@@ -1295,7 +1337,8 @@ export class ProzenHistoryPanel {
     }
 
     const isPreviewingThis = this.previewingDetail?.revision.id === rev.id;
-    const authors = rev.authors.length > 0 ? rev.authors.join(", ") : "unknown";
+    const authors =
+      rev.authors.length > 0 ? rev.authors.map((a) => this.formatAuthor(a)).join(", ") : "unknown";
     const diffSections = detail.diffs
       .filter((d) => d.unifiedDiff.trim().length > 0)
       .map(

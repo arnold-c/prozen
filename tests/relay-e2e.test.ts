@@ -402,6 +402,23 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       });
       expect(revBranchRes.status).toBe(403);
 
+      // Reviewer CAN set a cosmetic display-name label via `/__prozen/profile` without touching access control
+      const profRes = await fetch(`${relay.url}/s/paper-demo/__prozen/profile`, {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": reviewerJwt, "Content-Type": "application/json" },
+        body: JSON.stringify({ displayName: "Dr. Reviewer" }),
+      });
+      expect(profRes.status).toBe(200);
+      const profJson = (await profRes.json()) as {
+        ok: boolean;
+        email: string;
+        displayName: string;
+        displayNames: Record<string, string>;
+      };
+      expect(profJson.email).toBe("reviewer@uni.edu");
+      expect(profJson.displayName).toBe("Dr. Reviewer");
+      expect(profJson.displayNames["reviewer@uni.edu"]).toBe("Dr. Reviewer");
+
       // Bob branches off initial rev0!
       const branchRes = await fetch(`${relay.url}/s/paper-demo/__prozen/branches`, {
         method: "POST",
@@ -411,6 +428,40 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       expect(branchRes.status).toBe(201);
       const branchJson = (await branchRes.json()) as { branch: { id: string } };
       expect(branchJson.branch.id).toBe("alt-draft");
+
+      // Reviewer (commenter) CAN inspect full history, view revision diffs, load alt-draft HTML, and switch to alt-draft WS!
+      const revHistRes = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
+        headers: { "Cf-Access-Jwt-Assertion": reviewerJwt },
+      });
+      expect(revHistRes.status).toBe(200);
+      const revHist = (await revHistRes.json()) as RelayHistoryPayload;
+      expect(revHist.branches.map((b) => b.id)).toEqual(["main", "alt-draft"]);
+      expect(revHist.displayNames?.["reviewer@uni.edu"]).toBe("Dr. Reviewer");
+
+      const revDetailRes = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/revisions/${encodeURIComponent(cpRevId)}`,
+        { headers: { "Cf-Access-Jwt-Assertion": reviewerJwt } },
+      );
+      expect(revDetailRes.status).toBe(200);
+
+      const revAltHtml = await fetch(`${relay.url}/s/paper-demo?branch=alt-draft`, {
+        headers: { "Cf-Access-Jwt-Assertion": reviewerJwt },
+      });
+      expect(revAltHtml.status).toBe(200);
+      expect(await revAltHtml.text()).toContain('name="prozen-branch" content="alt-draft"');
+
+      const revAltClient = await connectRelayWsClient(
+        relay.url.replace("http://", "ws://") + "/s/paper-demo/__prozen/ws?branch=alt-draft",
+        { "Cf-Access-Jwt-Assertion": reviewerJwt },
+      );
+      try {
+        expect(revAltClient.connected.branchId).toBe("alt-draft");
+        expect(revAltClient.connected.role).toBe("commenter");
+        expect(revAltClient.connected.user?.name).toBe("Dr. Reviewer");
+        expect(revAltClient.connected.user?.email).toBe("reviewer@uni.edu");
+      } finally {
+        revAltClient.close();
+      }
 
       // Inspect history tree + simultaneous cross-branch editing presence!
       const bobAltUrl =

@@ -613,4 +613,157 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(toast.style.display).not.toBe("none");
     expect(toast.textContent).toContain("paper.qmd: Executable code cell modified");
   });
+
+  test("verified users can edit cosmetic display name in History, Comments, and Settings while keeping verified email & commenter history/branch switching", async () => {
+    installDom(`<!doctype html>
+      <html>
+        <head>
+          <meta name="prozen-mode" content="relay" />
+          <meta name="prozen-base" content="/s/paper-demo" />
+          <meta name="prozen-branch" content="main" />
+        </head>
+        <body>
+          <main><p data-prozen-editable="true" data-prozen-file="paper.qmd" data-prozen-line="3" data-prozen-line-end="4">Sample prose.</p></main>
+        </body>
+      </html>`);
+
+    const client = new ProzenClient({ autoConnect: false });
+    const manifest: PreviewManifest = {
+      version: MANIFEST_VERSION,
+      rootFile: "paper.qmd",
+      projectDir: "/paper",
+      docDir: "/paper",
+      renderedAt: "2026-12-11T00:00:00Z",
+      watchedFiles: ["paper.qmd"],
+      regions: {},
+      cells: {},
+      inlines: {},
+      xrefs: {},
+      citations: {},
+    };
+
+    // Connect as a verified commenter with an opaque alphanumeric email
+    client.handleMessage({
+      type: "connected",
+      manifest,
+      syncing: false,
+      rendering: false,
+      editors: [],
+      browserEdit: false,
+      crdt: true,
+      mode: "relay",
+      role: "commenter",
+      user: { name: "X9k2m7", email: "x9k2m7@uni.edu" },
+      sessionId: "paper-demo",
+      branchId: "main",
+      branches: [
+        {
+          id: "main",
+          name: "main",
+          baseRevisionId: "rev_0",
+          headRevisionId: "rev_1",
+          pass1VersionId: "p1_1",
+          createdBy: "host@uni.edu",
+          createdAt: "2026-12-11T00:00:00Z",
+          status: "active",
+        },
+        {
+          id: "alt-draft",
+          name: "Alt Draft",
+          baseRevisionId: "rev_0",
+          headRevisionId: "rev_2",
+          pass1VersionId: "p1_1",
+          createdBy: "host@uni.edu",
+          createdAt: "2026-12-11T00:05:00Z",
+          status: "active",
+        },
+      ],
+      capabilities: {
+        canComment: true,
+        canEdit: false,
+        canCheckpoint: false,
+        canRollback: false,
+        canBranch: false,
+        canResync: false,
+        canFullRender: false,
+      },
+    });
+
+    // Commenter STILL sees History button and BOTH branches in the branch selector!
+    const historyBtn = document.querySelector<HTMLButtonElement>(".prozen-history-btn")!;
+    expect(historyBtn.style.display).not.toBe("none");
+    const branchOpts = Array.from(
+      document.querySelectorAll<HTMLOptionElement>("#prozen-branch-select option"),
+    ).map((o) => o.value);
+    expect(branchOpts).toEqual(["main", "alt-draft"]);
+
+    // Verified email badge stays visible, AND Display Name input is editable in History & Comments!
+    expect(document.querySelector(".prozen-identity-badge.verified")?.textContent).toContain("x9k2m7@uni.edu");
+    const histNameInput = document.querySelector<HTMLInputElement>("#prozen-history-name-input")!;
+    expect(histNameInput).not.toBeNull();
+    expect(histNameInput.disabled).toBe(false);
+
+    const commentsNameInput = document.querySelector<HTMLInputElement>("#prozen-comments-name-input")!;
+    expect(commentsNameInput).not.toBeNull();
+    commentsNameInput.value = "Dr. Callum";
+    commentsNameInput.dispatchEvent(new window.Event("input"));
+
+    expect(histNameInput.value).toBe("Dr. Callum");
+    expect(localStorage.getItem("prozen:verifiedDisplayName:x9k2m7@uni.edu")).toBe("Dr. Callum");
+
+    // History drawer formats opaque verified email using displayNames map
+    const historyWithLabels: RelayHistoryPayload = {
+      sessionId: "paper-demo",
+      rootFile: "paper.qmd",
+      displayNames: { "x9k2m7@uni.edu": "Dr. Callum" },
+      branches: [
+        {
+          id: "main",
+          name: "main",
+          baseRevisionId: "rev_0",
+          headRevisionId: "rev_0",
+          pass1VersionId: "p1_1",
+          createdBy: "x9k2m7@uni.edu",
+          createdAt: "2026-12-11T00:00:00Z",
+          status: "active",
+        },
+      ],
+      revisions: [
+        {
+          id: "rev_0",
+          parentId: null,
+          branchId: "main",
+          pass1VersionId: "p1_1",
+          kind: "publish",
+          authors: ["x9k2m7@uni.edu"],
+          message: "Initial",
+          stats: { filesChanged: 1, linesAdded: 1, linesRemoved: 0 },
+          restoredFrom: null,
+          createdAt: "2026-12-11T00:00:00Z",
+        },
+      ],
+    };
+
+    const panel = new ProzenHistoryPanel({
+      basePath: "/s/paper-demo",
+      currentBranchId: "main",
+      capabilities: {
+        canComment: true,
+        canEdit: false,
+        canCheckpoint: false,
+        canRollback: false,
+        canBranch: false,
+        canResync: false,
+        canFullRender: false,
+      },
+      fetchFn: (async () => Response.json(historyWithLabels)) as unknown as typeof fetch,
+      onPreviewSnapshot: () => {},
+      onExitPreview: () => {},
+      onSwitchBranch: () => {},
+    });
+    panel.open();
+    await panel.refresh();
+    expect(panel.drawerEl.textContent).toContain("Dr. Callum (x9k2m7@uni.edu)");
+    panel.destroy();
+  });
 });

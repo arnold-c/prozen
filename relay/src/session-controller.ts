@@ -206,7 +206,8 @@ export class RelaySessionController {
       const rawAwName = aw?.user?.name?.trim() || fallbackPresence?.displayName?.trim();
       const usableAwName =
         rawAwName && rawAwName !== "You" && rawAwName !== "Collaborator" ? rawAwName : undefined;
-      const name = actor.email ? actor.name : usableAwName || actor.name;
+      const savedLabel = actor.email ? this.store.getDisplayName(actor.email) : undefined;
+      const name = usableAwName || savedLabel || actor.name;
       const email = actor.email;
       const color = aw?.user?.color || fallbackPresence?.color || colorForId(email || id);
       const awEditing =
@@ -284,7 +285,10 @@ export class RelaySessionController {
       staleFiles: this.store.getStaleFilesForBranch(branch.id),
       mode: "relay",
       role: actor.role,
-      user: { name: actor.name, email: actor.email },
+      user: {
+        name: (actor.email ? this.store.getDisplayName(actor.email) : undefined) || actor.name,
+        email: actor.email,
+      },
       sessionId: this.store.getSessionId(),
       branchId: branch.id,
       branches: this.store.listBranches(),
@@ -320,8 +324,19 @@ export class RelaySessionController {
       if (res.mutatedAwareness) {
         const aw = this.store.getPeerAwarenessState(peer.branchId, peer);
         if (aw) {
+          const awDisplayName = aw.user?.name?.trim() || undefined;
+          if (
+            peer.actor.email &&
+            awDisplayName &&
+            awDisplayName !== "You" &&
+            awDisplayName !== "Collaborator" &&
+            awDisplayName !== peer.actor.name &&
+            awDisplayName !== this.store.getDisplayName(peer.actor.email)
+          ) {
+            this.store.setDisplayName(peer.actor.email, awDisplayName);
+          }
           peer.presence = {
-            displayName: aw.user?.name?.trim() || undefined,
+            displayName: awDisplayName,
             color: aw.user?.color || undefined,
             editing:
               aw.editing && typeof aw.editing.file === "string"
@@ -501,6 +516,18 @@ export class RelaySessionController {
         peer.sendEvent("bin", bytesToBase64(frame));
       });
       if (res.mutatedAwareness) {
+        if (peer.actor.email) {
+          const awName = this.store.getPeerAwarenessState(peer.branchId, peer)?.user?.name?.trim();
+          if (
+            awName &&
+            awName !== "You" &&
+            awName !== "Collaborator" &&
+            awName !== peer.actor.name &&
+            awName !== this.store.getDisplayName(peer.actor.email)
+          ) {
+            this.store.setDisplayName(peer.actor.email, awName);
+          }
+        }
         this.broadcastBranchPresence();
       }
       if (!res.ok && res.rejected) {
@@ -517,6 +544,35 @@ export class RelaySessionController {
         return jsonResponse({ error: res.rejected.reason, file: res.rejected.file }, 422);
       }
       return new Response(null, { status: 204 });
+    }
+
+    // Cosmetic display-name label update (`POST /s/:id/__prozen/profile`)
+    // Strictly a display label for the authenticated user's own email; never affects access policy.
+    if (subPath === "/__prozen/profile" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as { displayName?: string };
+      const rawName = typeof body.displayName === "string" ? body.displayName.trim().slice(0, 48) : "";
+      if (actor.email) {
+        const displayNames = this.store.setDisplayName(actor.email, rawName || null);
+        for (const p of this.wsPeers) {
+          if (p.actor.email === actor.email) {
+            p.presence = {
+              ...(p.presence ?? {}),
+              displayName: rawName || undefined,
+            };
+          }
+        }
+        this.broadcastBranchPresence();
+        return jsonResponse({
+          ok: true,
+          email: actor.email,
+          displayName: this.store.getDisplayName(actor.email) ?? actor.name,
+          displayNames,
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        displayName: rawName || actor.name,
+      });
     }
 
     // History tree (`GET /s/:id/__prozen/history`)

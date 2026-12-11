@@ -101,6 +101,8 @@ export interface RelayHistoryPayload {
   revisions: RelayRevisionSummary[];
   /** Live collaborators currently connected/editing across all branches of this session */
   activePeers?: RelayBranchPeerPresence[];
+  /** Optional cosmetic display-name labels keyed by lowercase verified email (never affects access control) */
+  displayNames?: Record<string, string>;
 }
 
 export interface RelayRevisionDetail {

@@ -299,6 +299,13 @@
   color: #fbbf24;
 }
 
+.prozen-config-email-note {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: #93c5fd;
+  word-break: break-all;
+}
+
 .prozen-config-hint {
   margin-top: 8px;
   padding-top: 8px;
@@ -1431,6 +1438,36 @@
 }
 
 /* Comments Drawer */
+.prozen-comments-identity-row {
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.prozen-comments-verified-email {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #1d4ed8;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.prozen-comments-name-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prozen-comments-name-field .prozen-drawer-field-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .prozen-comments-tabs {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1619,9 +1656,13 @@
   }
   .prozen-drawer-header,
   .prozen-history-controls,
+  .prozen-comments-identity-row,
   .prozen-comments-tabs,
   .prozen-comments-hint {
     border-color: rgba(255, 255, 255, 0.1);
+  }
+  .prozen-comments-verified-email {
+    color: #93c5fd;
   }
   .prozen-branch-select,
   .prozen-checkpoint-input,
