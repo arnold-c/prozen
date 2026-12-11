@@ -1,6 +1,7 @@
 node_modules/
 dist/
 client/dist/
+relay/dist/
 editors/vscode/out/
 *.vsix
 .prozen-shadow-*

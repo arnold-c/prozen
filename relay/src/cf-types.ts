@@ -78,4 +78,8 @@ export interface ProzenWorkerEnv {
   CF_ACCESS_TEAM_DOMAIN?: string;
   /** Cloudflare Access Application Audience (AUD) tag */
   CF_ACCESS_AUD?: string;
+  /** Optional provider-agnostic OIDC RS256 JWKS configuration */
+  PROZEN_OIDC_ISSUER?: string;
+  PROZEN_OIDC_JWKS_URI?: string;
+  PROZEN_OIDC_AUD?: string;
 }

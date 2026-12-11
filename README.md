@@ -82,11 +82,20 @@ Works out of the box via the built-in OS file watcher (including atomic rename s
 
 ## Air-Gapped Remote Collaboration (`publish` → Collaborate → `pull`)
 
-Share a live prose-editing session with collaborators over HTTPS without a VPN, without exposing your filesystem, and without letting collaborators run Quarto or execute code:
+Share a live prose-editing session with collaborators over HTTPS without a VPN, without exposing your filesystem, and without letting collaborators run Quarto or execute code. Works from the standalone `prozen` binary — **no cloned git repo required**, and **no cloud lock-in**:
 
 ```bash
-export PROZEN_RELAY_URL="https://prozen.yourdomain.com"
-export PROZEN_RELAY_TOKEN="your-host-secret"
+# Option A: Deploy to Cloudflare Workers + R2 from the standalone binary (uses wrangler/cf)
+prozen relay deploy cloudflare --host-email you@yourdomain.com
+
+# Option B: Self-host anywhere (local disk or any S3-compatible bucket: AWS S3, Backblaze B2, Tigris, R2, MinIO)
+prozen relay serve --port 8787 --data-dir ./prozen-data --token "<strong-secret>"
+# Or generate a ready-to-run Docker + Caddy bundle:
+prozen relay export docker --out-dir ./prozen-relay-docker --domain prozen.yourdomain.com
+
+# Configure default relay credentials once (saved to ~/.config/prozen/relay.json, mode 0600)
+prozen relay config --url https://prozen.yourdomain.com --token "<your-host-secret>"
+prozen relay status
 
 # 1. Render locally and publish Pass-1 HTML + allowlisted assets + prose
 prozen publish paper.qmd \
@@ -109,7 +118,7 @@ prozen pull paper.qmd --jj
 prozen revoke paper.qmd
 ```
 
-See [relay/README.md](relay/README.md) for deploying the Cloudflare Worker + SQLite Durable Objects + R2 relay with Cloudflare Zero Trust Access (OAuth + 2FA).
+See [relay/README.md](relay/README.md) for the full Cloudflare Workers + Zero Trust Access and self-hosted Docker/S3 setup guide.
 
 ## Development & Tests
 

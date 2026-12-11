@@ -1,19 +1,55 @@
-# Prozen Remote Relay — Complete Cloudflare Workers Setup Guide
+# Prozen Remote Relay — Setup Guide (Cloudflare Workers or Self-Hosted)
 
-Air-gapped collaborative editing host for Prozen built on **Cloudflare Workers + SQLite Durable Objects + R2 + Cloudflare Zero Trust Access**.
+Air-gapped collaborative editing host for Prozen. Collaborators edit prose, add anchored comments, view tree-structured change history, roll back non-destructively, and branch drafts—**without VPNs, without touching your local filesystem, and without any access to Quarto, Julia, R, or Python**.
 
-Collaborators edit prose, add anchored comments, view tree-structured change history, roll back non-destructively, and branch drafts—**without VPNs, without touching your local filesystem, and without any access to Quarto, Julia, R, or Python**.
+You can host the relay in two ways from the **single `prozen` binary** (no cloned git repo required):
+1. **Cloudflare Workers + SQLite Durable Objects + R2** (serverless, $0 free tier): run `prozen relay deploy cloudflare` (uses `wrangler`/`cf` under the hood and automatically saves `~/.config/prozen/relay.json`).
+2. **Self-hosted on any Linux server, VPS, university machine, or Docker** (no Cloudflare lock-in): run `prozen relay serve` directly with persistent SQLite + either local disk storage or **any S3-compatible bucket** (AWS S3, Backblaze B2, Tigris, DigitalOcean Spaces, MinIO, Cloudflare R2), or export a ready-to-run Docker + Caddy bundle with `prozen relay export docker --out-dir ./relay-docker --domain prozen.yourdomain.com`.
 
 ---
 
-## Before You Start: Do I Use a Template or Connect a Git Repo?
+## Fast Path (From the Standalone `prozen` Binary — No Repo Needed)
+
+```bash
+# 1. Authenticate Wrangler once
+bunx wrangler login
+
+# 2. Activate R2 once in the Cloudflare Dashboard (Storage & Databases -> R2 Object Storage)
+# 3. Deploy the relay Worker, create the private R2 bucket, upload PROZEN_HOST_SECRET,
+#    and save ~/.config/prozen/relay.json automatically:
+prozen relay deploy cloudflare --host-email you@yourdomain.com
+
+# 4. Verify & publish any Quarto document from any folder!
+prozen relay status
+prozen publish paper.qmd --with-tokens
+```
+
+Once you set up a custom domain + Cloudflare Zero Trust Access (Steps 5–6 below), re-run with your domain and Access tags to lock down `workers.dev` and enable OAuth/2FA verification:
+
+```bash
+prozen relay deploy cloudflare \
+  --domain prozen.yourdomain.com \
+  --no-workers-dev \
+  --host-email you@yourdomain.com \
+  --cf-team-domain myresearchlab.cloudflareaccess.com \
+  --cf-aud <your-application-aud-tag> \
+  --cf-client-id <service-token-client-id> \
+  --cf-client-secret <service-token-client-secret>
+```
+
+*(Prefer to inspect or customize the generated `wrangler.toml` before deploying? Run `prozen relay export cloudflare --out-dir ./my-relay` instead.)*
+
+---
+
+## Detailed Manual Walkthrough (Cloudflare Workers from Scratch)
+
+### Before You Start: Do I Use a Template or Connect a Git Repo?
 
 **Neither is required.**
 
 When you open the Cloudflare Dashboard under **Workers & Pages**, Cloudflare offers *"Start with a template"* or *"Import a repository (Connect to Git)"*. For Prozen, you do **not** need to click either of those:
 
-- All Worker configuration already lives in [`relay/wrangler.toml`](./wrangler.toml) (the Worker name, the SQLite Durable Object class `ProzenSessionDO`, and the private R2 bucket binding `ASSETS_BUCKET`).
-- Running `wrangler deploy` from your terminal **automatically creates** the Worker in your Cloudflare account on the first deploy and updates it in place on subsequent deploys.
+- `prozen relay deploy cloudflare` (or running `bunx wrangler deploy` inside `relay/` from a repo checkout — never pass a `.qmd`/`.html` file!) **automatically creates** the Worker (`prozen-relay`), provisions the SQLite Durable Object (`ProzenSessionDO`), and attaches the private R2 bucket (`prozen-relay-assets`).
 - *(Optional)* If you later want Cloudflare to auto-deploy whenever you push to GitHub/GitLab, see [Optional: Connecting a Git Repo Instead of CLI Deploys](#optional-connecting-a-git-repo-instead-of-cli-deploys) at the bottom.
 
 ### Cost & Prerequisites

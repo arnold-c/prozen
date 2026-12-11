@@ -50,3 +50,8 @@ declare module "*/client.js" {
   export default content;
 }
 
+declare module "*/worker.mjs" {
+  const content: string;
+  export default content;
+}
+

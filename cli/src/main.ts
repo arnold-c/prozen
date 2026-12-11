@@ -34,6 +34,11 @@ import {
   readRelayConfig,
   saveRelayConfig,
 } from "./relay-config.ts";
+import {
+  deployCloudflareRelay,
+  exportDockerRelay,
+  materializeCloudflareDeployDir,
+} from "./relay-deploy.ts";
 
 const VERSION = "0.1.0";
 const DEFAULT_PORT = 4343;
@@ -64,7 +69,7 @@ Usage:
   prozen pull <document.qmd|sessionId> [pull options]
   prozen log <document.qmd|sessionId> [log options]
   prozen revoke <document.qmd|sessionId> [revoke options]
-  prozen relay <config|status|serve> [relay options]
+  prozen relay <config|status|serve|deploy|export> [relay options]
 
 Preview Options:
   -p, --port <port>          Port to bind on (default: ${DEFAULT_PORT}, falling back to a free port if busy)
@@ -102,6 +107,11 @@ Remote Collaboration Commands (air-gapped Publish -> Collaborate -> Pull):
                                   [--oidc-issuer <url> --oidc-jwks-uri <url> --oidc-aud <aud>]
                                   [--cf-team-domain <domain> --cf-aud <aud>]
                                   [--trusted-email-header <Header-Name>]
+              prozen relay deploy [cloudflare] [--name <prozen-relay>] [--bucket <prozen-relay-assets>]
+                                  [--domain <prozen.yourdomain.com>] [--no-workers-dev]
+                                  [--cf-team-domain <domain> --cf-aud <aud>] [--host-email <email>]
+                                  [--cli <wrangler|cf>] [--out-dir <dir>]
+              prozen relay export <cloudflare|docker> --out-dir <dir> [provider options]
 `);
 }
 
@@ -853,7 +863,142 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
     await new Promise(() => {});
   }
 
-  throw new Error(`Unknown relay subcommand: "${action}" (expected: config, status, serve)`);
+  if (action === "deploy" || action === "export") {
+    let provider: string | undefined;
+    let workerName: string | undefined;
+    let bucketName: string | undefined;
+    let customDomain: string | undefined;
+    let workersDev: boolean | undefined;
+    let hostEmail: string | undefined;
+    let hostToken: string | undefined;
+    let cfTeamDomain: string | undefined;
+    let cfAud: string | undefined;
+    let cfClientId: string | undefined;
+    let cfClientSecret: string | undefined;
+    let oidcIssuer: string | undefined;
+    let oidcJwksUri: string | undefined;
+    let oidcAud: string | undefined;
+    let outDir: string | undefined;
+    let cliCmd: string[] | undefined;
+    let skipBucket = false;
+    let skipSecret = false;
+    let port: number | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!;
+      const nextVal = (flag: string) => {
+        const v = rest[++i];
+        if (!v) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (arg === "--provider") provider = nextVal(arg);
+      else if (arg === "--name" || arg === "--worker-name") workerName = nextVal(arg);
+      else if (arg === "--bucket") bucketName = nextVal(arg);
+      else if (arg === "--domain") customDomain = nextVal(arg);
+      else if (arg === "--no-workers-dev") workersDev = false;
+      else if (arg === "--workers-dev") workersDev = true;
+      else if (arg === "--host-email") hostEmail = nextVal(arg);
+      else if (arg === "--token") hostToken = nextVal(arg);
+      else if (arg === "--cf-team-domain") cfTeamDomain = nextVal(arg);
+      else if (arg === "--cf-aud") cfAud = nextVal(arg);
+      else if (arg === "--cf-client-id") cfClientId = nextVal(arg);
+      else if (arg === "--cf-client-secret") cfClientSecret = nextVal(arg);
+      else if (arg === "--oidc-issuer") oidcIssuer = nextVal(arg);
+      else if (arg === "--oidc-jwks-uri") oidcJwksUri = nextVal(arg);
+      else if (arg === "--oidc-aud") oidcAud = nextVal(arg);
+      else if (arg === "--out-dir" || arg === "-o") outDir = nextVal(arg);
+      else if (arg === "--cli") cliCmd = nextVal(arg).split(/\s+/).filter(Boolean);
+      else if (arg === "--skip-bucket") skipBucket = true;
+      else if (arg === "--skip-secret") skipSecret = true;
+      else if (arg === "--port" || arg === "-p") port = Number(nextVal(arg));
+      else if (arg === "-h" || arg === "--help") {
+        printHelp();
+        return;
+      } else if (!arg.startsWith("-") && !provider) {
+        provider = arg;
+      } else {
+        throw new Error(`Unknown option for "relay ${action}": ${arg}`);
+      }
+    }
+
+    const chosen = (provider || (action === "deploy" ? "cloudflare" : "")).toLowerCase();
+
+    if (action === "deploy") {
+      if (chosen !== "cloudflare") {
+        throw new Error(
+          `Unsupported deploy provider "${chosen}". Supported: cloudflare (or use 'prozen relay export docker --out-dir ./relay-docker' for self-hosted Docker/VPS).`,
+        );
+      }
+      const res = deployCloudflareRelay({
+        workerName,
+        bucketName,
+        customDomain,
+        workersDev,
+        hostEmail,
+        hostToken,
+        cfAccessTeamDomain: cfTeamDomain,
+        cfAccessAud: cfAud,
+        cfAccessClientId: cfClientId,
+        cfAccessClientSecret: cfClientSecret,
+        oidcIssuer,
+        oidcJwksUri,
+        oidcAud,
+        outDir,
+        cliCmd,
+        skipBucket,
+        skipSecret,
+        onLog: (line) => console.error(`[prozen-relay] ${line}`),
+      });
+
+      console.log(`[prozen-relay] Deployed Cloudflare Worker "${res.workerName}" (R2 bucket: ${res.bucketName})`);
+      if (res.relayUrl) console.log(`  Relay URL:    ${res.relayUrl}`);
+      console.log(
+        `  Host Token:   ${res.generatedNewToken ? `${res.hostToken} (newly generated & saved)` : `${maskSecret(res.hostToken)} (saved)`}`,
+      );
+      console.log(`  Saved config: ${getRelayConfigPath()}`);
+      if (res.outDir) console.log(`  Bundle dir:   ${res.outDir}`);
+      console.log(`\nNext: run 'prozen publish paper.qmd --with-tokens' (or '--editors a@b.edu' with Zero Trust Access).`);
+      return;
+    }
+
+    // `prozen relay export <cloudflare|docker> --out-dir <dir>`
+    const targetDir = outDir || (chosen === "docker" ? "./prozen-relay-docker" : "./prozen-relay-cf");
+    if (chosen === "cloudflare") {
+      const exported = materializeCloudflareDeployDir(targetDir, {
+        workerName,
+        bucketName,
+        customDomain,
+        workersDev,
+        hostEmail,
+        cfAccessTeamDomain: cfTeamDomain,
+        cfAccessAud: cfAud,
+        oidcIssuer,
+        oidcJwksUri,
+        oidcAud,
+      });
+      console.log(`[prozen-relay] Exported standalone Cloudflare bundle -> ${exported.dir}`);
+      for (const f of exported.files) console.log(`  • ${f}`);
+      console.log(`\nDeploy from that directory with: cd ${exported.dir} && bunx wrangler deploy`);
+      return;
+    }
+
+    if (chosen === "docker") {
+      const exported = exportDockerRelay({
+        outDir: targetDir,
+        domain: customDomain,
+        port,
+      });
+      console.log(`[prozen-relay] Exported self-hosted Docker + Caddy bundle -> ${exported.dir}`);
+      for (const f of exported.files) console.log(`  • ${f}`);
+      return;
+    }
+
+    throw new Error(
+      `Usage: prozen relay export <cloudflare|docker> --out-dir <dir> (got "${chosen || "(missing)"}")`,
+    );
+  }
+
+  throw new Error(`Unknown relay subcommand: "${action}" (expected: config, status, serve, deploy, export)`);
 }
 
 async function main(): Promise<void> {

@@ -16,6 +16,25 @@ import type {
 
 const AUTO_CHECKPOINT_DELAY_MS = 45_000;
 
+function buildWorkerAuthConfig(env: ProzenWorkerEnv): RelayAuthConfig {
+  return {
+    hostSecret: env.PROZEN_HOST_SECRET,
+    hostEmail: env.PROZEN_HOST_EMAIL,
+    cfAccess:
+      env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD
+        ? { teamDomain: env.CF_ACCESS_TEAM_DOMAIN, aud: env.CF_ACCESS_AUD }
+        : undefined,
+    oidc:
+      env.PROZEN_OIDC_ISSUER && env.PROZEN_OIDC_JWKS_URI && env.PROZEN_OIDC_AUD
+        ? {
+            issuer: env.PROZEN_OIDC_ISSUER,
+            jwksUri: env.PROZEN_OIDC_JWKS_URI,
+            audience: env.PROZEN_OIDC_AUD,
+          }
+        : undefined,
+  };
+}
+
 class CfSqlAdapter implements RelaySqlStorage {
   constructor(private readonly state: CfDurableObjectState) {}
 
@@ -93,14 +112,7 @@ export class ProzenSessionDO {
     this.state = state;
     this.env = env;
 
-    const authConfig: RelayAuthConfig = {
-      hostSecret: env.PROZEN_HOST_SECRET,
-      hostEmail: env.PROZEN_HOST_EMAIL,
-      cfAccess:
-        env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD
-          ? { teamDomain: env.CF_ACCESS_TEAM_DOMAIN, aud: env.CF_ACCESS_AUD }
-          : undefined,
-    };
+    const authConfig = buildWorkerAuthConfig(env);
 
     const sql = new CfSqlAdapter(state);
     const assets = new CfR2AssetStore(env.ASSETS_BUCKET);
@@ -182,14 +194,7 @@ export class ProzenSessionDO {
       const policy = this.controller.store.getAccessPolicy();
       if (!policy) return new Response("Session access policy missing", { status: 500 });
 
-      const authConfig: RelayAuthConfig = {
-        hostSecret: this.env.PROZEN_HOST_SECRET,
-        hostEmail: this.env.PROZEN_HOST_EMAIL,
-        cfAccess:
-          this.env.CF_ACCESS_TEAM_DOMAIN && this.env.CF_ACCESS_AUD
-            ? { teamDomain: this.env.CF_ACCESS_TEAM_DOMAIN, aud: this.env.CF_ACCESS_AUD }
-            : undefined,
-      };
+      const authConfig = buildWorkerAuthConfig(this.env);
       const authRes = await authenticateSessionRequest(req, policy, authConfig, url);
       if (!authRes.ok) {
         return new Response(authRes.error, { status: authRes.status });

@@ -6,9 +6,15 @@ import {
   EMBEDDED_KATEX_CSS,
   EMBEDDED_KATEX_FONTS,
 } from "../../client/dist/embedded.ts";
+import { EMBEDDED_WORKER_MJS } from "../../relay/dist/embedded-worker.ts";
 import type { BundledAssets } from "./server.ts";
 
 export const LUA_FILTER_SOURCE: string = luaFilterText;
+export const EMBEDDED_WORKER_SOURCE: string = EMBEDDED_WORKER_MJS;
+
+export function getEmbeddedKatexFontNames(): string[] {
+  return Object.keys(EMBEDDED_KATEX_FONTS).sort();
+}
 
 const fontCache = new Map<string, Uint8Array<ArrayBuffer>>();
 

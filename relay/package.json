@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build:worker": "bun run build-worker.ts",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev"
   },
