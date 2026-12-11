@@ -1,0 +1,762 @@
+import {
+  type ClientToServerMessage,
+  type PreviewManifest,
+  type ServerToClientMessage,
+  Y,
+  encodeSyncUpdateFrame,
+} from "@prozen/shared";
+import {
+  type AuthenticatedActor,
+  type RelayAuthConfig,
+  type SessionAccessPolicy,
+  authenticateSessionRequest,
+  verifyHostAdminRequest,
+} from "./auth.ts";
+import { buildSessionTokenCookie, injectRelayClientRuntime } from "./html-inject.ts";
+import {
+  type AssetReference,
+  type PublishInitialInput,
+  type PublishUpdateInput,
+  RelaySessionStore,
+} from "./session-store.ts";
+import type { RelayAssetStore } from "./storage.ts";
+
+export interface RelayClientAssets {
+  clientJs: string;
+  clientCss: string;
+  katexCss: string;
+  getKatexFont: (fontFile: string) => Uint8Array<ArrayBuffer> | null;
+}
+
+export interface RelayWsPeer {
+  id: string;
+  branchId: string;
+  actor: AuthenticatedActor;
+  crdt: boolean;
+  sendText: (text: string) => void;
+  sendBinary: (frame: Uint8Array) => void;
+  close: (code?: number, reason?: string) => void;
+}
+
+interface RelaySsePeer {
+  id: number;
+  branchId: string;
+  actor: AuthenticatedActor;
+  sendEvent: (event: string, data: string) => void;
+  close: () => void;
+}
+
+export interface SessionControllerOptions {
+  store: RelaySessionStore;
+  assets: RelayAssetStore;
+  clientAssets: RelayClientAssets;
+  auth: RelayAuthConfig;
+  onScheduleAutoCheckpoint?: () => void;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(bin);
+}
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+function fontMime(name: string): string {
+  if (name.endsWith(".woff2")) return "font/woff2";
+  if (name.endsWith(".woff")) return "font/woff";
+  if (name.endsWith(".ttf")) return "font/ttf";
+  return "application/octet-stream";
+}
+
+/**
+ * Runtime-agnostic controller handling all HTTP, SSE, and WebSocket operations for a
+ * single published Prozen session (used identically by Cloudflare Durable Object and Bun relay).
+ */
+export class RelaySessionController {
+  public readonly store: RelaySessionStore;
+  private readonly assets: RelayAssetStore;
+  private readonly clientAssets: RelayClientAssets;
+  private readonly auth: RelayAuthConfig;
+  private readonly onScheduleAutoCheckpoint?: () => void;
+
+  private readonly wsPeers = new Set<RelayWsPeer>();
+  private readonly ssePeers = new Map<number, RelaySsePeer>();
+  private nextSseId = 1;
+
+  constructor(options: SessionControllerOptions) {
+    this.store = options.store;
+    this.assets = options.assets;
+    this.clientAssets = options.clientAssets;
+    this.auth = options.auth;
+    this.onScheduleAutoCheckpoint = options.onScheduleAutoCheckpoint;
+  }
+
+  public broadcastBinary(branchId: string, frame: Uint8Array, exclude?: unknown): void {
+    for (const peer of this.wsPeers) {
+      if (peer.branchId === branchId && peer.crdt && peer !== exclude) {
+        try {
+          peer.sendBinary(frame);
+        } catch {
+          // Ignore broken peer
+        }
+      }
+    }
+    if (this.ssePeers.size > 0) {
+      const b64 = bytesToBase64(frame);
+      for (const peer of this.ssePeers.values()) {
+        if (peer.branchId === branchId && peer !== exclude) {
+          peer.sendEvent("bin", b64);
+        }
+      }
+    }
+  }
+
+  public broadcastJson(msg: ServerToClientMessage, branchId?: string): void {
+    const payload = JSON.stringify(msg);
+    for (const peer of this.wsPeers) {
+      if (!branchId || peer.branchId === branchId) {
+        try {
+          peer.sendText(payload);
+        } catch {
+          // Ignore broken peer
+        }
+      }
+    }
+    for (const peer of this.ssePeers.values()) {
+      if (!branchId || peer.branchId === branchId) {
+        peer.sendEvent("json", payload);
+      }
+    }
+  }
+
+  private buildConnectedMessage(branchId: string, actor: AuthenticatedActor): ServerToClientMessage {
+    const branch = this.store.getBranch(branchId) ?? this.store.getBranch("main");
+    if (!branch) {
+      throw new Error("Session has no active branch");
+    }
+    const pass1 = this.store.getPass1Version(branch.pass1VersionId);
+    if (!pass1) {
+      throw new Error(`Missing Pass-1 version: ${branch.pass1VersionId}`);
+    }
+    return {
+      type: "connected",
+      manifest: pass1.manifest,
+      syncing: false,
+      rendering: false,
+      editors: [],
+      browserEdit: actor.capabilities.canEdit,
+      crdt: true,
+      staleFiles: this.store.getStaleFilesForBranch(branch.id),
+      mode: "relay",
+      role: actor.role,
+      user: { name: actor.name, email: actor.email },
+      sessionId: this.store.getSessionId(),
+      branchId: branch.id,
+      branches: this.store.listBranches(),
+      capabilities: actor.capabilities,
+    };
+  }
+
+  // --- WebSocket Lifecycle (shared between Cloudflare Hibernation API and Bun WebSockets) ---
+
+  public registerWsPeer(peer: RelayWsPeer): void {
+    this.wsPeers.add(peer);
+  }
+
+  public unregisterWsPeer(peer: RelayWsPeer): void {
+    this.wsPeers.delete(peer);
+    this.store.handleClientDisconnect(peer.branchId, peer);
+  }
+
+  public handleWsMessage(peer: RelayWsPeer, raw: string | Uint8Array): void {
+    if (typeof raw !== "string") {
+      const res = this.store.applyClientBinary(
+        peer.branchId,
+        peer,
+        peer.actor,
+        raw,
+        (frame) => peer.sendBinary(frame),
+      );
+      if (!res.ok && res.rejected) {
+        peer.sendText(
+          JSON.stringify({
+            type: "prose_rejected",
+            file: res.rejected.file,
+            reason: res.rejected.reason,
+          } satisfies ServerToClientMessage),
+        );
+        // Push authoritative state back so the client reconciles away any rejected local mutation
+        const rt = this.store.getOrLoadBranchRuntime(peer.branchId);
+        peer.sendBinary(encodeSyncUpdateFrame(Y.encodeStateAsUpdate(rt.doc)));
+      }
+      return;
+    }
+
+    let msg: ClientToServerMessage;
+    try {
+      msg = JSON.parse(raw) as ClientToServerMessage;
+    } catch {
+      return;
+    }
+
+    if (msg.type === "hello") {
+      peer.crdt = Boolean(msg.crdt);
+      const connected = this.buildConnectedMessage(peer.branchId, peer.actor);
+      peer.sendText(JSON.stringify(connected));
+      if (peer.crdt) {
+        this.store.handleClientConnect(peer.branchId, peer, (frame) => peer.sendBinary(frame));
+      }
+      return;
+    }
+
+    // Explicitly block resync_request & render_request on the remote relay!
+    if (msg.type === "resync_request" || msg.type === "render_request") {
+      peer.sendText(
+        JSON.stringify({
+          type: msg.type === "render_request" ? "render_error" : "sync_error",
+          message: "Rendering is disabled on the remote relay and can only be run by the host.",
+        } satisfies ServerToClientMessage),
+      );
+    }
+  }
+
+  // --- HTTP Routing (Admin + Collaborator Routes) ---
+
+  public async handleRequest(req: Request, sessionIdFromPath?: string): Promise<Response> {
+    const url = new URL(req.url);
+    const pathname = decodeURIComponent(url.pathname);
+
+    // 1. Host Admin endpoints (`/admin/sessions/:id/...`)
+    if (pathname.startsWith("/admin/")) {
+      return this.handleAdminRequest(req, url, pathname, sessionIdFromPath);
+    }
+
+    // 2. Collaborator session endpoints (`/s/:id` or `/s/:id/...`)
+    const sessionMatch = pathname.match(/^\/s\/([^/]+)(\/.*)?$/);
+    if (!sessionMatch) {
+      return jsonResponse({ error: "Not found" }, 404);
+    }
+
+    const sessionId = sessionMatch[1]!;
+    const subPath = sessionMatch[2] || "/";
+    const basePath = `/s/${encodeURIComponent(sessionId)}`;
+
+    if (!this.store.isInitialized()) {
+      return jsonResponse({ error: "Session not found" }, 404);
+    }
+
+    const policy = this.store.getAccessPolicy();
+    if (!policy) {
+      return jsonResponse({ error: "Session access policy missing" }, 500);
+    }
+
+    // Public bundled client assets under `/s/:id/__prozen/...` still check auth so unauthenticated
+    // callers get 401/403 uniformly on session paths.
+    const authRes = await authenticateSessionRequest(req, policy, this.auth, url);
+    if (!authRes.ok) {
+      return jsonResponse({ error: authRes.error }, authRes.status);
+    }
+    const actor = authRes.actor;
+
+    // If `?token=...` was supplied in the URL on a GET HTML load, set HttpOnly cookie & redirect to clean URL
+    const queryToken = url.searchParams.get("token");
+    if (req.method === "GET" && (subPath === "/" || subPath === "") && queryToken) {
+      const cleanUrl = new URL(url.toString());
+      cleanUrl.searchParams.delete("token");
+      const cookie = buildSessionTokenCookie(queryToken, basePath, url.protocol === "https:");
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: cleanUrl.pathname + cleanUrl.search,
+          "Set-Cookie": cookie,
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    // Bundled Prozen runtime client assets
+    if (subPath === "/__prozen/client.js") {
+      return new Response(this.clientAssets.clientJs, {
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    if (subPath === "/__prozen/client.css") {
+      return new Response(this.clientAssets.clientCss, {
+        headers: {
+          "Content-Type": "text/css; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    if (subPath === "/__prozen/katex/katex.min.css") {
+      return new Response(this.clientAssets.katexCss, {
+        headers: {
+          "Content-Type": "text/css; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+        },
+      });
+    }
+    if (subPath.startsWith("/__prozen/katex/fonts/")) {
+      const fontName = subPath.slice("/__prozen/katex/fonts/".length);
+      if (!fontName || fontName.includes("/") || fontName.includes("..")) {
+        return new Response("Not found", { status: 404 });
+      }
+      const font = this.clientAssets.getKatexFont(fontName);
+      if (!font) return new Response("Not found", { status: 404 });
+      return new Response(font, {
+        headers: {
+          "Content-Type": fontMime(fontName),
+          "Cache-Control": "public, max-age=86400",
+        },
+      });
+    }
+
+    // SSE stream (`GET /s/:id/__prozen/events?branch=...`)
+    if (subPath === "/__prozen/events" && req.method === "GET") {
+      const requestedBranch = url.searchParams.get("branch") || "main";
+      const branch = this.store.getBranch(requestedBranch);
+      if (!branch) return jsonResponse({ error: `Unknown branch: ${requestedBranch}` }, 404);
+      return this.handleSseConnect(req, branch.id, actor);
+    }
+
+    // SSE companion POST (`POST /s/:id/__prozen/sync?branch=...&clientId=...`)
+    if (subPath === "/__prozen/sync" && req.method === "POST") {
+      const idParam = url.searchParams.get("clientId");
+      const peerId = idParam ? Number(idParam) : NaN;
+      const peer = Number.isFinite(peerId) ? this.ssePeers.get(peerId) : undefined;
+      if (!peer) return jsonResponse({ error: "Unknown SSE client" }, 410);
+
+      const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("application/json")) {
+        // Explicitly disallow remote resync/render commands
+        return jsonResponse(
+          { error: "Render and resync commands are disabled on the remote relay" },
+          403,
+        );
+      }
+
+      const buf = new Uint8Array(await req.arrayBuffer());
+      const res = this.store.applyClientBinary(peer.branchId, peer, peer.actor, buf, (frame) => {
+        peer.sendEvent("bin", bytesToBase64(frame));
+      });
+      if (!res.ok && res.rejected) {
+        peer.sendEvent(
+          "json",
+          JSON.stringify({
+            type: "prose_rejected",
+            file: res.rejected.file,
+            reason: res.rejected.reason,
+          } satisfies ServerToClientMessage),
+        );
+        const rt = this.store.getOrLoadBranchRuntime(peer.branchId);
+        peer.sendEvent("bin", bytesToBase64(encodeSyncUpdateFrame(Y.encodeStateAsUpdate(rt.doc))));
+        return jsonResponse({ error: res.rejected.reason, file: res.rejected.file }, 422);
+      }
+      return new Response(null, { status: 204 });
+    }
+
+    // History tree (`GET /s/:id/__prozen/history`)
+    if (subPath === "/__prozen/history" && req.method === "GET") {
+      return jsonResponse(this.store.getHistoryTree());
+    }
+
+    // Revision detail + unified diffs (`GET /s/:id/__prozen/revisions/:revId`)
+    const revMatch = subPath.match(/^\/__prozen\/revisions\/([^/]+)$/);
+    if (revMatch && req.method === "GET") {
+      const revId = revMatch[1]!;
+      const compare = url.searchParams.get("compare") || undefined;
+      const detail = this.store.getRevisionDetail(revId, compare);
+      if (!detail) return jsonResponse({ error: "Revision not found" }, 404);
+      return jsonResponse(detail);
+    }
+
+    // Save named checkpoint (`POST /s/:id/__prozen/checkpoints`)
+    if (subPath === "/__prozen/checkpoints" && req.method === "POST") {
+      if (!actor.capabilities.canCheckpoint) {
+        return jsonResponse({ error: "Role cannot create checkpoints" }, 403);
+      }
+      const body = (await req.json().catch(() => ({}))) as {
+        branchId?: string;
+        message?: string;
+        force?: boolean;
+      };
+      const branchId = body.branchId || url.searchParams.get("branch") || "main";
+      try {
+        const rev = this.store.createCheckpoint(branchId, {
+          kind: "named",
+          author: actor.email ?? actor.name,
+          message: body.message,
+          force: body.force !== false,
+        });
+        const branches = this.store.listBranches();
+        if (rev) {
+          this.broadcastJson({ type: "history_updated", branches, latestRevision: rev });
+        }
+        return jsonResponse({ ok: true, revision: rev, branches });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    // Non-destructive rollback (`POST /s/:id/__prozen/rollback`)
+    if (subPath === "/__prozen/rollback" && req.method === "POST") {
+      if (!actor.capabilities.canRollback) {
+        return jsonResponse({ error: "Role cannot roll back revisions" }, 403);
+      }
+      const body = (await req.json().catch(() => ({}))) as {
+        branchId?: string;
+        targetRevId?: string;
+        message?: string;
+      };
+      if (!body.targetRevId) {
+        return jsonResponse({ error: "Missing targetRevId" }, 400);
+      }
+      const branchId = body.branchId || url.searchParams.get("branch") || "main";
+      try {
+        const rev = this.store.rollbackBranch(
+          branchId,
+          body.targetRevId,
+          actor.email ?? actor.name,
+          body.message,
+        );
+        const branches = this.store.listBranches();
+        this.broadcastJson({ type: "history_updated", branches, latestRevision: rev });
+        return jsonResponse({ ok: true, revision: rev, branches });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    // Branch off any historical revision (`POST /s/:id/__prozen/branches`)
+    if (subPath === "/__prozen/branches" && req.method === "POST") {
+      if (!actor.capabilities.canBranch) {
+        return jsonResponse({ error: "Role cannot create branches" }, 403);
+      }
+      const body = (await req.json().catch(() => ({}))) as {
+        name?: string;
+        fromRevId?: string;
+        fromBranchId?: string;
+        copyComments?: boolean;
+      };
+      if (!body.name?.trim()) {
+        return jsonResponse({ error: "Missing branch name" }, 400);
+      }
+      let fromRevId = body.fromRevId;
+      if (!fromRevId) {
+        const srcBranchId = body.fromBranchId || url.searchParams.get("branch") || "main";
+        this.store.createCheckpoint(srcBranchId, {
+          kind: "auto",
+          author: actor.email ?? actor.name,
+        });
+        const srcBranch = this.store.getBranch(srcBranchId);
+        if (!srcBranch) return jsonResponse({ error: `Unknown branch: ${srcBranchId}` }, 404);
+        fromRevId = srcBranch.headRevisionId;
+      }
+      try {
+        const created = this.store.createBranch(body.name, fromRevId, actor.email ?? actor.name, {
+          copyComments: body.copyComments !== false,
+        });
+        const branches = this.store.listBranches();
+        this.broadcastJson({
+          type: "history_updated",
+          branches,
+          latestRevision: created.revision,
+        });
+        return jsonResponse({ ok: true, branch: created.branch, revision: created.revision, branches }, 201);
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    // Allowlisted Pass-1 static assets (`GET /s/:id/assets/*`)
+    if (subPath.startsWith("/assets/") && req.method === "GET") {
+      const assetRel = subPath.slice("/assets/".length);
+      const requestedBranch = url.searchParams.get("branch") || "main";
+      const requestedPass1 = url.searchParams.get("p1");
+      const branch = this.store.getBranch(requestedBranch) ?? this.store.getBranch("main");
+      const versionId = requestedPass1 || branch?.pass1VersionId;
+      if (!versionId) return new Response("Not found", { status: 404 });
+
+      const pass1 = this.store.getPass1Version(versionId);
+      if (!pass1) return new Response("Not found", { status: 404 });
+
+      const ref = pass1.assets[assetRel];
+      if (!ref) {
+        // Strictly block any asset not in the published Pass-1 allowlist
+        return new Response("Not found", { status: 404 });
+      }
+      const stored = await this.assets.get(`blob/${ref.sha256}`);
+      if (!stored) return new Response("Asset missing", { status: 404 });
+      return new Response(new Uint8Array(stored.body), {
+        headers: {
+          "Content-Type": ref.contentType || stored.contentType,
+          "Cache-Control": "public, max-age=31536000, immutable",
+        },
+      });
+    }
+
+    // Main session HTML document (`GET /s/:id` or `/s/:id/`)
+    if ((subPath === "/" || subPath === "") && req.method === "GET") {
+      const requestedBranch = url.searchParams.get("branch") || "main";
+      const branch = this.store.getBranch(requestedBranch);
+      if (!branch) {
+        return jsonResponse({ error: `Unknown branch: ${requestedBranch}` }, 404);
+      }
+      const pass1 = this.store.getPass1Version(branch.pass1VersionId);
+      if (!pass1) {
+        return jsonResponse({ error: "Pass-1 HTML version missing" }, 500);
+      }
+      const storedHtml = await this.assets.get(pass1.htmlKey);
+      if (!storedHtml) {
+        return jsonResponse({ error: "Pass-1 HTML blob missing" }, 500);
+      }
+      const rawHtml = new TextDecoder().decode(storedHtml.body);
+      const injected = injectRelayClientRuntime(rawHtml, {
+        basePath,
+        sessionId,
+        branchId: branch.id,
+        allowedAssets: pass1.assets,
+      });
+
+      return new Response(injected, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    return jsonResponse({ error: "Not found" }, 404);
+  }
+
+  private handleSseConnect(req: Request, branchId: string, actor: AuthenticatedActor): Response {
+    const peerId = this.nextSseId++;
+    const textEncoder = new TextEncoder();
+    let closed = false;
+    let peerRef: RelaySsePeer | null = null;
+
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          this.ssePeers.delete(peerId);
+          if (peerRef) {
+            this.store.handleClientDisconnect(branchId, peerRef);
+          }
+          try {
+            controller.close();
+          } catch {
+            // Already closed
+          }
+        };
+
+        const sendRaw = (chunk: string) => {
+          if (closed) return;
+          try {
+            controller.enqueue(textEncoder.encode(chunk));
+          } catch {
+            cleanup();
+          }
+        };
+
+        const peer: RelaySsePeer = {
+          id: peerId,
+          branchId,
+          actor,
+          sendEvent: (event, data) => sendRaw(`event: ${event}\ndata: ${data}\n\n`),
+          close: cleanup,
+        };
+        peerRef = peer;
+        this.ssePeers.set(peerId, peer);
+
+        req.signal?.addEventListener("abort", cleanup, { once: true });
+
+        peer.sendEvent("session", JSON.stringify({ clientId: peerId }));
+        peer.sendEvent("json", JSON.stringify(this.buildConnectedMessage(branchId, actor)));
+        this.store.handleClientConnect(branchId, peer, (frame) => {
+          peer.sendEvent("bin", bytesToBase64(frame));
+        });
+      },
+      cancel: () => {
+        peerRef?.close();
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }
+
+  private async handleAdminRequest(
+    req: Request,
+    url: URL,
+    pathname: string,
+    sessionIdFromPath?: string,
+  ): Promise<Response> {
+    const adminAuth = verifyHostAdminRequest(req, this.auth);
+    if (!adminAuth.ok) {
+      return jsonResponse({ error: adminAuth.error }, adminAuth.status);
+    }
+    const actor = adminAuth.actor;
+
+    // POST /admin/sessions/:id/publish (creates initial session OR updates existing Pass-1)
+    if (pathname.endsWith("/publish") && req.method === "POST") {
+      const body = (await req.json()) as {
+        sessionId?: string;
+        rootFile?: string;
+        title?: string;
+        html?: string;
+        htmlSha256?: string;
+        assets?: Record<string, AssetReference>;
+        manifest: PreviewManifest;
+        files: Record<string, string>;
+        accessPolicy?: SessionAccessPolicy;
+        message?: string;
+        branchId?: string;
+        updateAllBranches?: boolean;
+      };
+
+      const sessionId = body.sessionId || sessionIdFromPath || this.store.getSessionId();
+      if (!sessionId) return jsonResponse({ error: "Missing sessionId" }, 400);
+
+      let htmlKey: string;
+      if (typeof body.html === "string") {
+        const htmlBytes = new TextEncoder().encode(body.html);
+        const digest = await sha256BytesHex(htmlBytes);
+        htmlKey = `blob/${digest}`;
+        await this.assets.put(htmlKey, htmlBytes, "text/html; charset=utf-8");
+      } else if (body.htmlSha256) {
+        htmlKey = `blob/${body.htmlSha256}`;
+      } else {
+        return jsonResponse({ error: "Missing html or htmlSha256" }, 400);
+      }
+
+      const assets = body.assets ?? {};
+
+      if (!this.store.isInitialized()) {
+        const initInput: PublishInitialInput = {
+          sessionId,
+          rootFile: body.rootFile || body.manifest.rootFile,
+          title: body.title,
+          htmlKey,
+          assets,
+          manifest: body.manifest,
+          files: body.files,
+          accessPolicy: body.accessPolicy ?? {
+            hostEmail: actor.email,
+            editors: [],
+            commenters: [],
+            viewers: [],
+          },
+          author: actor.email ?? actor.name,
+          message: body.message,
+        };
+        const res = this.store.publishInitial(initInput);
+        return jsonResponse({ ok: true, mode: "created", ...res }, 201);
+      }
+
+      if (body.accessPolicy) {
+        this.store.updateAccessPolicy(body.accessPolicy);
+      }
+
+      const updInput: PublishUpdateInput = {
+        htmlKey,
+        assets,
+        manifest: body.manifest,
+        files: body.files,
+        author: actor.email ?? actor.name,
+        message: body.message,
+        branchId: body.branchId,
+        updateAllBranches: body.updateAllBranches,
+      };
+      const res = this.store.publishUpdate(updInput);
+      // Broadcast sync_complete so every connected collaborator browser reloads fresh Pass-1 HTML
+      // while automatically re-applying their live Yjs prose edits on top!
+      for (const bId of res.updatedBranches) {
+        this.broadcastJson(
+          { type: "sync_complete", manifest: body.manifest, pass1VersionId: res.pass1VersionId },
+          bId,
+        );
+      }
+      this.broadcastJson({
+        type: "history_updated",
+        branches: this.store.listBranches(),
+        latestRevision: res.revision,
+      });
+      return jsonResponse({ ok: true, mode: "updated", ...res });
+    }
+
+    if (!this.store.isInitialized()) {
+      return jsonResponse({ error: "Session not found" }, 404);
+    }
+
+    // GET /admin/sessions/:id/pull?branch=...&rev=...
+    if (pathname.endsWith("/pull") && req.method === "GET") {
+      const branchId = url.searchParams.get("branch") || undefined;
+      const revId = url.searchParams.get("rev") || undefined;
+      try {
+        const exported = this.store.exportForPull({ branchId, revId });
+        return jsonResponse(exported);
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 404);
+      }
+    }
+
+    // GET /admin/sessions/:id/log
+    if (pathname.endsWith("/log") && req.method === "GET") {
+      this.store.flushDirtyCheckpoints();
+      return jsonResponse(this.store.getHistoryTree());
+    }
+
+    // PATCH /admin/sessions/:id/access
+    if (pathname.endsWith("/access") && req.method === "PATCH") {
+      const patch = (await req.json()) as Partial<SessionAccessPolicy>;
+      const updated = this.store.updateAccessPolicy(patch);
+      return jsonResponse({ ok: true, accessPolicy: updated });
+    }
+
+    // DELETE /admin/sessions/:id
+    if (req.method === "DELETE") {
+      this.store.revoke();
+      for (const peer of Array.from(this.wsPeers)) {
+        peer.close(4000, "Session revoked by host");
+      }
+      for (const peer of Array.from(this.ssePeers.values())) {
+        peer.close();
+      }
+      return jsonResponse({ ok: true, revoked: true });
+    }
+
+    return jsonResponse({ error: "Unknown admin route" }, 404);
+  }
+
+  public notifyDirty(): void {
+    this.onScheduleAutoCheckpoint?.();
+  }
+}
+
+async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
+  const hashBuf = await crypto.subtle.digest("SHA-256", new Uint8Array(bytes));
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}

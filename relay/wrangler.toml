@@ -1,0 +1,25 @@
+name = "prozen-relay"
+main = "src/worker.ts"
+compatibility_date = "2025-10-01"
+
+[durable_objects]
+bindings = [
+  { name = "PROZEN_SESSIONS", class_name = "ProzenSessionDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProzenSessionDO"]
+
+[[r2_buckets]]
+binding = "ASSETS_BUCKET"
+bucket_name = "prozen-relay-assets"
+
+# Set these via `wrangler secret put` or [vars] before deploying:
+# [vars]
+# PROZEN_HOST_EMAIL = "you@yourdomain.com"
+# CF_ACCESS_TEAM_DOMAIN = "yourteam.cloudflareaccess.com"
+# CF_ACCESS_AUD = "your-cloudflare-access-application-aud-tag"
+#
+# Secrets:
+#   wrangler secret put PROZEN_HOST_SECRET
