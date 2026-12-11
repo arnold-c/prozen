@@ -27,14 +27,19 @@ import Layout from "../layouts/Layout.astro";
           <div class="demo-mode-group" role="group" aria-label="Sandbox mode">
             <button type="button" class="demo-btn active" id="mode-single">1 user</button>
             <button type="button" class="demo-btn" id="mode-collab">
-              2 collaborators (live CRDT)
+              2 collaborators (Alice + Bob)
             </button>
           </div>
           <button type="button" class="demo-btn" id="demo-reset-prose">
             Reset prose &amp; comments
           </button>
-          <a class="demo-btn" href="/demo-frame/" target="_blank" rel="noreferrer">
-            Open standalone ↗
+          <a
+            class="demo-btn"
+            href="/demo-frame/?user=Bob&color=%23059669&channel=prozen-demo-crdt-v1"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Open Bob in new tab ↗
           </a>
         </div>
       </div>
@@ -50,8 +55,9 @@ import Layout from "../layouts/Layout.astro";
           resets.
         </li>
         <li>
-          <strong>Try 2 collaborators</strong> (or open <em>standalone</em> in two tabs) to see live
-          Yjs keystrokes, editing presence badges, and synced margin comments.
+          <strong>Click <code>2 collaborators (Alice + Bob)</code></strong> above to open both
+          panes side by side on this page—no second tab needed—to see live Yjs keystrokes, editing
+          presence badges, and synced margin comments.
         </li>
       </ol>
 
@@ -108,11 +114,12 @@ import Layout from "../layouts/Layout.astro";
       grid?.classList.toggle("is-collab", enabled);
       if (paneABar) paneABar.hidden = !enabled;
       if (paneB) paneB.hidden = !enabled;
-      if (enabled && iframeB && !iframeB.getAttribute("src")) {
+      const currentSrc = iframeB?.getAttribute("src") || "";
+      if (enabled && iframeB && (!currentSrc || currentSrc === "about:blank")) {
         const targetSrc = iframeB.getAttribute("data-src");
         if (targetSrc) iframeB.setAttribute("src", targetSrc);
-      } else if (!enabled && iframeB && iframeB.getAttribute("src")) {
-        iframeB.removeAttribute("src");
+      } else if (!enabled && iframeB && currentSrc && currentSrc !== "about:blank") {
+        iframeB.setAttribute("src", "about:blank");
       }
     }
 

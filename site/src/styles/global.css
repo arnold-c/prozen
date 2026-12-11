@@ -98,6 +98,10 @@ video {
   display: block;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 code {
   font-family: var(--font-mono);
   font-size: 0.85em;
@@ -943,9 +947,14 @@ tr:last-child td {
   border: 0;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 780px) {
   .demo-grid.is-collab {
     grid-template-columns: 1fr;
+  }
+
+  .demo-grid.is-collab .demo-viewport iframe {
+    height: 520px;
+    min-height: 480px;
   }
 }
 
