@@ -6,7 +6,7 @@ using Statistics
 x = [1, 2, 3]
 ```
 
-The estimated ratio is `{julia} estimate_ratio(:mosquito_to_human)` across all sites.
+The estimated ratio is `{julia} 1+2` across all sites.
 
 $$
 R_0(T) = \sqrt{\frac{a(T)^2 b c(T)}{\mu(T)}}
@@ -15,7 +15,9 @@ $$ {#eq-thermal}
 ```{julia}
 #| label: fig-cases
 #| fig-cap: "Observed and fitted case counts."
-plot_cases()
+using CairoMakie
+vals = 1:0.1:20
+lines(vals, sin.(vals); color = "green")
 ```
 
 ::: {.callout-note title="Key Finding"}
