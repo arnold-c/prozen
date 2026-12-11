@@ -68,9 +68,12 @@ export default {
         return new Response(null, { status: exists ? 200 : 404 });
       }
       if (req.method === "PUT") {
-        const bytes = new Uint8Array(await req.arrayBuffer());
         const contentType = req.headers.get("content-type") || "application/octet-stream";
-        await bucket.put(key, bytes, contentType);
+        if (req.body) {
+          await bucket.putStream(key, req.body, contentType);
+        } else {
+          await bucket.put(key, new Uint8Array(0), contentType);
+        }
         return Response.json({ ok: true, key }, { status: 201 });
       }
       return Response.json({ error: "Method not allowed" }, { status: 405 });

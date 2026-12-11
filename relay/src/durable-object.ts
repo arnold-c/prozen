@@ -6,7 +6,13 @@ import {
   RelaySessionController,
 } from "./session-controller.ts";
 import { RelaySessionStore } from "./session-store.ts";
-import type { RelayAssetStore, RelaySqlStorage, SqlParam, StoredAsset } from "./storage.ts";
+import type {
+  RelayAssetStore,
+  RelaySqlStorage,
+  SqlParam,
+  StoredAsset,
+  StoredAssetStream,
+} from "./storage.ts";
 
 const AUTO_CHECKPOINT_DELAY_MS = 45_000;
 
@@ -39,7 +45,21 @@ export class CfR2AssetStore implements RelayAssetStore {
     };
   }
 
+  async getStream(key: string): Promise<StoredAssetStream | null> {
+    const obj = await this.bucket.get(key);
+    if (!obj) return null;
+    return {
+      body: obj.body,
+      contentType: obj.httpMetadata?.contentType ?? "application/octet-stream",
+      size: obj.size,
+    };
+  }
+
   async put(key: string, body: Uint8Array, contentType: string): Promise<void> {
+    await this.bucket.put(key, body, { httpMetadata: { contentType } });
+  }
+
+  async putStream(key: string, body: ReadableStream<Uint8Array>, contentType: string): Promise<void> {
     await this.bucket.put(key, body, { httpMetadata: { contentType } });
   }
 

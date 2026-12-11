@@ -19,10 +19,18 @@ export interface StoredAsset {
   contentType: string;
 }
 
+export interface StoredAssetStream {
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+  size?: number;
+}
+
 export interface RelayAssetStore {
   has(key: string): Promise<boolean>;
   get(key: string): Promise<StoredAsset | null>;
+  getStream?(key: string): Promise<StoredAssetStream | null>;
   put(key: string, body: Uint8Array, contentType: string): Promise<void>;
+  putStream?(key: string, body: ReadableStream<Uint8Array>, contentType: string): Promise<void>;
   delete(key: string): Promise<void>;
 }
 
@@ -40,8 +48,49 @@ export class MemoryAssetStore implements RelayAssetStore {
     return this.store.get(key) ?? null;
   }
 
+  async getStream(key: string): Promise<StoredAssetStream | null> {
+    const entry = this.store.get(key);
+    if (!entry) return null;
+    const copy = new Uint8Array(entry.body);
+    return {
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(copy);
+          controller.close();
+        },
+      }),
+      contentType: entry.contentType,
+      size: copy.byteLength,
+    };
+  }
+
   async put(key: string, body: Uint8Array, contentType: string): Promise<void> {
     this.store.set(key, { body: new Uint8Array(body), contentType });
+  }
+
+  async putStream(key: string, body: ReadableStream<Uint8Array>, contentType: string): Promise<void> {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    this.store.set(key, { body: merged, contentType });
   }
 
   async delete(key: string): Promise<void> {

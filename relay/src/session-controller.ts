@@ -523,6 +523,18 @@ export class RelaySessionController {
           headers: cacheHeaders,
         });
       }
+      if (this.assets.getStream) {
+        const streamed = await this.assets.getStream(`blob/${ref.sha256}`);
+        if (!streamed) return new Response("Asset missing", { status: 404 });
+        const headers: Record<string, string> = {
+          "Content-Type": ref.contentType || streamed.contentType,
+          ...cacheHeaders,
+        };
+        if (typeof streamed.size === "number") {
+          headers["Content-Length"] = String(streamed.size);
+        }
+        return new Response(streamed.body, { headers });
+      }
       const stored = await this.assets.get(`blob/${ref.sha256}`);
       if (!stored) return new Response("Asset missing", { status: 404 });
       return new Response(new Uint8Array(stored.body), {

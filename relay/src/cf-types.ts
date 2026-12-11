@@ -45,6 +45,8 @@ export interface CfDurableObjectNamespace {
 }
 
 export interface CfR2ObjectBody {
+  body: ReadableStream<Uint8Array>;
+  size?: number;
   arrayBuffer(): Promise<ArrayBuffer>;
   httpMetadata?: { contentType?: string };
 }
@@ -54,7 +56,7 @@ export interface CfR2Bucket {
   get(key: string): Promise<CfR2ObjectBody | null>;
   put(
     key: string,
-    value: ArrayBuffer | Uint8Array | string,
+    value: ArrayBuffer | Uint8Array | ReadableStream<Uint8Array> | string,
     options?: { httpMetadata?: { contentType?: string } },
   ): Promise<unknown>;
   delete(key: string): Promise<void>;

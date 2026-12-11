@@ -19,6 +19,8 @@ import {
 } from "@prozen/shared";
 import { clearJwksCache } from "../relay/src/auth.ts";
 import { BunRelayServer } from "../relay/src/bun-server.ts";
+import type { CfR2Bucket } from "../relay/src/cf-types.ts";
+import { CfR2AssetStore } from "../relay/src/durable-object.ts";
 
 function toBase64Url(bytes: Uint8Array): string {
   let bin = "";
@@ -644,5 +646,71 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       headers: { Cookie: cookieHeader },
     });
     expect(afterRevoke.status).toBe(410);
+  });
+
+  test("CfR2AssetStore streams uploads and downloads directly without buffering via arrayBuffer()", async () => {
+    const stored = new Map<string, { body: Uint8Array; contentType: string }>();
+    let sawPutStream = false;
+
+    const mockBucket: CfR2Bucket = {
+      async head(key) {
+        return stored.has(key) ? { key } : null;
+      },
+      async put(key, value, options) {
+        let bytes: Uint8Array;
+        if (value instanceof ReadableStream) {
+          sawPutStream = true;
+          bytes = new Uint8Array(await new Response(value).arrayBuffer());
+        } else if (value instanceof Uint8Array) {
+          bytes = value;
+        } else if (value instanceof ArrayBuffer) {
+          bytes = new Uint8Array(value);
+        } else {
+          bytes = new TextEncoder().encode(value);
+        }
+        stored.set(key, {
+          body: bytes,
+          contentType: options?.httpMetadata?.contentType ?? "application/octet-stream",
+        });
+      },
+      async get(key) {
+        const entry = stored.get(key);
+        if (!entry) return null;
+        return {
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(entry.body);
+              controller.close();
+            },
+          }),
+          size: entry.body.byteLength,
+          httpMetadata: { contentType: entry.contentType },
+          async arrayBuffer() {
+            throw new Error("arrayBuffer() must not be called during streaming download");
+          },
+        };
+      },
+      async delete(key) {
+        stored.delete(key);
+      },
+    };
+
+    const store = new CfR2AssetStore(mockBucket);
+    const payload = new TextEncoder().encode("<svg>STREAMED_FIGURE</svg>");
+    const uploadStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload);
+        controller.close();
+      },
+    });
+
+    await store.putStream("blob/test-stream", uploadStream, "image/svg+xml");
+    expect(sawPutStream).toBe(true);
+
+    const streamed = await store.getStream("blob/test-stream");
+    expect(streamed).not.toBeNull();
+    expect(streamed!.contentType).toBe("image/svg+xml");
+    expect(streamed!.size).toBe(payload.byteLength);
+    expect(await new Response(streamed!.body).text()).toBe("<svg>STREAMED_FIGURE</svg>");
   });
 });

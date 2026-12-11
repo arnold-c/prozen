@@ -182,9 +182,13 @@ export class BunRelayServer {
         return new Response(null, { status: (await this.assets.has(key)) ? 200 : 404 });
       }
       if (req.method === "PUT") {
-        const bytes = new Uint8Array(await req.arrayBuffer());
         const contentType = req.headers.get("content-type") || "application/octet-stream";
-        await this.assets.put(key, bytes, contentType);
+        if (req.body && this.assets.putStream) {
+          await this.assets.putStream(key, req.body, contentType);
+        } else {
+          const bytes = new Uint8Array(await req.arrayBuffer());
+          await this.assets.put(key, bytes, contentType);
+        }
         return Response.json({ ok: true, key }, { status: 201 });
       }
       return Response.json({ error: "Method not allowed" }, { status: 405 });
