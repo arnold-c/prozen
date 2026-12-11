@@ -503,7 +503,37 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
       citations: {},
     };
 
-    // 1. Editor on remote relay: Re-sync & Full Render MUST be hidden; History + Comments + Edit visible
+    // 1. Token-mode editor (no verified email): History drawer offers editable display name instead of locking to "Collaborator"
+    client.handleMessage({
+      type: "connected",
+      manifest,
+      syncing: false,
+      rendering: false,
+      editors: [],
+      browserEdit: true,
+      crdt: true,
+      mode: "relay",
+      role: "editor",
+      user: { name: "Collaborator" },
+      sessionId: "paper-demo",
+      branchId: "alt-draft",
+      capabilities: {
+        canComment: true,
+        canEdit: true,
+        canCheckpoint: true,
+        canRollback: true,
+        canBranch: true,
+        canResync: false,
+        canFullRender: false,
+      },
+    });
+    const tokenNameInput = document.querySelector<HTMLInputElement>(".prozen-identity-name-input")!;
+    expect(tokenNameInput).not.toBeNull();
+    tokenNameInput.value = "Callum";
+    tokenNameInput.dispatchEvent(new window.Event("input"));
+    expect(document.querySelector<HTMLInputElement>("#prozen-user-name-input")?.value).toBe("Callum");
+
+    // 2. Verified Cloudflare Access editor: Re-sync & Full Render hidden; verified email badge shown
     client.handleMessage({
       type: "connected",
       manifest,
@@ -534,6 +564,7 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     const commentsBtn = document.querySelector<HTMLButtonElement>(".prozen-comments-btn")!;
     const configBtn = document.querySelector<HTMLButtonElement>(".prozen-config-btn")!;
 
+    expect(document.querySelector(".prozen-identity-badge.verified")?.textContent).toContain("alice@uni.edu");
     expect(resyncBtn.style.display).toBe("none");
     expect(renderBtn.style.display).toBe("none");
     expect(historyBtn.style.display).not.toBe("none");

@@ -542,10 +542,7 @@ export class ProzenClient {
     const nameInput = panel.querySelector<HTMLInputElement>("#prozen-user-name-input")!;
     nameInput.value = this.prefs.userName;
     nameInput.addEventListener("input", () => {
-      this.prefs.userName = nameInput.value.trim() || "You";
-      saveUserPrefs(this.prefs);
-      this.publishBaseAwareness();
-      this.activeEditor?.setUser(this.userIdentity);
+      this.setUserDisplayName(nameInput.value);
     });
 
     document.addEventListener("click", (ev) => {
@@ -602,12 +599,28 @@ export class ProzenClient {
     }
   }
 
+  private setUserDisplayName(raw: string): void {
+    if (this.verifiedUser?.email) return;
+    this.prefs.userName = raw.trim() || "You";
+    saveUserPrefs(this.prefs);
+    this.publishBaseAwareness();
+    this.activeEditor?.setUser(this.userIdentity);
+    this.syncConfigPopoverUI();
+    this.historyPanel?.syncIdentityUI();
+  }
+
   private ensureHistoryPanel(): void {
     if (this.historyPanel) return;
     this.historyPanel = new ProzenHistoryPanel({
       basePath: this.basePath,
       currentBranchId: this.branchId,
       capabilities: this.capabilities,
+      getUserIdentity: () => ({
+        name: this.userIdentity.name,
+        email: this.verifiedUser?.email,
+        verified: Boolean(this.verifiedUser?.email),
+      }),
+      onUpdateDisplayName: (name) => this.setUserDisplayName(name),
       onPreviewSnapshot: (detail) => this.enterRevisionPreview(detail),
       onExitPreview: () => this.exitRevisionPreview(),
       onSwitchBranch: (nextBranchId, opts) => this.switchBranch(nextBranchId, opts),
@@ -1488,8 +1501,12 @@ export class ProzenClient {
         if (msg.role) {
           this.role = msg.role;
         }
-        if (msg.user?.name) {
+        // Only lock `verifiedUser` when backed by a verified OAuth / Access / OIDC email.
+        // In unauthenticated capability-token mode, keep user's own chosen display name!
+        if (msg.user?.email) {
           this.verifiedUser = msg.user;
+        } else {
+          this.verifiedUser = null;
         }
         if (msg.branchId) {
           this.branchId = msg.branchId;
@@ -1526,6 +1543,7 @@ export class ProzenClient {
         this.applyDomPrefs();
         this.syncCapabilitiesUI();
         this.syncConfigPopoverUI();
+        this.historyPanel?.syncIdentityUI();
         this.publishBaseAwareness();
         if (this.branches.length > 0) {
           this.historyPanel?.updateBranches(this.branches, this.branchId);

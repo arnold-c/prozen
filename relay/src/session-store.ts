@@ -1100,7 +1100,13 @@ export class RelaySessionStore {
       }
 
       if (mutatedFiles) {
-        rt.pendingAuthors.add(actor.email ?? actor.name);
+        const awName = !actor.email
+          ? this.getPeerAwarenessState(branchId, sender)?.user?.name?.trim()
+          : undefined;
+        const effectiveAuthor =
+          actor.email ??
+          (awName && awName !== "You" && awName !== "Collaborator" ? awName : actor.name);
+        rt.pendingAuthors.add(effectiveAuthor);
         rt.dirty = true;
         this.callbacks.onBranchDirty?.(branchId);
       }

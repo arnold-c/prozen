@@ -81,6 +81,16 @@ function fontMime(name: string): string {
   return "application/octet-stream";
 }
 
+function resolveAuthorLabel(req: Request, actor: AuthenticatedActor): string {
+  // Cryptographically verified OAuth/Access/OIDC email ALWAYS wins and cannot be spoofed
+  if (actor.email) return actor.email;
+  const rawHeader = req.headers.get("x-prozen-user-name")?.trim();
+  if (rawHeader && rawHeader !== "You" && rawHeader !== "Collaborator") {
+    return rawHeader.slice(0, 48);
+  }
+  return actor.name;
+}
+
 function matchesIfNoneMatch(headerVal: string | null, expectedEtag: string): boolean {
   if (!headerVal) return false;
   const trimmed = headerVal.trim();
@@ -180,9 +190,12 @@ export class RelaySessionController {
       sender: unknown,
     ) => {
       const aw = this.store.getPeerAwarenessState(branchId, sender);
-      const name = aw?.user?.name?.trim() || actor.name;
-      const email = actor.email || aw?.user?.email;
-      const color = aw?.user?.color || colorForId(email || name || id);
+      const rawAwName = aw?.user?.name?.trim();
+      const usableAwName =
+        rawAwName && rawAwName !== "You" && rawAwName !== "Collaborator" ? rawAwName : undefined;
+      const name = actor.email ? actor.name : usableAwName || actor.name;
+      const email = actor.email;
+      const color = aw?.user?.color || colorForId(email || id);
       const editing =
         aw?.editing && typeof aw.editing.file === "string"
           ? {
@@ -208,6 +221,23 @@ export class RelaySessionController {
     for (const peer of this.ssePeers.values()) {
       addPeer(`sse:${peer.id}`, peer.branchId, peer.actor, peer);
     }
+
+    // Disambiguate multiple unnamed anonymous token peers (e.g. "Collaborator #1", "Collaborator #2")
+    const genericCounts = new Map<string, number>();
+    for (const p of peers) {
+      if (!p.email && (p.name === "Collaborator" || p.name === "Viewer")) {
+        genericCounts.set(p.name, (genericCounts.get(p.name) ?? 0) + 1);
+      }
+    }
+    const genericIdx = new Map<string, number>();
+    for (const p of peers) {
+      if (!p.email && (genericCounts.get(p.name) ?? 0) > 1) {
+        const n = (genericIdx.get(p.name) ?? 0) + 1;
+        genericIdx.set(p.name, n);
+        p.name = `${p.name} #${n}`;
+      }
+    }
+
     return peers;
   }
 
@@ -489,7 +519,7 @@ export class RelaySessionController {
       try {
         const rev = this.store.createCheckpoint(branchId, {
           kind: "named",
-          author: actor.email ?? actor.name,
+          author: resolveAuthorLabel(req, actor),
           message: body.message,
           force: body.force !== false,
         });
@@ -521,7 +551,7 @@ export class RelaySessionController {
         const rev = this.store.rollbackBranch(
           branchId,
           body.targetRevId,
-          actor.email ?? actor.name,
+          resolveAuthorLabel(req, actor),
           body.message,
         );
         const branches = this.store.listBranches();
@@ -546,19 +576,20 @@ export class RelaySessionController {
       if (!body.name?.trim()) {
         return jsonResponse({ error: "Missing branch name" }, 400);
       }
+      const authorLabel = resolveAuthorLabel(req, actor);
       let fromRevId = body.fromRevId;
       if (!fromRevId) {
         const srcBranchId = body.fromBranchId || url.searchParams.get("branch") || "main";
         this.store.createCheckpoint(srcBranchId, {
           kind: "auto",
-          author: actor.email ?? actor.name,
+          author: authorLabel,
         });
         const srcBranch = this.store.getBranch(srcBranchId);
         if (!srcBranch) return jsonResponse({ error: `Unknown branch: ${srcBranchId}` }, 404);
         fromRevId = srcBranch.headRevisionId;
       }
       try {
-        const created = this.store.createBranch(body.name, fromRevId, actor.email ?? actor.name, {
+        const created = this.store.createBranch(body.name, fromRevId, authorLabel, {
           copyComments: body.copyComments !== false,
         });
         const branches = this.store.listBranches();

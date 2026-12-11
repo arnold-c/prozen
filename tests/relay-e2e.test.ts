@@ -374,14 +374,20 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       await new Promise((r) => setTimeout(r, 60));
       expect(listAnchoredComments(aliceClient.doc).length).toBe(1);
 
-      // Alice saves a named checkpoint via HTTP
+      // Alice saves a named checkpoint via HTTP (verified email ALWAYS wins over any spoofed X-Prozen-User-Name)
       const cpRes = await fetch(`${relay.url}/s/paper-demo/__prozen/checkpoints`, {
         method: "POST",
-        headers: { "Cf-Access-Jwt-Assertion": aliceJwt, "Content-Type": "application/json" },
+        headers: {
+          "Cf-Access-Jwt-Assertion": aliceJwt,
+          "Content-Type": "application/json",
+          "X-Prozen-User-Name": "SpoofedName",
+        },
         body: JSON.stringify({ branchId: "main", message: "Alice checkpoint" }),
       });
       expect(cpRes.status).toBe(200);
-      const cpJson = (await cpRes.json()) as { revision: { id: string } };
+      const cpJson = (await cpRes.json()) as { revision: { id: string; authors: string[] } };
+      expect(cpJson.revision.authors).toContain("alice@uni.edu");
+      expect(cpJson.revision.authors).not.toContain("SpoofedName");
       const cpRevId = cpJson.revision.id;
 
       // Reviewer cannot create branches (403)
@@ -667,6 +673,51 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       });
       const pullData = (await pullRes.json()) as { currentFiles: Record<string, string> };
       expect(pullData.currentFiles["doc.qmd"]).toContain("Edited over SSE!");
+
+      // Two anonymous token peers are disambiguated as Collaborator #1 / #2 until they set names,
+      // and X-Prozen-User-Name is honored in token mode for checkpoints!
+      const wsTokenUrl =
+        relay.url.replace("http://", "ws://") +
+        `/s/sse-demo/__prozen/ws?branch=main&token=${encodeURIComponent(editorToken)}`;
+      const peer2 = await connectRelayWsClient(wsTokenUrl, {});
+      try {
+        const hist1 = (await (
+          await fetch(`${relay.url}/s/sse-demo/__prozen/history`, {
+            headers: { Cookie: cookieHeader },
+          })
+        ).json()) as RelayHistoryPayload;
+        const peerNames = (hist1.activePeers ?? []).map((p) => p.name).sort();
+        expect(peerNames).toEqual(["Collaborator #1", "Collaborator #2"]);
+
+        // Once peer2 announces a display name via Awareness, it replaces the generic label live
+        const p2Aw = new awarenessProtocol.Awareness(peer2.doc);
+        p2Aw.setLocalState({ user: { name: "Callum", color: "#2563eb" } });
+        peer2.ws.send(encodeAwarenessUpdateFrame(p2Aw, [p2Aw.clientID]));
+        await new Promise((r) => setTimeout(r, 40));
+
+        const hist2 = (await (
+          await fetch(`${relay.url}/s/sse-demo/__prozen/history`, {
+            headers: { Cookie: cookieHeader },
+          })
+        ).json()) as RelayHistoryPayload;
+        expect((hist2.activePeers ?? []).some((p) => p.name === "Callum")).toBe(true);
+
+        const cpTok = (await (
+          await fetch(`${relay.url}/s/sse-demo/__prozen/checkpoints`, {
+            method: "POST",
+            headers: {
+              Cookie: cookieHeader,
+              "Content-Type": "application/json",
+              "X-Prozen-User-Name": "Callum",
+            },
+            body: JSON.stringify({ branchId: "main", message: "Named token checkpoint" }),
+          })
+        ).json()) as { revision: { authors: string[] } };
+        expect(cpTok.revision.authors).toContain("Callum");
+        p2Aw.destroy();
+      } finally {
+        peer2.close();
+      }
     } finally {
       abortCtrl.abort();
       sseDoc.destroy();

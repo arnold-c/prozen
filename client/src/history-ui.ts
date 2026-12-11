@@ -18,6 +18,8 @@ export interface HistoryPanelOptions {
   currentBranchId: string;
   capabilities: SessionCapabilities;
   fetchFn?: FetchLike;
+  getUserIdentity?: () => { name: string; email?: string; verified: boolean };
+  onUpdateDisplayName?: (name: string) => void;
   onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   onExitPreview: () => void;
   onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void;
@@ -548,6 +550,8 @@ export class ProzenHistoryPanel {
   private currentBranchId: string;
   private capabilities: SessionCapabilities;
   private readonly fetchFn: FetchLike;
+  private readonly getUserIdentity?: () => { name: string; email?: string; verified: boolean };
+  private readonly onUpdateDisplayName?: (name: string) => void;
   private readonly onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   private readonly onExitPreview: () => void;
   private readonly onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void;
@@ -559,6 +563,7 @@ export class ProzenHistoryPanel {
 
   private branchSelectEl!: HTMLSelectElement;
   private currentBandEl!: HTMLDivElement;
+  private identityRowEl!: HTMLDivElement;
   private checkpointFormEl!: HTMLFormElement;
   private checkpointInputEl!: HTMLInputElement;
   private listEl!: HTMLDivElement;
@@ -581,6 +586,8 @@ export class ProzenHistoryPanel {
     this.currentBranchId = options.currentBranchId;
     this.capabilities = options.capabilities;
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
+    this.getUserIdentity = options.getUserIdentity;
+    this.onUpdateDisplayName = options.onUpdateDisplayName;
     this.onPreviewSnapshot = options.onPreviewSnapshot;
     this.onExitPreview = options.onExitPreview;
     this.onSwitchBranch = options.onSwitchBranch;
@@ -603,7 +610,49 @@ export class ProzenHistoryPanel {
     document.body.appendChild(this.previewBannerEl);
     document.body.appendChild(this.tooltipEl);
     this.syncViewModeTabs();
+    this.syncIdentityUI();
     this.syncCapabilityUI();
+  }
+
+  private mutationHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const id = this.getUserIdentity?.();
+    if (id && !id.verified && id.name && id.name !== "You") {
+      headers["X-Prozen-User-Name"] = id.name;
+    }
+    return headers;
+  }
+
+  public syncIdentityUI(): void {
+    const id = this.getUserIdentity?.();
+    if (!id) {
+      this.identityRowEl.style.display = "none";
+      return;
+    }
+    this.identityRowEl.style.display = "";
+    if (id.verified && id.email) {
+      this.identityRowEl.innerHTML = `
+        <span class="prozen-identity-badge verified">
+          Signed in as <strong>${escapeHtml(id.name)}</strong> (${escapeHtml(id.email)})
+        </span>
+      `;
+      return;
+    }
+
+    let input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input");
+    if (!input) {
+      this.identityRowEl.innerHTML = `
+        <label class="prozen-drawer-field-label" for="prozen-history-name-input">Your display name (token session)</label>
+        <input id="prozen-history-name-input" class="prozen-checkpoint-input prozen-identity-name-input" type="text" maxlength="40" placeholder="Enter your name (e.g. Callum)…" />
+      `;
+      input = this.identityRowEl.querySelector<HTMLInputElement>(".prozen-identity-name-input")!;
+      input.addEventListener("input", () => {
+        this.onUpdateDisplayName?.(input!.value.trim());
+      });
+    }
+    if (document.activeElement !== input) {
+      input.value = id.name === "You" ? "" : id.name;
+    }
   }
 
   private apiUrl(path: string): string {
@@ -629,6 +678,7 @@ export class ProzenHistoryPanel {
       </div>
       <div class="prozen-current-rev-band" style="display:none"></div>
       <div class="prozen-history-controls">
+        <div class="prozen-history-identity-row" style="display:none"></div>
         <label class="prozen-drawer-field-label" for="prozen-branch-select">Active branch</label>
         <select id="prozen-branch-select" class="prozen-branch-select"></select>
         <form class="prozen-checkpoint-form">
@@ -643,6 +693,7 @@ export class ProzenHistoryPanel {
     `;
 
     this.currentBandEl = el.querySelector<HTMLDivElement>(".prozen-current-rev-band")!;
+    this.identityRowEl = el.querySelector<HTMLDivElement>(".prozen-history-identity-row")!;
     this.branchSelectEl = el.querySelector<HTMLSelectElement>(".prozen-branch-select")!;
     this.checkpointFormEl = el.querySelector<HTMLFormElement>(".prozen-checkpoint-form")!;
     this.checkpointInputEl = el.querySelector<HTMLInputElement>(".prozen-checkpoint-input")!;
@@ -1397,7 +1448,7 @@ export class ProzenHistoryPanel {
       const res = await this.fetchFn(this.apiUrl("/__prozen/checkpoints"), {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: this.mutationHeaders(),
         body: JSON.stringify({
           branchId: this.currentBranchId,
           message: message || undefined,
@@ -1424,7 +1475,7 @@ export class ProzenHistoryPanel {
       const res = await this.fetchFn(this.apiUrl("/__prozen/rollback"), {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: this.mutationHeaders(),
         body: JSON.stringify({
           branchId: this.currentBranchId,
           targetRevId,
@@ -1450,7 +1501,7 @@ export class ProzenHistoryPanel {
       const res = await this.fetchFn(this.apiUrl("/__prozen/branches"), {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: this.mutationHeaders(),
         body: JSON.stringify({ name, fromRevId }),
       });
       if (!res.ok) {
