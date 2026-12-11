@@ -87,8 +87,13 @@ describe("CLI color-coded, nested per-subcommand --help", () => {
       },
       {
         path: ["relay"],
-        mustContain: ["prozen relay", "config", "status", "serve", "deploy", "reset", "destroy", "export"],
+        mustContain: ["prozen relay", "config", "secrets", "status", "serve", "deploy", "reset", "destroy", "export"],
         mustNotContain: ["--quarto-bin", "--all-branches"],
+      },
+      {
+        path: ["relay", "secrets"],
+        mustContain: ["prozen relay secrets", "env-file", "age", "pass-cli", "--recipient", "--vault"],
+        mustNotContain: ["--skip-bucket", "--s3-endpoint"],
       },
       {
         path: ["relay", "reset"],

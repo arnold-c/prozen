@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -10,13 +10,20 @@ import {
 } from "../cli/src/relay-client.ts";
 import {
   clearRelayConfig,
+  clearSecretsCache,
   generateRelayToken,
+  getDefaultAgeSecretsPath,
+  getDefaultPassCliEnvPath,
+  getDefaultSecretsEnvPath,
   getRelayConfigPath,
   maskSecret,
+  migrateRelaySecrets,
+  parseDotEnv,
   parseHeaderSpec,
   readRelayConfig,
   resolveEffectiveRelayConnection,
   saveRelayConfig,
+  type SecretCmdRunner,
 } from "../cli/src/relay-config.ts";
 import { BunRelayServer } from "../relay/src/bun-server.ts";
 
@@ -165,5 +172,137 @@ describe("Relay saved profile config, precedence, and health status", () => {
       configDir: cfgDir,
     });
     expect(rev.revoked).toBe(true);
+  });
+
+  test("supports migrating and resolving secrets via .env, age encryption, pass-cli, and env modes", () => {
+    clearSecretsCache();
+    const cfgDir = makeTempDir("prozen-secrets-cfg-");
+
+    // Start with plaintext relay.json
+    saveRelayConfig(
+      {
+        relayUrl: "https://prozen.example.com",
+        hostToken: "super-secret-host-token-123456",
+        hostEmail: "host@example.com",
+        provider: "cloudflare",
+        headers: {
+          "CF-Access-Client-Id": "cf-id-abc.access",
+          "CF-Access-Client-Secret": "cfast_secret_xyz",
+        },
+      },
+      cfgDir,
+    );
+
+    // 1. Migrate to `~/.config/prozen/.env` -> scrubs relay.json & stores in .env (0600)
+    const toEnvFile = migrateRelaySecrets({ targetMode: "env-file", configDir: cfgDir });
+    expect(toEnvFile.pendingConfirmation).toBe(false);
+    expect(toEnvFile.scrubbedJson).toBe(true);
+    const jsonAfterEnv = readRelayConfig(cfgDir)!;
+    expect(jsonAfterEnv.hostToken).toBe("");
+    expect(jsonAfterEnv.headers).toBeUndefined();
+    expect(jsonAfterEnv.secrets?.mode).toBe("env-file");
+    const envPath = getDefaultSecretsEnvPath(cfgDir);
+    expect(existsSync(envPath)).toBe(true);
+    expect(statSync(envPath).mode & 0o777).toBe(0o600);
+    expect(parseDotEnv(readFileSync(envPath, "utf8")).PROZEN_RELAY_TOKEN).toBe(
+      "super-secret-host-token-123456",
+    );
+
+    const resolvedFromEnvFile = resolveEffectiveRelayConnection(undefined, cfgDir, {});
+    expect(resolvedFromEnvFile.hostToken).toBe("super-secret-host-token-123456");
+    expect(resolvedFromEnvFile.headers["CF-Access-Client-Id"]).toBe("cf-id-abc.access");
+    expect(resolvedFromEnvFile.headers["CF-Access-Client-Secret"]).toBe("cfast_secret_xyz");
+
+    // Subsequent saveRelayConfig updates .env and keeps relay.json free of secrets!
+    saveRelayConfig({ hostToken: "rotated-token-9999999999" }, cfgDir);
+    expect(readRelayConfig(cfgDir)!.hostToken).toBe("");
+    expect(resolveEffectiveRelayConnection(undefined, cfgDir, {}).hostToken).toBe(
+      "rotated-token-9999999999",
+    );
+
+    // 2. Migrate from .env to age-encrypted file (using mock age runner)
+    const mockAgeRunner: SecretCmdRunner = (cmd, opts) => {
+      if (cmd[0] === "age" && cmd[1] === "-e") {
+        const outIdx = cmd.indexOf("-o");
+        const outPath = cmd[outIdx + 1]!;
+        const encoded = Buffer.from(opts?.stdin ?? "", "utf8").toString("base64");
+        writeFileSync(outPath, `MOCK_AGE_V1:${encoded}`, "utf8");
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (cmd[0] === "age" && cmd[1] === "-d") {
+        const inPath = cmd[cmd.length - 1]!;
+        const raw = readFileSync(inPath, "utf8");
+        const decoded = Buffer.from(raw.replace(/^MOCK_AGE_V1:/, ""), "base64").toString("utf8");
+        return { exitCode: 0, stdout: decoded, stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: `Unexpected cmd: ${cmd.join(" ")}` };
+    };
+
+    const toAge = migrateRelaySecrets({
+      targetMode: "age",
+      ageRecipients: ["age1testpublickey"],
+      ageIdentity: join(cfgDir, "keys.txt"),
+      configDir: cfgDir,
+      runCmd: mockAgeRunner,
+    });
+    expect(toAge.mode).toBe("age");
+    expect(toAge.removedOldPlaintextEnv).toBe(true);
+    expect(existsSync(envPath)).toBe(false);
+    const agePath = getDefaultAgeSecretsPath(cfgDir);
+    expect(existsSync(agePath)).toBe(true);
+    expect(readFileSync(agePath, "utf8")).not.toContain("rotated-token-9999999999");
+
+    const resolvedFromAge = resolveEffectiveRelayConnection(undefined, cfgDir, {}, mockAgeRunner);
+    expect(resolvedFromAge.hostToken).toBe("rotated-token-9999999999");
+    expect(resolvedFromAge.headers["CF-Access-Client-Id"]).toBe("cf-id-abc.access");
+
+    // 3. Migrate to Proton Pass (`pass-cli`): requires --yes when migrating plaintext from json/env-file,
+    //    writes pass:// template, and configures `pass-cli run --env-file ... --`!
+    saveRelayConfig(
+      {
+        hostToken: "still-in-json-tok",
+        headers: {
+          "CF-Access-Client-Id": "cf-id-abc.access",
+          "CF-Access-Client-Secret": "cfast_secret_xyz",
+        },
+        secrets: { mode: "json" },
+      },
+      cfgDir,
+    );
+    const passDry = migrateRelaySecrets({
+      targetMode: "pass-cli",
+      passVault: "LabVault",
+      passItem: "Prozen Prod",
+      yes: false,
+      configDir: cfgDir,
+    });
+    expect(passDry.pendingConfirmation).toBe(true);
+    expect(passDry.templateWritten).toBe(getDefaultPassCliEnvPath(cfgDir));
+    const templateText = readFileSync(getDefaultPassCliEnvPath(cfgDir), "utf8");
+    expect(templateText).toContain("PROZEN_RELAY_TOKEN=pass://LabVault/Prozen Prod/host_token");
+    expect(templateText).toContain("CF_ACCESS_CLIENT_ID=pass://LabVault/Prozen Prod/cf_client_id");
+    expect(templateText).not.toContain("still-in-json-tok");
+    // Plaintext NOT scrubbed yet until confirmed!
+    expect(readRelayConfig(cfgDir)!.hostToken).toBe("still-in-json-tok");
+
+    const passConfirm = migrateRelaySecrets({
+      targetMode: "pass-cli",
+      passVault: "LabVault",
+      passItem: "Prozen Prod",
+      yes: true,
+      configDir: cfgDir,
+    });
+    expect(passConfirm.pendingConfirmation).toBe(false);
+    expect(passConfirm.scrubbedJson).toBe(true);
+    const afterPass = readRelayConfig(cfgDir)!;
+    expect(afterPass.hostToken).toBe("");
+    expect(afterPass.secrets?.mode).toBe("exec");
+    expect(afterPass.secrets?.command).toEqual([
+      "pass-cli",
+      "run",
+      "--env-file",
+      getDefaultPassCliEnvPath(cfgDir),
+      "--",
+    ]);
   });
 });

@@ -9,6 +9,9 @@ import {
   resolveEffectiveRelayConnection,
   saveRelayConfig,
   type RelayOverrideInput,
+  type RelaySecretsConfig,
+  type RelaySecretsMode,
+  type SecretCmdRunner,
 } from "./relay-config.ts";
 import { removePublishedSessionsByRelayUrl } from "./relay-client.ts";
 import type { BundledAssets } from "./server.ts";
@@ -49,6 +52,10 @@ export interface CloudflareDeployOptions {
   skipBucket?: boolean;
   /** Skip uploading PROZEN_HOST_SECRET */
   skipSecret?: boolean;
+  /** Optional secret storage backend override (`env-file`, `age`, `exec`, `env`, `json`) */
+  secrets?: RelaySecretsConfig;
+  /** Optional injectable runner for age encryption during deploy */
+  secretRunCmd?: SecretCmdRunner;
   /** Keep materialized files in this directory instead of an ephemeral temp dir */
   outDir?: string;
   /** CLI command prefix override, e.g. `["wrangler"]`, `["cf"]`, `["bunx", "wrangler"]` */
@@ -76,6 +83,7 @@ export interface CloudflareDeployResult {
   relayUrl: string;
   hostToken: string;
   generatedNewToken: boolean;
+  secretsMode: RelaySecretsMode;
   outDir?: string;
 }
 
@@ -311,6 +319,12 @@ export function extractDeployedUrlFromOutput(output: string): string | null {
  */
 export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): CloudflareDeployResult {
   const existingProfile = readRelayConfig(options.configDir);
+  const existingResolved = resolveEffectiveRelayConnection(
+    undefined,
+    options.configDir,
+    process.env,
+    options.secretRunCmd,
+  );
   const prevDeploy = existingProfile?.deployConfig;
 
   const workerName = options.workerName?.trim() || prevDeploy?.workerName || "prozen-relay";
@@ -327,7 +341,7 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
   const cliCmd = options.cliCmd ?? detectCloudflareCli();
   const run = options.runCmd ?? defaultRunCommand;
 
-  let hostToken = options.hostToken || existingProfile?.hostToken || "";
+  let hostToken = options.hostToken || existingResolved.hostToken || "";
   let generatedNewToken = false;
   if (!hostToken) {
     hostToken = generateRelayToken();
@@ -335,6 +349,8 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
   }
 
   const hostEmail = options.hostEmail ?? existingProfile?.hostEmail;
+  const effectiveSecrets = options.secrets ?? existingProfile?.secrets;
+  const secretsMode: RelaySecretsMode = effectiveSecrets?.mode ?? "json";
   const keepOutDir = Boolean(options.outDir);
   const workDir = options.outDir
     ? resolve(options.outDir)
@@ -411,6 +427,7 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
           hostToken,
           hostEmail,
           provider: "cloudflare",
+          secrets: effectiveSecrets,
           headers: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
           deployConfig: {
             workerName,
@@ -423,6 +440,7 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
             oidcJwksUri,
             oidcAud,
           },
+          runCmd: options.secretRunCmd,
         },
         options.configDir,
       );
@@ -434,6 +452,7 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
       relayUrl,
       hostToken,
       generatedNewToken,
+      secretsMode,
       outDir: keepOutDir ? workDir : undefined,
     };
   } finally {

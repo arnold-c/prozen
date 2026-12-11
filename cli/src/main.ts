@@ -35,9 +35,13 @@ import {
   generateRelayToken,
   getRelayConfigPath,
   maskSecret,
+  migrateRelaySecrets,
   parseHeaderSpec,
   readRelayConfig,
+  resolveEffectiveRelayConnection,
   saveRelayConfig,
+  type RelaySecretsConfig,
+  type RelaySecretsMode,
 } from "./relay-config.ts";
 import {
   deployCloudflareRelay,
@@ -774,13 +778,31 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
         console.log(`Run: prozen relay config --url <https://...> --token <secret>`);
         return;
       }
+      const mode = current.secrets?.mode ?? "json";
       console.log(`Saved relay profile (${getRelayConfigPath()}):`);
       console.log(`  URL:        ${current.relayUrl || "(unset)"}`);
-      console.log(`  Token:      ${maskSecret(current.hostToken)}`);
+      console.log(
+        `  Token:      ${
+          mode === "json"
+            ? maskSecret(current.hostToken)
+            : `managed by ${mode}${current.secrets?.file ? ` (${current.secrets.file})` : ""}`
+        }`,
+      );
       console.log(`  Host Email: ${current.hostEmail ?? "(unset)"}`);
       console.log(`  Provider:   ${current.provider ?? "(unspecified)"}`);
       console.log(
-        `  Headers:    ${current.headers ? Object.keys(current.headers).join(", ") : "(none)"}`,
+        `  Secrets:    ${mode}${
+          current.secrets?.command ? ` (${current.secrets.command.join(" ")})` : ""
+        }`,
+      );
+      console.log(
+        `  Headers:    ${
+          current.headers
+            ? Object.keys(current.headers).join(", ")
+            : mode === "json"
+              ? "(none)"
+              : `(managed by ${mode})`
+        }`,
       );
       return;
     }
@@ -793,13 +815,190 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       headers: Object.keys(headers).length > 0 || replaceHeaders ? headers : undefined,
       replaceHeaders,
     });
+    const mode = saved.secrets?.mode ?? "json";
     console.log(`[prozen] Saved relay profile -> ${getRelayConfigPath()} (mode 0600)`);
     console.log(`  URL:        ${saved.relayUrl || "(unset)"}`);
-    console.log(`  Token:      ${generateToken ? saved.hostToken : maskSecret(saved.hostToken)}`);
+    console.log(
+      `  Token:      ${
+        generateToken && token
+          ? token
+          : mode === "json"
+            ? maskSecret(saved.hostToken)
+            : `managed by ${mode}`
+      }`,
+    );
     if (saved.hostEmail) console.log(`  Host Email: ${saved.hostEmail}`);
     if (saved.provider) console.log(`  Provider:   ${saved.provider}`);
+    if (mode !== "json") console.log(`  Secrets:    ${mode}`);
     if (saved.headers) console.log(`  Headers:    ${Object.keys(saved.headers).join(", ")}`);
     return;
+  }
+
+  if (action === "secrets") {
+    const sub = rest[0];
+    if (!sub || sub === "status") {
+      const current = readRelayConfig();
+      const mode = current?.secrets?.mode ?? "json";
+      const hasPlaintextInJson = Boolean(
+        current?.hostToken || (current?.headers && Object.keys(current.headers).length > 0),
+      );
+      console.log(`Relay secrets configuration (${getRelayConfigPath()}):`);
+      console.log(`  Mode:               ${mode}`);
+      if (current?.secrets?.file) {
+        console.log(`  Secrets file:       ${current.secrets.file}`);
+      }
+      if (current?.secrets?.ageIdentity) {
+        console.log(`  age identity:       ${current.secrets.ageIdentity}`);
+      }
+      if (current?.secrets?.ageRecipients && current.secrets.ageRecipients.length > 0) {
+        console.log(`  age recipients:     ${current.secrets.ageRecipients.join(", ")}`);
+      }
+      if (current?.secrets?.command && current.secrets.command.length > 0) {
+        console.log(`  Injector command:   ${current.secrets.command.join(" ")}`);
+      }
+      console.log(
+        `  Plaintext in JSON:  ${hasPlaintextInJson ? "yes (run 'prozen relay secrets migrate ...' to move out)" : "none"}`,
+      );
+      if (mode === "json" || mode === "env-file" || mode === "env") {
+        const eff = resolveEffectiveRelayConnection();
+        console.log(`  Resolved token:     ${maskSecret(eff.hostToken)}`);
+        console.log(
+          `  Resolved headers:   ${Object.keys(eff.headers).length > 0 ? Object.keys(eff.headers).join(", ") : "(none)"}`,
+        );
+      }
+      return;
+    }
+
+    if (sub === "init" || sub === "migrate") {
+      const targetRaw = rest[1]?.toLowerCase();
+      if (
+        !targetRaw ||
+        !["env-file", "dotenv", "age", "pass-cli", "exec", "env", "json"].includes(targetRaw)
+      ) {
+        throw new Error(
+          `Usage: prozen relay secrets ${sub} <env-file|age|pass-cli|exec|env|json> [options]`,
+        );
+      }
+      const targetMode = (targetRaw === "dotenv" ? "env-file" : targetRaw) as
+        | RelaySecretsMode
+        | "pass-cli";
+
+      let file: string | undefined;
+      const ageRecipients: string[] = [];
+      let ageIdentity: string | undefined;
+      let passphrase = false;
+      let command: string[] | undefined;
+      let passVault: string | undefined;
+      let passItem: string | undefined;
+      let yes = false;
+      let showSecrets = false;
+
+      const args = rest.slice(2);
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        const nextVal = (flag: string) => {
+          const v = args[++i];
+          if (!v) throw new Error(`Missing value for ${flag}`);
+          return v;
+        };
+        if (arg === "--file" || arg === "--env-file" || arg === "-o") file = nextVal(arg);
+        else if (arg === "--recipient" || arg === "-r" || arg === "--age-recipient") {
+          ageRecipients.push(nextVal(arg));
+        } else if (arg === "--identity" || arg === "-i" || arg === "--age-identity") {
+          ageIdentity = nextVal(arg);
+        } else if (arg === "--passphrase" || arg === "-p") passphrase = true;
+        else if (arg === "--cmd" || arg === "--command") {
+          command = nextVal(arg).split(/\s+/).filter(Boolean);
+        } else if (arg === "--vault") passVault = nextVal(arg);
+        else if (arg === "--item") passItem = nextVal(arg);
+        else if (arg === "--yes" || arg === "-y" || arg === "--scrub") yes = true;
+        else if (arg === "--show-secrets") showSecrets = true;
+        else if (arg === "-h" || arg === "--help") {
+          printHelp(["relay", "secrets"]);
+          return;
+        } else {
+          throw new Error(`Unknown option for "relay secrets ${sub}": ${arg}`);
+        }
+      }
+
+      const res = migrateRelaySecrets({
+        targetMode,
+        file,
+        ageRecipients,
+        ageIdentity,
+        passphrase,
+        command,
+        passVault,
+        passItem,
+        yes,
+      });
+
+      if (res.pendingConfirmation) {
+        console.log(
+          `[prozen-relay] Preparing migration to "${res.preset ?? res.mode}" — existing plaintext secrets were NOT scrubbed yet so you don't lose them.`,
+        );
+        if (res.templateWritten) {
+          console.log(`  Wrote secret reference template -> ${res.templateWritten}`);
+        }
+        console.log("\n1. Save these secrets in your password manager / vault:");
+        const printField = (name: string, envName: string, val: string) => {
+          const shown = showSecrets ? val : maskSecret(val);
+          console.log(`   • ${name} (${envName}): ${shown}`);
+        };
+        if (res.secrets.hostToken) {
+          printField("host_token", "PROZEN_RELAY_TOKEN", res.secrets.hostToken);
+        }
+        if (res.secrets.headers["CF-Access-Client-Id"]) {
+          printField("cf_client_id", "CF_ACCESS_CLIENT_ID", res.secrets.headers["CF-Access-Client-Id"]);
+        }
+        if (res.secrets.headers["CF-Access-Client-Secret"]) {
+          printField(
+            "cf_client_secret",
+            "CF_ACCESS_CLIENT_SECRET",
+            res.secrets.headers["CF-Access-Client-Secret"],
+          );
+        }
+        if (!showSecrets) {
+          console.log("   (Re-run with --show-secrets to print full unmasked values once for copying.)");
+        }
+        console.log("\n2. Once saved in your vault, re-run with --yes to scrub plaintext secrets from relay.json:");
+        const replayFlags = [
+          file ? `--file ${file}` : "",
+          passVault ? `--vault ${JSON.stringify(passVault)}` : "",
+          passItem ? `--item ${JSON.stringify(passItem)}` : "",
+          command ? `--cmd ${JSON.stringify(command.join(" "))}` : "",
+          "--yes",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        console.log(`   prozen relay secrets ${sub} ${targetRaw} ${replayFlags}`);
+        return;
+      }
+
+      console.log(`[prozen-relay] Configured relay secrets backend: ${res.preset ?? res.mode}`);
+      if (res.file) console.log(`  File:            ${res.file}`);
+      if (res.command) console.log(`  Injector cmd:    ${res.command.join(" ")}`);
+      if (res.scrubbedJson) console.log(`  Plaintext JSON:  scrubbed from ${getRelayConfigPath()}`);
+      if (res.removedOldPlaintextEnv) console.log(`  Old .env file:   removed`);
+      if (!res.hadExistingSecrets) {
+        console.log(
+          `\nReady for initial deploy! Next 'prozen relay deploy cloudflare' will use "${res.preset ?? res.mode}" without storing plaintext secrets in relay.json.`,
+        );
+      } else if (res.mode === "exec") {
+        console.log(
+          `\nVerify with: prozen relay status  (prozen will automatically run via '${res.command?.join(" ")}')`,
+        );
+      } else if (res.mode === "env") {
+        console.log(
+          `\nVerify with: pass-cli run --env-file <secrets.env> -- prozen relay status`,
+        );
+      } else {
+        console.log(`\nVerify with: prozen relay status`);
+      }
+      return;
+    }
+
+    throw new Error(`Unknown "relay secrets" action "${sub}" (expected: status, init, migrate)`);
   }
 
   if (action === "status") {
@@ -1005,6 +1204,11 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
     let skipBucket = false;
     let skipSecret = false;
     let port: number | undefined;
+    let secretsModeOpt: RelaySecretsMode | undefined;
+    let secretsFileOpt: string | undefined;
+    const ageRecipientsOpt: string[] = [];
+    let ageIdentityOpt: string | undefined;
+    let secretsCmdOpt: string[] | undefined;
 
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i]!;
@@ -1033,6 +1237,17 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       else if (arg === "--skip-bucket") skipBucket = true;
       else if (arg === "--skip-secret") skipSecret = true;
       else if (arg === "--port" || arg === "-p") port = Number(nextVal(arg));
+      else if (arg === "--secrets-mode") {
+        const raw = nextVal(arg).toLowerCase();
+        const mapped = raw === "dotenv" ? "env-file" : raw;
+        if (!["json", "env-file", "age", "exec", "env"].includes(mapped)) {
+          throw new Error(`Invalid --secrets-mode "${raw}" (expected: json, env-file, age, exec, env)`);
+        }
+        secretsModeOpt = mapped as RelaySecretsMode;
+      } else if (arg === "--secrets-file") secretsFileOpt = resolve(nextVal(arg));
+      else if (arg === "--age-recipient") ageRecipientsOpt.push(nextVal(arg));
+      else if (arg === "--age-identity") ageIdentityOpt = resolve(nextVal(arg));
+      else if (arg === "--secrets-cmd") secretsCmdOpt = nextVal(arg).split(/\s+/).filter(Boolean);
       else if (arg === "-h" || arg === "--help") {
         printHelp(provider ? ["relay", action, provider] : ["relay", action]);
         return;
@@ -1051,6 +1266,16 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
           `Unsupported deploy provider "${chosen}". Supported: cloudflare (or use 'prozen relay export docker --out-dir ./relay-docker' for self-hosted Docker/VPS).`,
         );
       }
+      const secretsOverride: RelaySecretsConfig | undefined = secretsModeOpt
+        ? {
+            mode: secretsModeOpt,
+            file: secretsFileOpt,
+            ageIdentity: ageIdentityOpt,
+            ageRecipients: ageRecipientsOpt.length > 0 ? ageRecipientsOpt : undefined,
+            command: secretsCmdOpt,
+          }
+        : undefined;
+
       const res = deployCloudflareRelay({
         workerName,
         bucketName,
@@ -1065,6 +1290,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
         oidcIssuer,
         oidcJwksUri,
         oidcAud,
+        secrets: secretsOverride,
         outDir,
         cliCmd,
         skipBucket,
@@ -1074,9 +1300,15 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
 
       console.log(`[prozen-relay] Deployed Cloudflare Worker "${res.workerName}" (R2 bucket: ${res.bucketName})`);
       if (res.relayUrl) console.log(`  Relay URL:    ${res.relayUrl}`);
-      console.log(
-        `  Host Token:   ${res.generatedNewToken ? `${res.hostToken} (newly generated & saved)` : `${maskSecret(res.hostToken)} (saved)`}`,
-      );
+      const tokenNote =
+        res.secretsMode === "exec" || res.secretsMode === "env"
+          ? res.generatedNewToken
+            ? `${res.hostToken} (newly generated — NOT written to relay.json; save as PROZEN_RELAY_TOKEN in your vault!)`
+            : `${maskSecret(res.hostToken)} (managed by ${res.secretsMode})`
+          : res.generatedNewToken
+            ? `${res.hostToken} (newly generated & saved via ${res.secretsMode})`
+            : `${maskSecret(res.hostToken)} (saved via ${res.secretsMode})`;
+      console.log(`  Host Token:   ${tokenNote}`);
       console.log(`  Saved config: ${getRelayConfigPath()}`);
       if (res.outDir) console.log(`  Bundle dir:   ${res.outDir}`);
       console.log(`\nNext: run 'prozen publish paper.qmd --with-tokens' (or '--editors a@b.edu' with Zero Trust Access).`);
@@ -1343,12 +1575,59 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
   }
 
   throw new Error(
-    `Unknown relay subcommand: "${action}" (expected: config, status, serve, deploy, reset, destroy, export)`,
+    `Unknown relay subcommand: "${action}" (expected: config, status, secrets, serve, deploy, reset, destroy, export)`,
   );
+}
+
+function needsRelaySecrets(rawArgv: string[]): boolean {
+  const first = rawArgv[0];
+  if (!first || rawArgv.includes("-h") || rawArgv.includes("--help")) return false;
+  if (["publish", "pull", "log", "revoke", "restore", "ls", "list"].includes(first)) {
+    return true;
+  }
+  if (first === "relay") {
+    const sub = rawArgv[1];
+    return Boolean(sub && ["status", "reset", "purge", "destroy", "deploy"].includes(sub));
+  }
+  return false;
+}
+
+function maybeReexecWithSecretInjector(rawArgv: string[]): boolean {
+  if (process.env.PROZEN_SECRETS_INJECTED === "1") return false;
+  if (process.env.PROZEN_RELAY_TOKEN) return false;
+  if (!needsRelaySecrets(rawArgv)) return false;
+
+  const saved = readRelayConfig();
+  if (saved?.secrets?.mode !== "exec" || !saved.secrets.command || saved.secrets.command.length === 0) {
+    return false;
+  }
+
+  const scriptArg = process.argv[1];
+  const isScriptRun =
+    typeof scriptArg === "string" &&
+    /\.(?:ts|tsx|js|mjs|cjs)$/i.test(scriptArg) &&
+    !scriptArg.startsWith("/$bunfs/") &&
+    scriptArg !== process.execPath;
+
+  const selfCmd = isScriptRun
+    ? [process.execPath, scriptArg, ...rawArgv]
+    : [process.execPath, ...rawArgv];
+
+  const proc = Bun.spawnSync([...saved.secrets.command, ...selfCmd], {
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+    env: { ...process.env, PROZEN_SECRETS_INJECTED: "1" },
+  });
+  process.exit(proc.exitCode);
+  return true;
 }
 
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
+  if (maybeReexecWithSecretInjector(rawArgv)) {
+    return;
+  }
   const first = rawArgv[0];
   if (first === "help") {
     printHelp(rawArgv.slice(1));

@@ -432,6 +432,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
           kind: "commands",
           items: [
             { name: "config", description: "View, update, or clear saved profile (~/.config/prozen/relay.json)" },
+            { name: "secrets", description: "Configure or migrate secrets (.env, age encryption, pass-cli/op run, env)" },
             { name: "status", description: "Check relay health, configured URL, token, and auth headers" },
             { name: "serve", description: "Self-host a persistent Prozen relay (local disk or S3 + OIDC/Access)" },
             { name: "deploy", description: "Deploy Worker + SQLite Durable Objects + R2 bucket to Cloudflare" },
@@ -477,6 +478,56 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
         "prozen relay config",
         "prozen relay config --url https://prozen.yourdomain.com --generate-token --host-email you@uni.edu",
         "prozen relay config --clear",
+      ],
+    },
+
+    "relay secrets": {
+      title: "prozen relay secrets",
+      summary: "Configure or migrate relay secrets to .env, age-encrypted files, Proton Pass (pass-cli), or env vars",
+      usage: [
+        "prozen relay secrets [status]",
+        "prozen relay secrets <init|migrate> <env-file|age|pass-cli|exec|env|json> [options]",
+      ],
+      notes: [
+        "Works both before initial deploy ('init') and after deploy ('migrate') to scrub plaintext secrets from relay.json.",
+        "In 'exec' / 'pass-cli' mode, prozen automatically wraps relay commands with your injector (e.g. pass-cli run --env-file ... --).",
+      ],
+      sections: [
+        {
+          title: "Backends",
+          kind: "commands",
+          items: [
+            { name: "env-file", description: "Store secrets in ~/.config/prozen/.env (mode 0600), keeping relay.json secret-free" },
+            { name: "age", description: "Encrypt secrets with age into ~/.config/prozen/secrets.env.age (decrypted in memory only)" },
+            { name: "pass-cli", description: "Generate pass:// secrets.env template & auto-inject via Proton Pass 'pass-cli run'" },
+            { name: "exec", description: "Auto-inject via any password-manager CLI wrapper (e.g. 'op run --env-file ... --')" },
+            { name: "env", description: "Never store secrets on disk; read purely from environment variables" },
+            { name: "json", description: "Store secrets inside ~/.config/prozen/relay.json (mode 0600, default)" },
+          ],
+        },
+        {
+          title: "Options",
+          kind: "options",
+          items: [
+            { flags: "--file, --env-file", arg: "<path>", description: "Custom path for .env, secrets.env.age, or pass:// template" },
+            { flags: "-r, --recipient", arg: "<key|file>", description: "age public key (age1...) or recipients file (repeatable)" },
+            { flags: "-i, --identity", arg: "<keyfile>", description: "age private key identity file used for decryption (-i)" },
+            { flags: "-p, --passphrase", description: "Encrypt/decrypt age file with an interactive passphrase" },
+            { flags: "--vault", arg: "<name>", description: "Proton Pass vault name for pass-cli template (default: Personal)" },
+            { flags: "--item", arg: "<name>", description: "Proton Pass item name for pass-cli template (default: Prozen Relay)" },
+            { flags: "--cmd, --command", arg: "<cmd>", description: "Custom wrapper command prefix for 'exec' mode" },
+            { flags: "--show-secrets", description: "Print unmasked current secret values once while migrating to external vault" },
+            { flags: "-y, --yes", description: "Confirm scrubbing plaintext secrets from relay.json after saving to vault" },
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay secrets status",
+        "prozen relay secrets migrate env-file",
+        "prozen relay secrets migrate age -r age1... -i ~/.config/age/keys.txt",
+        "prozen relay secrets migrate pass-cli --vault Personal --item \"Prozen Relay\"",
+        "prozen relay secrets migrate exec --cmd \"op run --env-file ~/.config/prozen/secrets.env --\" --yes",
       ],
     },
 
@@ -595,6 +646,11 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
           title: "Advanced",
           kind: "options",
           items: [
+            { flags: "--secrets-mode", arg: "<mode>", description: "Secret storage backend: json, env-file, age, exec, or env" },
+            { flags: "--secrets-file", arg: "<path>", description: "Custom path for .env or secrets.env.age" },
+            { flags: "--age-recipient", arg: "<key|file>", description: "age recipient public key/file when --secrets-mode age" },
+            { flags: "--age-identity", arg: "<keyfile>", description: "age identity keyfile when --secrets-mode age" },
+            { flags: "--secrets-cmd", arg: "<cmd>", description: "Injector command prefix when --secrets-mode exec" },
             { flags: "--skip-bucket", description: "Skip creating the R2 bucket (use on upgrades)" },
             { flags: "--skip-secret", description: "Skip uploading PROZEN_HOST_SECRET (use on upgrades)" },
             { flags: "--cli", arg: "<cmd>", description: "Override Cloudflare CLI command (e.g. 'wrangler' or 'cf')" },
