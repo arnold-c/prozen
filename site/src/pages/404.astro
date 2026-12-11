@@ -2,13 +2,20 @@
 import Layout from "../layouts/Layout.astro";
 ---
 
-<Layout title="Page not found — Prozen">
-  <section class="section">
-    <div class="container">
-      <span class="eyebrow">404</span>
-      <h1>Page not found</h1>
-      <p class="lead">That walkthrough page doesn't exist.</p>
-      <a class="btn btn-primary" href="/">Back to Prozen overview</a>
+<Layout title="404 · Page Not Found — Prozen">
+  <section class="band" style="border-bottom: 0;">
+    <div class="wrap">
+      <div class="folio-grid">
+        <aside class="folio-rail">
+          <span class="folio-num">404</span>
+          <span class="folio-label">Missing Folio</span>
+        </aside>
+        <div>
+          <h1 class="page-title">That page isn't in this edition.</h1>
+          <p class="dek">The requested walkthrough route does not exist.</p>
+          <a class="btn btn-primary" href="/">Return to overview →</a>
+        </div>
+      </div>
     </div>
   </section>
 </Layout>

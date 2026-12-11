@@ -5,15 +5,15 @@ interface Props {
   code: string;
 }
 
-const { id, label = "Terminal", code } = Astro.props;
+const { id, label = "Shell", code } = Astro.props;
 ---
 
-<div class="code-block">
-  <div class="code-block-header">
+<div class="cmd-strip">
+  <div class="cmd-head">
     <span>{label}</span>
-    <button type="button" class="copy-btn" data-copy-target={id}>Copy</button>
+    <button type="button" class="copy-trigger" data-copy-target={id}>Copy</button>
   </div>
-  <div class="code-block-body">
+  <div class="cmd-body">
     <pre><code id={id}>{code}</code></pre>
   </div>
 </div>

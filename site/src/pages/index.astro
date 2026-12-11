@@ -9,240 +9,384 @@ const winInstallCmd =
   "irm https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.ps1 | iex";
 ---
 
-<Layout title="Prozen — Keystroke-level live prose preview for Quarto">
-  <section class="hero">
-    <div class="container">
-      <span class="eyebrow">Quarto HTML · ~10–30 ms live prose · Zero code re-execution</span>
-      <h1>Edit Quarto prose at keystroke speed without re-running your code.</h1>
-      <p class="lead">
-        Prozen renders your Quarto document once, freezes every Julia, R, Python, and Observable
-        output in place, and lets you edit prose directly in the browser or your editor—with live
-        KaTeX math, citations, cross-references, and air-gapped remote collaboration.
-      </p>
+<Layout title="Prozen — Living Prose, Frozen Computation for Quarto">
+  <!-- HERO FOLIO -->
+  <section class="band-hero">
+    <div class="wrap">
+      <div class="folio-grid">
+        <aside class="folio-rail">
+          <span class="folio-num">§ 00</span>
+          <span class="folio-label">Live Quarto Proof</span>
+          <p style="margin: 0;">
+            Keystroke-level prose editing for Quarto HTML documents, without re-executing a single
+            code cell.
+          </p>
+          <ul class="folio-meta">
+            <li><span>Morph latency</span><span>10–30 ms</span></li>
+            <li><span>Runtime deps</span><span>Quarto only</span></li>
+            <li><span>Engines</span><span>R · Py · Jl · OJS</span></li>
+            <li><span>License</span><span>MIT</span></li>
+          </ul>
+        </aside>
 
-      <div class="hero-actions">
-        <a class="btn btn-primary" href="/install/">Install standalone binary</a>
-        <a class="btn btn-secondary" href="#walkthrough">See how it works</a>
-        <a class="btn btn-secondary" href="/relay/">Remote collaboration guide</a>
-      </div>
+        <div>
+          <h1 class="display-title">
+            Edit Quarto prose at keystroke speed. Leave your computations <em>frozen.</em>
+          </h1>
+          <p class="dek">
+            Prozen runs <code>quarto render</code> once, locks every figure, widget, table, and
+            computed inline value in the DOM, and lets you revise prose directly in the browser or
+            your editor—with live KaTeX math, citations, cross-references, and air-gapped remote
+            collaboration.
+          </p>
 
-      <div class="code-block" style="margin-bottom: 2.25rem; max-width: 760px;">
-        <div class="code-block-header">
-          <div class="install-tabs" role="tablist" aria-label="Install platform">
-            <button
-              type="button"
-              class="tab-btn active"
-              data-tab-group="hero-install"
-              data-tab-id="hero-install-unix"
-            >
-              macOS &amp; Linux
-            </button>
-            <button
-              type="button"
-              class="tab-btn"
-              data-tab-group="hero-install"
-              data-tab-id="hero-install-win"
-            >
-              Windows (PowerShell)
-            </button>
+          <div class="action-row">
+            <a class="btn btn-primary" href="/install/">Install standalone binary →</a>
+            <a class="btn btn-ghost" href="#local">Read the walkthrough</a>
+            <a class="btn btn-ghost" href="/relay/">Remote collaboration</a>
           </div>
-          <button
-            type="button"
-            class="copy-btn"
-            data-copy-group="hero-install"
-            data-copy-target="hero-install-unix"
-          >
-            Copy
-          </button>
+
+          <div class="cmd-strip" style="margin-bottom: 2.75rem;">
+            <div class="cmd-head">
+              <div class="cmd-tabs" role="tablist" aria-label="Install platform">
+                <button
+                  type="button"
+                  class="cmd-tab active"
+                  data-tab-group="hero-install"
+                  data-tab-id="hero-install-unix"
+                >
+                  macOS &amp; Linux
+                </button>
+                <button
+                  type="button"
+                  class="cmd-tab"
+                  data-tab-group="hero-install"
+                  data-tab-id="hero-install-win"
+                >
+                  Windows (PowerShell)
+                </button>
+              </div>
+              <button
+                type="button"
+                class="copy-trigger"
+                data-copy-group="hero-install"
+                data-copy-target="hero-install-unix"
+              >
+                Copy
+              </button>
+            </div>
+            <div class="cmd-body">
+              <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-unix"><span class="cmd-prompt">$</span><code id="hero-install-unix">{unixInstallCmd}</code></pre>
+              <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-win" hidden><span class="cmd-prompt">&gt;</span><code id="hero-install-win">{winInstallCmd}</code></pre>
+            </div>
+          </div>
+
+          <VideoShowcase
+            name="hero-demo"
+            plate="PLATE I"
+            label="prozen paper.qmd"
+            title="Keystroke prose updates beside live frozen plots"
+            caption="Prose, KaTeX equations, and @citations morph in ~10–30 ms while a zoomed interactive chart remains untouched in the DOM."
+            duration="0:20 loop"
+            autoplayLoop={true}
+            storyboard={[
+              "Open a rendered Quarto manuscript containing a zoomed interactive chart, KaTeX math, and citations.",
+              "Click a paragraph in the browser (or type in Neovim / Positron) to edit prose and equations.",
+              "Show the synced preview caret and instant DOM morph while the chart never flashes or resets.",
+            ]}
+          />
         </div>
-        <div class="code-block-body">
-          <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-unix"><code id="hero-install-unix">{unixInstallCmd}</code></pre>
-          <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-win" hidden><code id="hero-install-win">{winInstallCmd}</code></pre>
-        </div>
-      </div>
-
-      <VideoShowcase
-        name="hero-demo"
-        label="prozen paper.qmd"
-        title="Hero Loop: Keystroke Prose Editing Next to Live Frozen Plots"
-        caption="Show the instant feel of Prozen in 15–20 seconds—live prose, math, and citations morphing on every keystroke while interactive figures keep their state."
-        duration="0:20 loop"
-        autoplayLoop={true}
-        storyboard={[
-          "Open a rendered Quarto manuscript containing an interactive plot (zoomed in) + citations + KaTeX equations.",
-          "Click a paragraph in the browser (or type in Neovim / Positron) to edit prose, math, and @citations.",
-          "Highlight the 10–30 ms DOM morphing and synced preview caret while the zoomed-in plot never flashes or re-executes.",
-        ]}
-      />
-    </div>
-  </section>
-
-  <section id="walkthrough" class="section section-bordered">
-    <div class="container">
-      <span class="eyebrow">Architecture</span>
-      <h2>Two passes: Quarto renders once, Prozen morphs every keystroke</h2>
-      <p class="lead">
-        Instead of re-running Knitr, Jupyter, or Julia every time you fix a typo, Prozen separates
-        computation from prose editing.
-      </p>
-
-      <div class="grid-2">
-        <article class="card">
-          <span class="step-badge">Pass 1 · Initial Render &amp; Cache</span>
-          <h3>Full Quarto fidelity, captured once</h3>
-          <p>
-            <code>prozen paper.qmd</code> expands <code>{`{{< include >}}`}</code> files, wraps prose
-            regions and inline code expressions with lightweight markers via a bundled Lua filter,
-            runs <code>quarto render</code> once, and caches the rendered HTML + <code>_files/</code>{" "}
-            on disk for instant relaunch.
-          </p>
-        </article>
-        <article class="card">
-          <span class="step-badge">Pass 2+ · Live CRDT + DOM Morph</span>
-          <h3>10–30 ms prose updates, untouched figures</h3>
-          <p>
-            A shared Yjs CRDT server syncs edits between the browser and external editors. Prozen
-            re-renders only the edited Markdown with KaTeX, citations, and cross-refs, then patches
-            the page with Idiomorph—never detaching or resetting live charts, tables, or OJS cells.
-          </p>
-        </article>
       </div>
     </div>
   </section>
 
-  <section class="section section-bordered">
-    <div class="container">
-      <div class="walkthrough-split">
+  <!-- DARK CARBON SCHEMATIC BAND -->
+  <section class="band band-carbon">
+    <div class="wrap">
+      <div class="folio-grid">
+        <aside class="folio-rail">
+          <span class="folio-num">§ 01</span>
+          <span class="folio-label">Architecture</span>
+          <p style="margin: 0;">
+            Separating slow computation from fast writing via Pass 1 + hydrated CRDT DOM morphing.
+          </p>
+        </aside>
+
         <div>
-          <span class="eyebrow">Walkthrough 1 · Local Workflow</span>
-          <h2>Edit inline in the browser or from your favorite editor</h2>
-          <p class="muted">
-            Start a preview from any directory with a single binary—no Bun or Node.js required.
+          <h2 class="section-title" style="color: #fff;">
+            Two passes: render computation <em>once</em>, morph prose on every keystroke.
+          </h2>
+          <p class="dek">
+            Quarto excels at reproducible computation, not sub-second prose feedback. Prozen keeps
+            100% of Quarto's output intact and surgically hydrates only the text around it.
           </p>
 
-          <ul class="walkthrough-list">
+          <div class="schematic">
+            <div class="schematic-pane">
+              <div class="schematic-kicker">
+                <span class="roman">Pass I</span>
+                <span>Initial Render &amp; Disk Cache</span>
+              </div>
+              <h3>Capture complete Quarto output</h3>
+              <p>
+                Expands <code>{`{{< include >}}`}</code> trees into a shadow document, marks prose
+                and executable outputs with a bundled Lua filter, runs <code>quarto render</code>{" "}
+                once, and persists the Pass-1 cache for instant relaunch.
+              </p>
+              <div class="doc-anatomy" aria-label="Document region anatomy">
+                <div class="anatomy-block anatomy-prose">
+                  <span>## Discussion · paragraph &amp; $E = mc^2$</span>
+                  <span class="anatomy-tag">Hydrated prose</span>
+                </div>
+                <div class="anatomy-block anatomy-frozen">
+                  <span>{`{julia} / {r} / {python} · fig-model`}</span>
+                  <span class="anatomy-tag">Frozen DOM node</span>
+                </div>
+                <div class="anatomy-block anatomy-prose">
+                  <span>As shown in @fig-model, the residual…</span>
+                  <span class="anatomy-tag">Hydrated prose</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="schematic-pane">
+              <div class="schematic-kicker">
+                <span class="roman">Pass II+</span>
+                <span>Live Yjs CRDT + Idiomorph</span>
+              </div>
+              <h3>Patch prose in 10–30 milliseconds</h3>
+              <p>
+                A local Yjs CRDT server synchronizes edits between the browser and your external
+                editor. Markdown, KaTeX, citations, and cross-references re-render locally and
+                Idiomorph patches only changed text nodes—never detaching live plots or OJS cells.
+              </p>
+              <div class="doc-anatomy" aria-label="Live editing sync loop">
+                <div class="anatomy-block anatomy-prose">
+                  <span>Browser CM6 ⇄ Yjs CRDT ⇄ Neovim / Positron</span>
+                  <span class="anatomy-tag">~5–15 ms morph</span>
+                </div>
+                <div class="anatomy-block anatomy-frozen">
+                  <span>Interactive Plotly / OJS / HTMLWidgets</span>
+                  <span class="anatomy-tag">0 re-executions</span>
+                </div>
+                <div class="anatomy-block anatomy-prose">
+                  <span>Changed a code cell? Click Re-sync / Render</span>
+                  <span class="anatomy-tag">On-demand</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- WALKTHROUGH 1: LOCAL EDITING -->
+  <section id="local" class="band">
+    <div class="wrap">
+      <div class="folio-grid">
+        <aside class="folio-rail">
+          <span class="folio-num">§ 02</span>
+          <span class="folio-label">Local Workflow</span>
+          <p style="margin: 0;">
+            Click any rendered paragraph in the browser, or stay in Neovim, Positron, VS Code, or
+            Zed.
+          </p>
+        </aside>
+
+        <div>
+          <h2 class="section-title">
+            Write directly in the proof, or live-sync from your editor.
+          </h2>
+          <p class="dek">
+            Launch a single native binary from any manuscript folder. Changes persist straight back
+            to your <code>.qmd</code> files on disk.
+          </p>
+
+          <ul class="notes-list">
             <li>
-              <strong>Click-to-edit prose blocks:</strong> Switch per-user between Horizontal Split
-              (Markdown above preview), Vertical Split (side-by-side), or MD-only with a live
-              preview cursor synced to your caret.
+              <strong>Inline Split Views</strong>
+              <span>
+                Click any prose block in the rendered page to open an inline CodeMirror editor.
+                Switch per user between Horizontal Split, Vertical Split, or Markdown-only—complete
+                with a live preview caret tracked through math, citations, and formatting.
+              </span>
             </li>
             <li>
-              <strong>Native editor sync:</strong> Built-in plugins for <strong>Neovim</strong> and{" "}
-              <strong>Positron / VS Code</strong> provide live bidirectional CRDT editing and scroll
-              sync; <strong>Zed</strong> and any other editor work out of the box via file watch.
+              <strong>Editor Bridges</strong>
+              <span>
+                Native plugins for <strong>Neovim</strong> (pure Lua <code>vim.uv</code>) and{" "}
+                <strong>Positron / VS Code</strong> sync keystrokes and scroll position
+                bidirectionally over WebSockets. <strong>Zed</strong> and any other editor work out
+                of the box via atomic-save file watching.
+              </span>
             </li>
             <li>
-              <strong>On-demand re-execution:</strong> When you actually edit a code chunk, press{" "}
-              <em>Re-sync</em> or <em>Full Render</em> to run Quarto on your terms.
+              <strong>On-Demand Render</strong>
+              <span>
+                Prose edits never trigger code execution. When you do modify a code chunk, run{" "}
+                <em>Re-sync</em> or <em>Full Render</em> from the status pill or your editor.
+              </span>
             </li>
           </ul>
 
-          <CopyCommand
-            id="cmd-local-start"
-            label="Start local preview"
-            code={`prozen paper.qmd --open\n\n# Force a fresh Pass-1 render or run a custom render command:\nprozen paper.qmd --render\nprozen paper.qmd --full-render --render-cmd "quarto render"`}
+          <div style="margin-bottom: 2.5rem;">
+            <CopyCommand
+              id="cmd-local-start"
+              label="Local preview commands"
+              code={`prozen paper.qmd --open\n\n# Force a fresh Pass-1 render or invoke a custom build command:\nprozen paper.qmd --render\nprozen paper.qmd --full-render --render-cmd "quarto render"`}
+            />
+          </div>
+
+          <VideoShowcase
+            name="local-editing"
+            plate="PLATE II"
+            label="Local Editing & Editor Sync"
+            title="Inline split orientation, synced preview caret, and Neovim / Positron bridge"
+            caption="Launching from Pass-1 cache, toggling horizontal/vertical splits inline, editing from an external editor with scroll sync, and refreshing code outputs on demand."
+            duration="~1:00"
+            storyboard={[
+              "Run `prozen paper.qmd --open` to launch instantaneously from the persistent Pass-1 cache.",
+              "Click a paragraph in the browser, switch Horizontal ↔ Vertical split, and show the synced preview cursor.",
+              "Edit the same .qmd in Neovim or Positron to demonstrate bidirectional CRDT + scroll synchronization.",
+              "Update a code chunk and trigger Full Render to refresh computed figures on demand.",
+            ]}
           />
         </div>
-
-        <VideoShowcase
-          name="local-editing"
-          label="Walkthrough 1 · Local & Editor Sync"
-          title="Inline Browser Split + Bidirectional Editor Sync"
-          caption="Walk through launching prozen, toggling split views, editing from Neovim or Positron with scroll sync, and triggering a full render only when code changes."
-          duration="~1:00"
-          storyboard={[
-            "Run `prozen paper.qmd --open` and show instant launch from Pass-1 cache.",
-            "Click a paragraph in the browser, toggle Horizontal ↔ Vertical split, and show the live preview cursor.",
-            "Edit the same .qmd in Neovim / Positron and watch changes + scroll position sync bidirectionally.",
-            "Modify a code chunk and click Full Render to refresh outputs on demand.",
-          ]}
-        />
       </div>
     </div>
   </section>
 
-  <section class="section section-bordered">
-    <div class="container">
-      <div class="walkthrough-split">
+  <!-- WALKTHROUGH 2: REMOTE COLLABORATION -->
+  <section id="collab" class="band">
+    <div class="wrap">
+      <div class="folio-grid">
+        <aside class="folio-rail">
+          <span class="folio-num">§ 03</span>
+          <span class="folio-label">Remote Relay</span>
+          <p style="margin: 0;">
+            Air-gapped co-authoring over HTTPS—no VPN, no filesystem exposure, and no remote code
+            execution.
+          </p>
+        </aside>
+
         <div>
-          <span class="eyebrow">Walkthrough 2 · Air-Gapped Collaboration</span>
-          <h2>Share live drafts with co-authors—without exposing code or Quarto</h2>
-          <p class="muted">
-            Publish a rendered manuscript to your own Cloudflare Workers or self-hosted relay.
-            Co-authors open a normal browser link to edit prose, leave anchored comments, and
-            compare branches—with zero access to your machine or compute engines.
+          <h2 class="section-title">
+            Share live manuscripts with co-authors—without handing them Quarto.
+          </h2>
+          <p class="dek">
+            Publish your rendered paper to a relay you control (Cloudflare Workers free tier or your
+            own server). Collaborators edit prose, leave anchored margin comments, and branch drafts
+            in a standard browser.
           </p>
 
-          <ul class="walkthrough-list">
+          <ul class="notes-list">
             <li>
-              <strong>Fine-grained roles:</strong> Assign <code>--editors</code>,{" "}
-              <code>--commenters</code>, <code>--viewers</code>, and per-user <code>--grant</code>{" "}
-              rules for branch scope, history visibility, and comment moderation.
+              <strong>Scoped Privileges</strong>
+              <span>
+                Assign <code>--editors</code>, <code>--commenters</code>, <code>--viewers</code>,
+                and per-email <code>--grant</code> rules governing branch visibility, revision
+                history, and comment moderation—adjustable live via <code>prozen access</code>.
+              </span>
             </li>
             <li>
-              <strong>Tree history &amp; branches:</strong> Co-authors can inspect diffs, roll back
-              non-destructively, or draft alternative phrasing on a branch without blocking{" "}
-              <code>main</code>.
+              <strong>History &amp; Branches</strong>
+              <span>
+                Every session stores a tree of prose revisions. Co-authors can inspect diffs,
+                restore earlier states non-destructively, or propose rewrites on a branch while you
+                keep refining figures locally.
+              </span>
             </li>
             <li>
-              <strong>Clean local merge:</strong> Pull verified prose-only edits back into your{" "}
-              <code>.qmd</code> files with 3-way merge (<code>--dry-run</code>, <code>--git</code>,
-              or <code>--jj</code>).
+              <strong>Verified Prose Pull</strong>
+              <span>
+                <code>prozen pull</code> verifies that remote edits touched prose only (rejecting
+                any tampered code cells or frontmatter) and 3-way merges cleanly into{" "}
+                <code>git</code> or <code>jj</code>.
+              </span>
             </li>
           </ul>
 
-          <CopyCommand
-            id="cmd-collab-flow"
-            label="Publish → Collaborate → Pull"
-            code={`prozen publish paper.qmd \\\n  --editors alice@uni.edu \\\n  --commenters reviewer@uni.edu \\\n  --expires 7d\n\n# Later, review prose diffs and merge cleanly back locally:\nprozen pull paper.qmd --dry-run\nprozen pull paper.qmd --git`}
+          <div style="margin-bottom: 2.5rem;">
+            <CopyCommand
+              id="cmd-collab-flow"
+              label="Publish → Collaborate → Pull"
+              code={`prozen publish paper.qmd \\\n  --editors alice@uni.edu \\\n  --commenters reviewer@uni.edu \\\n  --expires 7d\n\n# Refresh local plots while keeping collaborator prose & comments:\nprozen publish paper.qmd --update --render -m "Updated model figures"\n\n# Preview diffs and pull verified prose-only edits locally:\nprozen pull paper.qmd --dry-run\nprozen pull paper.qmd --jj     # or --git`}
+            />
+          </div>
+
+          <VideoShowcase
+            name="remote-collab"
+            plate="PLATE III"
+            label="Air-Gapped Collaboration"
+            title="Publish, annotate & branch in browser, then pull prose-only diffs locally"
+            caption="End-to-end remote review loop with zero Quarto setup for co-authors and verified 3-way prose merge back into the host repository."
+            duration="~1:15"
+            storyboard={[
+              "Run `prozen publish paper.qmd --editors ... --commenters ...` from the manuscript directory.",
+              "Open the session in a browser as a collaborator: edit prose, add an anchored margin comment, and inspect history.",
+              "Run `prozen publish paper.qmd --update --render` locally to refresh figures without overwriting collaborator text.",
+              "Run `prozen pull paper.qmd --dry-run` and merge verified prose diffs cleanly back into git / jj.",
+            ]}
           />
         </div>
-
-        <VideoShowcase
-          name="remote-collab"
-          label="Walkthrough 2 · Remote Collaboration"
-          title="Publish → Browser Collaboration → Clean Local Pull"
-          caption="Show how co-authors edit prose and resolve comments in a browser with zero Quarto setup, followed by a verified prose-only pull back to git/jj."
-          duration="~1:15"
-          storyboard={[
-            "Run `prozen publish paper.qmd --editors ... --commenters ...` from the terminal.",
-            "Open the published URL as a collaborator: edit prose, add an anchored comment, and view revision history.",
-            "Update local figures with `prozen publish paper.qmd --update --render` while preserving collaborator prose.",
-            "Run `prozen pull paper.qmd --dry-run` and merge verified prose edits cleanly back into the local repo.",
-          ]}
-        />
       </div>
     </div>
   </section>
 
-  <section class="section section-bordered">
-    <div class="container">
-      <span class="eyebrow">Built for real manuscripts</span>
-      <h2>Designed around how scientific and technical writing actually happens</h2>
+  <!-- SWISS LEDGER CAPABILITIES INDEX -->
+  <section class="band" style="border-bottom: 0;">
+    <div class="wrap">
+      <div class="folio-grid">
+        <aside class="folio-rail">
+          <span class="folio-num">§ 04</span>
+          <span class="folio-label">Specifications</span>
+          <p style="margin: 0;">
+            Built for long-form papers, books, and analytical reports.
+          </p>
+        </aside>
 
-      <div class="grid-3" style="margin-top: 1.5rem;">
-        <article class="card">
-          <h3>Standalone single binary</h3>
-          <p>
-            Compiled native binaries for macOS, Linux, and Windows. End users only need Quarto on{" "}
-            <code>PATH</code>—no Bun, Node.js, or package manager setup.
-          </p>
-        </article>
-        <article class="card">
-          <h3>100% Quarto fidelity</h3>
-          <p>
-            Preserves your theme, KaTeX math, BibTeX citations, <code>@fig-</code>/<code>@tbl-</code>{" "}
-            cross-references, footnotes, <code>{`{{< include >}}`}</code> trees, and live OJS/knitr
-            inline expressions.
-          </p>
-        </article>
-        <article class="card">
-          <h3>No cloud lock-in</h3>
-          <p>
-            Deploy the remote relay on Cloudflare Workers ($0 free tier + Zero Trust Access) or
-            self-host anywhere via <code>prozen relay serve</code> or Docker + Caddy + S3.
-          </p>
-        </article>
+        <div>
+          <h2 class="section-title">Built for real scientific manuscripts.</h2>
+
+          <div class="ledger">
+            <div class="ledger-row">
+              <span class="ledger-idx">01</span>
+              <span class="ledger-term">Zero-dependency binary</span>
+              <span class="ledger-desc">
+                Single compiled executable for macOS, Linux, and Windows. Client bundle, KaTeX
+                fonts, Lua filter, and relay Worker are embedded—no Bun or Node.js required.
+              </span>
+            </div>
+            <div class="ledger-row">
+              <span class="ledger-idx">02</span>
+              <span class="ledger-term">Complete Quarto fidelity</span>
+              <span class="ledger-desc">
+                Preserves your Quarto HTML theme, BibTeX <code>@citations</code>,{" "}
+                <code>@fig-</code>/<code>@tbl-</code> cross-references, footnotes,{" "}
+                <code>{`{{< include >}}`}</code> trees, KaTeX math, and live knitr/OJS inline
+                expressions.
+              </span>
+            </div>
+            <div class="ledger-row">
+              <span class="ledger-idx">03</span>
+              <span class="ledger-term">Sovereign collaboration</span>
+              <span class="ledger-desc">
+                Deploy the relay once to Cloudflare Workers + R2 + Zero Trust Access ($0 free tier)
+                or self-host anywhere with <code>prozen relay serve</code> or Docker + Caddy + S3.
+              </span>
+            </div>
+            <div class="ledger-row">
+              <span class="ledger-idx">04</span>
+              <span class="ledger-term">Prose-only security guard</span>
+              <span class="ledger-desc">
+                Remote relays never receive compute credentials or run Quarto; local{" "}
+                <code>prozen pull</code> cryptographically verifies that code chunks, frontmatter,
+                and shortcodes remain untouched.
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </section>
