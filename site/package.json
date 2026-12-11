@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "astro dev",
-    "build": "astro build",
+    "sync:client": "bun run scripts/sync-prozen-client.ts",
+    "dev": "bun run sync:client && astro dev",
+    "build": "bun run sync:client && astro build",
     "preview": "astro preview",
-    "cf:dev": "astro build && wrangler dev",
-    "deploy": "astro build && wrangler deploy"
+    "cf:dev": "bun run build && wrangler dev",
+    "deploy": "bun run build && wrangler deploy"
   },
   "dependencies": {
     "astro": "^5.7.0"

@@ -1,0 +1,538 @@
+---
+import {
+  DEMO_CELL_ID,
+  DEMO_FILE,
+  DEMO_MANIFEST,
+  DEMO_QMD,
+  DEMO_REGION_ID,
+} from "../data/demo-fixture.generated";
+
+const sandboxConfigJson = JSON.stringify({
+  manifest: DEMO_MANIFEST,
+  files: { [DEMO_FILE]: DEMO_QMD },
+  statusLabel: "Live Sandbox",
+});
+
+// Construct exact Pass-1 marker comments so ProzenClient hydrates the region & preserves the live widget cell
+const regionHtml = [
+  `<!-- prozen:region-start file="${DEMO_FILE}" region="${DEMO_REGION_ID}" -->`,
+  `<p>Loading sandbox…</p>`,
+  `<!-- prozen:cell-start id="${DEMO_CELL_ID}" -->`,
+  `<div class="cell" id="fig-kde">
+    <div class="kde-widget" data-testid="kde-widget">
+      <div class="kde-header">
+        <div class="kde-controls">
+          <label class="kde-slider-label" for="kde-bw">
+            <span>Bandwidth <em>h</em></span>
+            <input id="kde-bw" type="range" min="0.12" max="0.90" step="0.02" value="0.42" />
+            <output id="kde-bw-val" for="kde-bw">0.42</output>
+          </label>
+          <label class="kde-check-label">
+            <input id="kde-rug" type="checkbox" checked />
+            <span>Show sample rug</span>
+          </label>
+        </div>
+        <span class="kde-frozen-tag" title="Mounted inside a frozen Prozen cell wrapper — never detached during prose edits">
+          Frozen cell · <span id="kde-peaks">2 modes</span>
+        </span>
+      </div>
+      <div class="kde-canvas-wrap">
+        <svg id="kde-svg" viewBox="0 0 640 240" role="img" aria-label="Interactive Gaussian kernel density plot"></svg>
+        <div id="kde-tooltip" class="kde-tooltip" hidden></div>
+      </div>
+      <p class="kde-caption"><strong>Figure 1.</strong> Interactive Gaussian kernel density estimate for a bimodal sample (<em>n</em> = 36). Move the slider, then edit the prose above or below—this widget stays mounted in place.</p>
+    </div>
+  </div>`,
+  `<!-- prozen:cell-end id="${DEMO_CELL_ID}" -->`,
+  `<!-- prozen:region-end file="${DEMO_FILE}" region="${DEMO_REGION_ID}" -->`,
+].join("\n");
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Prozen Live Sandbox — demo.qmd</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/__prozen/katex/katex.min.css" />
+    <link rel="stylesheet" href="/__prozen/client.css" />
+    <style>
+      :root {
+        --doc-bg: #ffffff;
+        --doc-text: #1b1d20;
+        --doc-muted: #5a6069;
+        --doc-border: #e3e5e8;
+        --doc-surface: #f7f8fa;
+        --doc-accent: #c43c28;
+        --doc-blue: #275882;
+        --doc-font: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        --doc-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: var(--doc-bg);
+        color: var(--doc-text);
+        font-family: var(--doc-font);
+        font-size: 16px;
+        line-height: 1.68;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      main.quarto-content {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 2.25rem clamp(1.25rem, 4vw, 2.5rem) 6.5rem;
+      }
+
+      .quarto-title-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.5rem;
+        padding-bottom: 1.25rem;
+        margin-bottom: 1.75rem;
+        border-bottom: 1px solid var(--doc-border);
+        font-size: 0.84rem;
+        color: var(--doc-muted);
+      }
+
+      .quarto-title-meta span strong {
+        display: block;
+        font-size: 0.7rem;
+        font-family: var(--doc-mono);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--doc-muted);
+        margin-bottom: 0.15rem;
+      }
+
+      h1,
+      h2,
+      h3 {
+        font-weight: 700;
+        letter-spacing: -0.025em;
+        line-height: 1.22;
+        color: var(--doc-text);
+      }
+
+      h1 {
+        font-size: 1.9rem;
+        margin: 0 0 1rem;
+      }
+
+      h2 {
+        font-size: 1.38rem;
+        margin: 2rem 0 0.75rem;
+        padding-bottom: 0.35rem;
+        border-bottom: 1px solid var(--doc-border);
+      }
+
+      p {
+        margin: 0 0 1rem;
+      }
+
+      code {
+        font-family: var(--doc-mono);
+        font-size: 0.86em;
+        background: var(--doc-surface);
+        border: 1px solid var(--doc-border);
+        border-radius: 3px;
+        padding: 0.08em 0.35em;
+      }
+
+      a {
+        color: var(--doc-blue);
+      }
+
+      /* Quarto callouts */
+      .callout {
+        margin: 1.35rem 0;
+        border: 1px solid var(--doc-border);
+        border-left: 4px solid var(--doc-blue);
+        border-radius: 4px;
+        background: var(--doc-surface);
+        overflow: hidden;
+      }
+
+      .callout-header {
+        padding: 0.55rem 0.9rem;
+        font-weight: 600;
+        font-size: 0.92rem;
+        background: rgba(39, 88, 130, 0.08);
+      }
+
+      .callout-body-container {
+        padding: 0.75rem 0.9rem;
+        font-size: 0.94rem;
+      }
+
+      .callout-body-container p:last-child {
+        margin-bottom: 0;
+      }
+
+      /* Tables */
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin: 1.25rem 0;
+        font-size: 0.92rem;
+      }
+
+      th,
+      td {
+        text-align: left;
+        padding: 0.55rem 0.75rem;
+        border-bottom: 1px solid var(--doc-border);
+      }
+
+      th {
+        background: var(--doc-surface);
+        font-weight: 600;
+        border-top: 1px solid var(--doc-border);
+      }
+
+      caption {
+        caption-side: bottom;
+        text-align: left;
+        font-size: 0.85rem;
+        color: var(--doc-muted);
+        margin-top: 0.5rem;
+      }
+
+      /* Interactive frozen KDE widget */
+      .kde-widget {
+        margin: 1.5rem 0;
+        border: 1px solid var(--doc-border);
+        border-radius: 6px;
+        background: var(--doc-surface);
+        padding: 0.95rem 1.05rem;
+      }
+
+      .kde-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-bottom: 0.75rem;
+        font-size: 0.84rem;
+      }
+
+      .kde-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 1rem;
+      }
+
+      .kde-slider-label,
+      .kde-check-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        font-weight: 500;
+      }
+
+      .kde-slider-label input[type="range"] {
+        width: 135px;
+        accent-color: var(--doc-blue);
+        cursor: pointer;
+      }
+
+      .kde-slider-label output {
+        font-family: var(--doc-mono);
+        font-weight: 600;
+        min-width: 2.8rem;
+        color: var(--doc-blue);
+      }
+
+      .kde-frozen-tag {
+        font-family: var(--doc-mono);
+        font-size: 0.72rem;
+        color: var(--doc-blue);
+        background: rgba(39, 88, 130, 0.1);
+        border: 1px solid rgba(39, 88, 130, 0.25);
+        padding: 0.2rem 0.55rem;
+        border-radius: 3px;
+      }
+
+      .kde-canvas-wrap {
+        position: relative;
+        background: #ffffff;
+        border: 1px solid var(--doc-border);
+        border-radius: 4px;
+        overflow: hidden;
+      }
+
+      #kde-svg {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+
+      .kde-tooltip {
+        position: absolute;
+        top: 8px;
+        right: 10px;
+        font-family: var(--doc-mono);
+        font-size: 0.72rem;
+        background: rgba(27, 29, 32, 0.88);
+        color: #fff;
+        padding: 0.22rem 0.5rem;
+        border-radius: 3px;
+        pointer-events: none;
+      }
+
+      .kde-caption {
+        margin: 0.65rem 0 0;
+        font-size: 0.84rem;
+        color: var(--doc-muted);
+      }
+
+      .prozen-inline {
+        border-bottom: 1px dotted rgba(39, 88, 130, 0.55);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="quarto-content" id="quarto-document-content">
+      <div class="quarto-title-meta">
+        <span><strong>Document</strong>demo.qmd (in-browser sandbox)</span>
+        <span><strong>Engine</strong>knitr / frozen Pass-1 HTML</span>
+        <span><strong>Hint</strong>Click any paragraph to edit</span>
+      </div>
+      <div set:html={regionHtml} />
+    </main>
+
+    <!-- Interactive KDE chart inside the frozen cell (pure client-side JS, never re-executed on prose edits) -->
+    <script is:inline>
+      (function () {
+        const samples = [
+          -2.42, -2.18, -1.96, -1.85, -1.78, -1.64, -1.55, -1.49, -1.42, -1.35, -1.28, -1.16,
+          -1.08, -0.95, -0.82, -0.68, -0.51, -0.22, 0.34, 0.61, 0.79, 0.92, 1.05, 1.14, 1.22,
+          1.28, 1.36, 1.44, 1.51, 1.59, 1.68, 1.79, 1.94, 2.08, 2.24, 2.45,
+        ];
+
+        const svg = document.getElementById("kde-svg");
+        const slider = document.getElementById("kde-bw");
+        const out = document.getElementById("kde-bw-val");
+        const rugToggle = document.getElementById("kde-rug");
+        const peaksLabel = document.getElementById("kde-peaks");
+        const tooltip = document.getElementById("kde-tooltip");
+        if (!svg || !slider || !out || !rugToggle) return;
+
+        const W = 640;
+        const H = 240;
+        const padL = 44;
+        const padR = 18;
+        const padT = 18;
+        const padB = 34;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const xMin = -3.5;
+        const xMax = 3.5;
+        const invSqrt2Pi = 1 / Math.sqrt(2 * Math.PI);
+
+        function density(x, h) {
+          let sum = 0;
+          for (let i = 0; i < samples.length; i++) {
+            const u = (x - samples[i]) / h;
+            sum += invSqrt2Pi * Math.exp(-0.5 * u * u);
+          }
+          return sum / (samples.length * h);
+        }
+
+        function xToPx(x) {
+          return padL + ((x - xMin) / (xMax - xMin)) * plotW;
+        }
+
+        function renderKde() {
+          const h = parseFloat(slider.value);
+          out.textContent = h.toFixed(2);
+          const showRug = rugToggle.checked;
+
+          const steps = 160;
+          const xs = [];
+          const ys = [];
+          let yMax = 0.001;
+          for (let i = 0; i <= steps; i++) {
+            const x = xMin + (i / steps) * (xMax - xMin);
+            const y = density(x, h);
+            xs.push(x);
+            ys.push(y);
+            if (y > yMax) yMax = y;
+          }
+          const yTop = Math.max(0.32, yMax * 1.12);
+
+          // Count local maxima above 12% of peak
+          let peaks = 0;
+          for (let i = 1; i < ys.length - 1; i++) {
+            if (ys[i] > ys[i - 1] && ys[i] > ys[i + 1] && ys[i] > yMax * 0.12) {
+              peaks++;
+            }
+          }
+          if (peaksLabel) {
+            peaksLabel.textContent = peaks === 1 ? "1 mode" : peaks + " modes";
+          }
+
+          const yToPx = (y) => padT + plotH - (y / yTop) * plotH;
+
+          let lineD = "";
+          for (let i = 0; i <= steps; i++) {
+            const cmd = i === 0 ? "M" : "L";
+            lineD += cmd + xToPx(xs[i]).toFixed(1) + "," + yToPx(ys[i]).toFixed(1) + " ";
+          }
+          const baseY = (padT + plotH).toFixed(1);
+          const areaD =
+            lineD +
+            "L" +
+            xToPx(xMax).toFixed(1) +
+            "," +
+            baseY +
+            " L" +
+            xToPx(xMin).toFixed(1) +
+            "," +
+            baseY +
+            " Z";
+
+          let gridHtml = "";
+          for (let t = -3; t <= 3; t++) {
+            const px = xToPx(t).toFixed(1);
+            gridHtml +=
+              '<line x1="' +
+              px +
+              '" y1="' +
+              padT +
+              '" x2="' +
+              px +
+              '" y2="' +
+              baseY +
+              '" stroke="#eef0f3" stroke-width="1" />' +
+              '<text x="' +
+              px +
+              '" y="' +
+              (H - 12) +
+              '" text-anchor="middle" font-size="11" fill="#6b7280" font-family="IBM Plex Mono, monospace">' +
+              t +
+              "</text>";
+          }
+
+          let rugHtml = "";
+          if (showRug) {
+            for (let i = 0; i < samples.length; i++) {
+              const px = xToPx(samples[i]).toFixed(1);
+              rugHtml +=
+                '<line x1="' +
+                px +
+                '" y1="' +
+                (padT + plotH - 9).toFixed(1) +
+                '" x2="' +
+                px +
+                '" y2="' +
+                baseY +
+                '" stroke="#c43c28" stroke-opacity="0.72" stroke-width="1.5" />';
+            }
+          }
+
+          svg.innerHTML =
+            gridHtml +
+            '<line x1="' +
+            padL +
+            '" y1="' +
+            baseY +
+            '" x2="' +
+            (W - padR) +
+            '" y2="' +
+            baseY +
+            '" stroke="#cbd2d9" stroke-width="1" />' +
+            '<path d="' +
+            areaD +
+            '" fill="rgba(39, 88, 130, 0.14)" />' +
+            '<path d="' +
+            lineD +
+            '" fill="none" stroke="#275882" stroke-width="2.4" stroke-linejoin="round" />' +
+            rugHtml +
+            '<line id="kde-hover-line" x1="0" y1="' +
+            padT +
+            '" x2="0" y2="' +
+            baseY +
+            '" stroke="#c43c28" stroke-dasharray="3 3" stroke-width="1" visibility="hidden" />' +
+            '<circle id="kde-hover-dot" cx="0" cy="0" r="4" fill="#c43c28" visibility="hidden" />';
+
+          svg._kdeYToPx = yToPx;
+          svg._kdeH = h;
+        }
+
+        slider.addEventListener("input", renderKde);
+        rugToggle.addEventListener("change", renderKde);
+
+        svg.addEventListener("mousemove", function (ev) {
+          const rect = svg.getBoundingClientRect();
+          const relX = ((ev.clientX - rect.left) / rect.width) * W;
+          const x = xMin + ((relX - padL) / plotW) * (xMax - xMin);
+          const hoverLine = document.getElementById("kde-hover-line");
+          const hoverDot = document.getElementById("kde-hover-dot");
+          if (x < xMin || x > xMax || !hoverLine || !hoverDot) {
+            if (tooltip) tooltip.hidden = true;
+            if (hoverLine) hoverLine.setAttribute("visibility", "hidden");
+            if (hoverDot) hoverDot.setAttribute("visibility", "hidden");
+            return;
+          }
+          const h = svg._kdeH || 0.42;
+          const y = density(x, h);
+          const px = xToPx(x).toFixed(1);
+          const py = svg._kdeYToPx(y).toFixed(1);
+          hoverLine.setAttribute("x1", px);
+          hoverLine.setAttribute("x2", px);
+          hoverLine.setAttribute("visibility", "visible");
+          hoverDot.setAttribute("cx", px);
+          hoverDot.setAttribute("cy", py);
+          hoverDot.setAttribute("visibility", "visible");
+          if (tooltip) {
+            tooltip.hidden = false;
+            tooltip.textContent = "x = " + x.toFixed(2) + "   f̂(x) = " + y.toFixed(3);
+          }
+        });
+
+        svg.addEventListener("mouseleave", function () {
+          if (tooltip) tooltip.hidden = true;
+          const hoverLine = document.getElementById("kde-hover-line");
+          const hoverDot = document.getElementById("kde-hover-dot");
+          if (hoverLine) hoverLine.setAttribute("visibility", "hidden");
+          if (hoverDot) hoverDot.setAttribute("visibility", "hidden");
+        });
+
+        renderKde();
+      })();
+    </script>
+
+    <!-- Boot real Prozen browser client in 100% offline in-browser sandbox mode -->
+    <script is:inline set:html={`window.__PROZEN_SANDBOX__ = ${sandboxConfigJson};`}></script>
+    <script src="/__prozen/client.js" defer></script>
+    <script is:inline>
+      window.addEventListener("message", function (ev) {
+        if (ev.origin !== window.location.origin) return;
+        if (ev.data && ev.data.type === "prozen-demo-reset") {
+          const client = window.__PROZEN_SANDBOX_CLIENT__;
+          const cfg = window.__PROZEN_SANDBOX__;
+          if (client && cfg && cfg.files) {
+            client.resetLocalSandbox(cfg.files);
+          }
+        }
+      });
+    </script>
+  </body>
+</html>

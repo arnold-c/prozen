@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "client/src/**"
+      - "shared/src/**"
       - ".github/workflows/deploy-site.yml"
   workflow_dispatch:
 
@@ -22,6 +24,11 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+
+      - name: Build Prozen client bundle for /demo
+        run: |
+          bun install --frozen-lockfile
+          bun run build:client
 
       - name: Install site dependencies
         working-directory: site

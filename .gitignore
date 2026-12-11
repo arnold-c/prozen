@@ -13,3 +13,5 @@ sandbox/
 fixtures/basic-paper/paper_files/
 .astro/
 .wrangler/
+site/public/__prozen/
+site/src/data/demo-fixture.generated.ts

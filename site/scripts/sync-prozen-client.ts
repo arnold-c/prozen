@@ -1,0 +1,176 @@
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  type PreviewManifest,
+  MANIFEST_VERSION,
+  computeInlineHash,
+  makeRegionId,
+  scanQuartoDocument,
+} from "../../shared/src/index.ts";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const siteDir = resolve(scriptDir, "..");
+const repoDir = resolve(siteDir, "..");
+const clientDistDir = join(repoDir, "client", "dist");
+const publicProzenDir = join(siteDir, "public", "__prozen");
+const generatedDataPath = join(siteDir, "src", "data", "demo-fixture.generated.ts");
+
+// 1. Ensure client bundle is built
+if (!existsSync(join(clientDistDir, "client.js"))) {
+  console.log("[site] Building Prozen client bundle...");
+  const proc = Bun.spawnSync(["bun", "run", "build:client"], {
+    cwd: repoDir,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (proc.exitCode !== 0) {
+    process.exit(proc.exitCode || 1);
+  }
+}
+
+// 2. Copy real Prozen client bundle + KaTeX CSS/fonts into site/public/__prozen/
+rmSync(publicProzenDir, { recursive: true, force: true });
+mkdirSync(publicProzenDir, { recursive: true });
+cpSync(join(clientDistDir, "client.js"), join(publicProzenDir, "client.js"));
+cpSync(join(clientDistDir, "client.css"), join(publicProzenDir, "client.css"));
+cpSync(join(clientDistDir, "katex"), join(publicProzenDir, "katex"), { recursive: true });
+
+// 3. Build deterministic demo QMD + exact PreviewManifest hashes using @prozen/shared
+const demoFile = "demo.qmd";
+const demoQmd = `# Bandwidth Sensitivity in Kernel Smoothing {#sec-intro}
+
+Nonparametric density estimation depends strongly on the smoothing bandwidth $h$ [@silverman1986; @wand1995]. For the bimodal sample shown in @fig-kde, cross-validation selects $h^* \\approx$ \`{r} round(optimal_h, 2)\`, balancing local detail against variance across the two modes:
+
+$$\\hat{f}_h(x) = \\frac{1}{n h} \\sum_{i=1}^{n} K\\!\\left(\\frac{x - X_i}{h}\\right)$$
+
+Click this paragraph to edit it with Prozen's inline CodeMirror editor. Try changing the wording, tweaking the equation above, or toggling **H-Split / V-Split / MD** in the toolbar while keeping the interactive bandwidth slider below set to a custom value.
+
+\`\`\`{r}
+#| label: fig-kde
+#| fig-cap: "Interactive Gaussian kernel density estimate for a bimodal sample (n = 36)."
+plot_kde_widget(sample_x, bandwidth = optimal_h)
+\`\`\`
+
+## Interpreting the bias–variance tradeoff {#sec-tradeoff}
+
+Drag the slider in @fig-kde away from \`0.42\` (for example, down to \`0.16\` to see undersmoothing or up to \`0.78\` to merge the two peaks), then click this paragraph and start typing. Because Prozen preserves live cell DOM nodes during Idiomorph patching, the slider and plot never reset or flicker.
+
+::: {.callout-note title="Try anchored comments too"}
+Highlight any phrase in this document and use the **Comments** button in the bottom-right status pill to attach a margin comment, reply to it, or mark it resolved. Everything runs locally in your browser—nothing is sent to a server.
+:::
+
+Summary metrics across three candidate bandwidths are listed in @tbl-summary:
+
+| Bandwidth $h$ | Effective modes | Integrated variance | Assessment |
+| --- | --- | --- | --- |
+| 0.16 | 5 (noisy) | High | Undersmoothed |
+| 0.42 | 2 (clear) | Moderate | Cross-validated optimum |
+| 0.78 | 1 (merged) | Low | Oversmoothed |
+
+: Bandwidth comparison on the bimodal sample. {#tbl-summary}
+`;
+
+const scanned = scanQuartoDocument(demoQmd, true, { allowBareR: true });
+const cells: PreviewManifest["cells"] = {};
+for (const cell of scanned.cells) {
+  cells[cell.cellId] = {
+    id: cell.cellId,
+    file: demoFile,
+    hash: cell.hash,
+    occurrence: cell.occurrence,
+    lang: cell.lang,
+  };
+}
+
+const inlineMatch = scanned.inlines[0];
+const inlineSource = inlineMatch?.source ?? "round(optimal_h, 2)";
+const inlineHash = inlineMatch?.hash ?? computeInlineHash("{r}", inlineSource);
+const regionId = makeRegionId(demoFile, 0);
+const primaryCellId = scanned.cells[0]?.cellId ?? "";
+if (!primaryCellId) {
+  throw new Error("Expected demo.qmd to contain an executable cell");
+}
+
+const manifest: PreviewManifest = {
+  version: MANIFEST_VERSION,
+  rootFile: demoFile,
+  projectDir: "/sandbox",
+  docDir: "/sandbox",
+  renderedAt: "2026-04-01T00:00:00Z",
+  watchedFiles: [demoFile],
+  knitrInlineR: true,
+  regions: {
+    [regionId]: {
+      id: regionId,
+      file: demoFile,
+      chunkIndex: 0,
+      startLine: 1,
+      endLine: demoQmd.split("\n").length,
+    },
+  },
+  cells,
+  inlines: {
+    [inlineHash]: {
+      hash: inlineHash,
+      source: inlineSource,
+      html: `<span class="prozen-inline" data-prozen-inline-hash="${inlineHash}">0.42</span>`,
+    },
+  },
+  xrefs: {
+    "sec-intro": {
+      id: "sec-intro",
+      label: "Section 1",
+      href: "#sec-intro",
+      title: "Bandwidth Sensitivity in Kernel Smoothing",
+    },
+    "sec-tradeoff": {
+      id: "sec-tradeoff",
+      label: "Section 1.1",
+      href: "#sec-tradeoff",
+      title: "Interpreting the bias–variance tradeoff",
+    },
+    "fig-kde": {
+      id: "fig-kde",
+      label: "Figure 1",
+      href: "#fig-kde",
+      title: "Interactive Gaussian kernel density estimate for a bimodal sample (n = 36).",
+    },
+    "tbl-summary": {
+      id: "tbl-summary",
+      label: "Table 1",
+      href: "#tbl-summary",
+      title: "Bandwidth comparison on the bimodal sample.",
+    },
+  },
+  citations: {
+    silverman1986: {
+      key: "silverman1986",
+      authorsShort: "Silverman",
+      year: "1986",
+      formattedHtml:
+        "Silverman, B. W. (1986). <em>Density Estimation for Statistics and Data Analysis</em>. Chapman &amp; Hall.",
+    },
+    wand1995: {
+      key: "wand1995",
+      authorsShort: "Wand & Jones",
+      year: "1995",
+      formattedHtml:
+        "Wand, M. P., &amp; Jones, M. C. (1995). <em>Kernel Smoothing</em>. Chapman &amp; Hall/CRC.",
+    },
+  },
+};
+
+mkdirSync(dirname(generatedDataPath), { recursive: true });
+const generatedSource = `// Auto-generated by site/scripts/sync-prozen-client.ts — do not edit manually.
+export const DEMO_FILE = ${JSON.stringify(demoFile)} as const;
+export const DEMO_REGION_ID = ${JSON.stringify(regionId)} as const;
+export const DEMO_CELL_ID = ${JSON.stringify(primaryCellId)} as const;
+export const DEMO_QMD = ${JSON.stringify(demoQmd)} as const;
+export const DEMO_MANIFEST = ${JSON.stringify(manifest, null, 2)} as const;
+`;
+
+writeFileSync(generatedDataPath, generatedSource, "utf8");
+console.log(
+  `[site] Synced Prozen client assets -> public/__prozen/ (cell=${primaryCellId}, inline=${inlineHash})`,
+);

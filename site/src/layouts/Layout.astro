@@ -57,6 +57,9 @@ const hasToc = toc.length > 0;
         </a>
         <nav class="header-nav" aria-label="Main navigation">
           <a href="/" aria-current={pathname === "/" ? "page" : undefined}>Walkthrough</a>
+          <a href="/demo/" aria-current={pathname.startsWith("/demo") ? "page" : undefined}>
+            Demo
+          </a>
           <a href="/install/" aria-current={pathname.startsWith("/install") ? "page" : undefined}>
             Install
           </a>
@@ -160,6 +163,7 @@ const hasToc = toc.length > 0;
         <span>prozen · MIT license</span>
         <div class="footer-links">
           <a href="/">Walkthrough</a>
+          <a href="/demo/">Demo</a>
           <a href="/install/">Install</a>
           <a href="/relay/">Relay</a>
           <a href={`${repoUrl}/releases`} target="_blank" rel="noreferrer">Releases</a>

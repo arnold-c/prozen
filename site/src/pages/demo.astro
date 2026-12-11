@@ -1,0 +1,70 @@
+---
+import Layout from "../layouts/Layout.astro";
+---
+
+<Layout
+  title="Interactive Demo — Prozen"
+  description="Try Prozen's inline Markdown editing, split views, KaTeX math, citations, and frozen interactive plot preservation directly in your browser."
+>
+  <section class="demo-page">
+    <div class="wrap-wide">
+      <div class="demo-intro">
+        <div>
+          <div class="meta-line">
+            <span>Client-side sandbox</span>
+            <span class="meta-sep">/</span>
+            <span>No server writes or login required</span>
+          </div>
+          <h1>Interactive demo</h1>
+          <p class="lede" style="margin-bottom: 1rem;">
+            This runs Prozen's browser client (CodeMirror 6, Yjs, <code>markdown-it</code>, KaTeX,
+            and Idiomorph) entirely inside your browser. Nothing is sent to or stored on a server.
+          </p>
+        </div>
+        <div class="demo-actions">
+          <button type="button" class="demo-btn" id="demo-reset-prose">
+            Reset prose &amp; comments
+          </button>
+          <a class="demo-btn" href="/demo-frame/" target="_blank" rel="noreferrer">
+            Open standalone ↗
+          </a>
+        </div>
+      </div>
+
+      <ol class="demo-hints">
+        <li>
+          <strong>Move the slider</strong> in Figure 1 away from <code>0.42</code> to set your own
+          bandwidth state.
+        </li>
+        <li>
+          <strong>Click any paragraph, equation, or table</strong> to open the inline editor—toggle{" "}
+          <code>H-Split</code> / <code>V-Split</code> / <code>MD</code> and notice the plot stays
+          untouched.
+        </li>
+        <li>
+          <strong>Highlight text</strong> and click <code>Comments</code> in the bottom-right status
+          pill to attach an anchored margin comment.
+        </li>
+      </ol>
+
+      <div class="demo-viewport">
+        <iframe
+          id="demo-iframe"
+          src="/demo-frame/"
+          title="Prozen live editing interactive sandbox"
+          loading="eager"
+        ></iframe>
+      </div>
+    </div>
+  </section>
+
+  <script>
+    const resetBtn = document.getElementById("demo-reset-prose");
+    const iframe = document.getElementById("demo-iframe") as HTMLIFrameElement | null;
+    if (resetBtn && iframe) {
+      resetBtn.addEventListener("click", () => {
+        iframe.contentWindow?.postMessage({ type: "prozen-demo-reset" }, window.location.origin);
+      });
+    }
+  </script>
+</Layout>

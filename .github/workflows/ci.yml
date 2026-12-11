@@ -44,6 +44,11 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Build Prozen client bundle for /demo
+        run: |
+          bun install --frozen-lockfile
+          bun run build:client
+
       - name: Install site dependencies
         working-directory: site
         run: bun install
