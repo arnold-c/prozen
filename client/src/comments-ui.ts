@@ -200,6 +200,7 @@ export class ProzenCommentsPanel {
 
   public readonly drawerEl: HTMLDivElement;
   public readonly selectionBtnEl: HTMLButtonElement;
+  public readonly inlineComposerEl: HTMLFormElement;
   public readonly markersLayerEl: HTMLDivElement;
   public readonly highlightLayerEl: HTMLDivElement;
   public readonly popoverEl: HTMLDivElement;
@@ -208,11 +209,15 @@ export class ProzenCommentsPanel {
   private composerEl!: HTMLFormElement;
   private composerQuoteEl!: HTMLDivElement;
   private composerTextareaEl!: HTMLTextAreaElement;
+  private inlineComposerQuoteEl!: HTMLDivElement;
+  private inlineComposerTextareaEl!: HTMLTextAreaElement;
   private listEl!: HTMLDivElement;
   private filter: "open" | "resolved" | "all" = "open";
   private openState = false;
   private focusedCommentId: string | null = null;
   private pendingTarget: CommentTargetDraft | null = null;
+  private pendingSelectionRect: { top: number; left: number; bottom: number; right: number } | null =
+    null;
   private activeHoverAnchorEl: HTMLElement | null = null;
   private activeHoverBubbleEl: HTMLButtonElement | null = null;
   private activeHoverCommentIds: string[] = [];
@@ -239,6 +244,7 @@ export class ProzenCommentsPanel {
 
     this.drawerEl = this.createDrawer();
     this.selectionBtnEl = this.createSelectionButton();
+    this.inlineComposerEl = this.createInlineComposer();
     this.highlightLayerEl = this.createHighlightLayer();
     this.markersLayerEl = this.createMarkersLayer();
     this.popoverEl = this.createCommentPopover();
@@ -246,6 +252,7 @@ export class ProzenCommentsPanel {
     document.body.appendChild(this.highlightLayerEl);
     document.body.appendChild(this.markersLayerEl);
     document.body.appendChild(this.popoverEl);
+    document.body.appendChild(this.inlineComposerEl);
     document.body.appendChild(this.drawerEl);
     document.body.appendChild(this.selectionBtnEl);
 
@@ -269,15 +276,28 @@ export class ProzenCommentsPanel {
     window.addEventListener("resize", this.onWindowResize, { passive: true });
 
     this.onDocumentKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && this.popoverEl.style.display !== "none") {
-        this.hideCommentPopoverNow();
+      if (ev.key === "Escape") {
+        if (this.inlineComposerEl.style.display !== "none") {
+          this.clearDraft();
+        }
+        if (this.popoverEl.style.display !== "none") {
+          this.hideCommentPopoverNow();
+        }
       }
     };
     document.addEventListener("keydown", this.onDocumentKeyDown);
 
     this.onDocumentClickOutsidePopover = (ev: MouseEvent) => {
-      if (this.popoverEl.style.display === "none") return;
       const target = ev.target as Node | null;
+      if (
+        this.inlineComposerEl.style.display !== "none" &&
+        target &&
+        !this.inlineComposerEl.contains(target) &&
+        !this.selectionBtnEl.contains(target)
+      ) {
+        this.clearDraft();
+      }
+      if (this.popoverEl.style.display === "none") return;
       if (
         target &&
         !this.popoverEl.contains(target) &&
@@ -350,10 +370,62 @@ export class ProzenCommentsPanel {
 
     this.composerEl.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      this.submitDraft();
+      this.submitDraft(this.composerTextareaEl);
+    });
+
+    this.composerTextareaEl.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        this.submitDraft(this.composerTextareaEl);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        this.clearDraft();
+      }
     });
 
     return el;
+  }
+
+  private createInlineComposer(): HTMLFormElement {
+    const form = document.createElement("form");
+    form.className = "prozen-inline-composer";
+    form.setAttribute("role", "dialog");
+    form.setAttribute("aria-label", "New anchored comment");
+    form.style.display = "none";
+    form.innerHTML = `
+      <div class="prozen-composer-quote prozen-inline-composer-quote"></div>
+      <textarea class="prozen-composer-input prozen-inline-composer-input" rows="3" placeholder="Add a comment… (⌘/Ctrl+Enter to post)"></textarea>
+      <div class="prozen-composer-actions">
+        <span class="prozen-composer-shortcut">⌘/Ctrl+Enter</span>
+        <button type="button" class="prozen-secondary-btn prozen-inline-composer-cancel">Cancel</button>
+        <button type="submit" class="prozen-primary-btn">Post</button>
+      </div>
+    `;
+
+    this.inlineComposerQuoteEl = form.querySelector<HTMLDivElement>(".prozen-inline-composer-quote")!;
+    this.inlineComposerTextareaEl = form.querySelector<HTMLTextAreaElement>(
+      ".prozen-inline-composer-input",
+    )!;
+
+    form.addEventListener("click", (ev) => ev.stopPropagation());
+    form.querySelector(".prozen-inline-composer-cancel")!.addEventListener("click", () => {
+      this.clearDraft();
+    });
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      this.submitDraft(this.inlineComposerTextareaEl);
+    });
+    this.inlineComposerTextareaEl.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        this.submitDraft(this.inlineComposerTextareaEl);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        this.clearDraft();
+      }
+    });
+
+    return form;
   }
 
   private createSelectionButton(): HTMLButtonElement {
@@ -369,9 +441,10 @@ export class ProzenCommentsPanel {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       const draft = this.pendingTarget;
+      const anchorRect = this.pendingSelectionRect;
       this.hideSelectionButton();
       if (draft) {
-        this.startCommentDraft(draft);
+        this.startCommentDraft(draft, { anchorRect: anchorRect ?? undefined });
       }
     });
     return btn;
@@ -597,24 +670,61 @@ export class ProzenCommentsPanel {
     });
   }
 
-  public startCommentDraft(draft: CommentTargetDraft): void {
+  public startCommentDraft(
+    draft: CommentTargetDraft,
+    options: { anchorRect?: { top: number; left: number; bottom: number; right: number } } = {},
+  ): void {
     if (!this.canComment) return;
     this.pendingTarget = draft;
-    this.composerQuoteEl.textContent = `[${draft.file}:${draft.line}] "${draft.exactQuote}"`;
+    const quoteText = `[${draft.file}:${draft.line}] "${draft.exactQuote}"`;
+    // Keep drawer composer populated for drawer/programmatic workflows without forcing the sidebar open
+    this.composerQuoteEl.textContent = quoteText;
     this.composerEl.style.display = "";
-    this.open();
-    this.composerTextareaEl.focus();
+
+    // Open lightweight floating inline composer near the selection without opening the comments sidebar
+    this.hideCommentPopoverNow();
+    this.inlineComposerQuoteEl.textContent = quoteText;
+    this.inlineComposerTextareaEl.value = "";
+    this.inlineComposerEl.style.display = "";
+
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const popW = 320;
+    const popH = 180;
+    let rect = options.anchorRect;
+    if (!rect) {
+      const anchorEl = this.findAnchorElementForComment(draft.file, draft.line, draft.line + 1);
+      if (anchorEl) {
+        const b = anchorEl.getBoundingClientRect();
+        rect = { top: b.top, left: b.left, bottom: b.bottom, right: b.right };
+      }
+    }
+    const left = rect
+      ? Math.max(12, Math.min(vw - popW - 12, rect.left))
+      : Math.max(12, Math.round((vw - popW) / 2));
+    const preferredTop = rect ? rect.bottom + 8 : 80;
+    const top =
+      preferredTop + popH > vh - 12 && rect
+        ? Math.max(12, rect.top - popH - 8)
+        : Math.max(12, Math.min(vh - popH - 12, preferredTop));
+
+    this.inlineComposerEl.style.left = `${Math.round(left)}px`;
+    this.inlineComposerEl.style.top = `${Math.round(top)}px`;
+    this.inlineComposerTextareaEl.focus();
   }
 
   private clearDraft(): void {
     this.pendingTarget = null;
+    this.pendingSelectionRect = null;
     this.composerTextareaEl.value = "";
     this.composerEl.style.display = "none";
+    this.inlineComposerTextareaEl.value = "";
+    this.inlineComposerEl.style.display = "none";
   }
 
-  private submitDraft(): void {
+  private submitDraft(sourceInput?: HTMLTextAreaElement): void {
     if (!this.canComment || !this.pendingTarget) return;
-    const body = this.composerTextareaEl.value.trim();
+    const body = (sourceInput ?? this.composerTextareaEl).value.trim();
     if (!body) return;
     addAnchoredComment(this.doc, {
       file: this.pendingTarget.file,
@@ -659,7 +769,7 @@ export class ProzenCommentsPanel {
     }
     if (
       container.closest(
-        `.prozen-drawer, .prozen-pill, .prozen-config-popover, .prozen-comment-popover, .prozen-comment-markers-layer, #${MARKERS.editorSlotId}`,
+        `.prozen-drawer, .prozen-pill, .prozen-config-popover, .prozen-comment-popover, .prozen-inline-composer, .prozen-comment-markers-layer, #${MARKERS.editorSlotId}`,
       )
     ) {
       this.hideSelectionButton();
@@ -702,6 +812,12 @@ export class ProzenCommentsPanel {
     };
 
     const rect = range.getBoundingClientRect();
+    this.pendingSelectionRect = {
+      top: rect.top,
+      left: rect.left,
+      bottom: rect.bottom,
+      right: rect.right,
+    };
     this.selectionBtnEl.style.display = "";
     this.selectionBtnEl.style.top = `${Math.max(8, rect.top - 34)}px`;
     this.selectionBtnEl.style.left = `${Math.max(8, Math.min(window.innerWidth - 110, rect.left))}px`;
@@ -934,10 +1050,14 @@ export class ProzenCommentsPanel {
     this.highlightLayerEl.innerHTML = "";
     document
       .querySelectorAll<HTMLElement>(
-        ".prozen-comment-block-hover, .prozen-comment-block-hover-exact",
+        ".prozen-comment-block-hover, .prozen-comment-block-hover-exact, .prozen-comment-block-pinned",
       )
       .forEach((el) => {
-        el.classList.remove("prozen-comment-block-hover", "prozen-comment-block-hover-exact");
+        el.classList.remove(
+          "prozen-comment-block-hover",
+          "prozen-comment-block-hover-exact",
+          "prozen-comment-block-pinned",
+        );
       });
     this.markersLayerEl.querySelectorAll(".prozen-comment-bubble.active").forEach((el) => {
       el.classList.remove("active");
@@ -948,27 +1068,45 @@ export class ProzenCommentsPanel {
     this.clearActiveHighlights();
     this.activeHoverBubbleEl?.classList.add("active");
 
-    const range = findQuoteRangeInElement(anchorEl, comment.exactQuote);
+    const resolved = resolveCommentRange(this.doc, comment);
+    const collapsed = Boolean(resolved?.collapsed);
     let renderedRects = 0;
-    if (range && typeof range.getClientRects === "function") {
-      const scrollX = window.scrollX || 0;
-      const scrollY = window.scrollY || 0;
-      const rects = Array.from(range.getClientRects());
-      for (const r of rects) {
-        if (r.width <= 0 || r.height <= 0) continue;
-        const box = document.createElement("div");
-        box.className = "prozen-comment-text-highlight";
-        box.style.top = `${Math.round(r.top + scrollY)}px`;
-        box.style.left = `${Math.round(r.left + scrollX)}px`;
-        box.style.width = `${Math.round(r.width)}px`;
-        box.style.height = `${Math.round(r.height)}px`;
-        this.highlightLayerEl.appendChild(box);
-        renderedRects++;
+
+    if (!collapsed) {
+      const range = findQuoteRangeInElement(anchorEl, comment.exactQuote);
+      if (range && typeof range.getClientRects === "function") {
+        const scrollX = window.scrollX || 0;
+        const scrollY = window.scrollY || 0;
+        const rects = Array.from(range.getClientRects());
+        for (const r of rects) {
+          if (r.width <= 0 || r.height <= 0) continue;
+          const box = document.createElement("div");
+          box.className = "prozen-comment-text-highlight";
+          box.style.top = `${Math.round(r.top + scrollY)}px`;
+          box.style.left = `${Math.round(r.left + scrollX)}px`;
+          box.style.width = `${Math.round(r.width)}px`;
+          box.style.height = `${Math.round(r.height)}px`;
+          this.highlightLayerEl.appendChild(box);
+          renderedRects++;
+        }
       }
     }
 
     if (renderedRects > 0) {
       anchorEl.classList.add("prozen-comment-block-hover-exact");
+    } else if (collapsed) {
+      // Quoted text was deleted: anchor cleanly to a single location pin without highlighting newly typed text
+      const rect = anchorEl.getBoundingClientRect();
+      const scrollX = window.scrollX || 0;
+      const scrollY = window.scrollY || 0;
+      if (rect.height > 0) {
+        const pin = document.createElement("div");
+        pin.className = "prozen-comment-anchor-pin";
+        pin.style.top = `${Math.round(rect.top + scrollY + 3)}px`;
+        pin.style.left = `${Math.max(2, Math.round(rect.left + scrollX - 8))}px`;
+        this.highlightLayerEl.appendChild(pin);
+      }
+      anchorEl.classList.add("prozen-comment-block-pinned");
     } else {
       anchorEl.classList.add("prozen-comment-block-hover");
     }
@@ -1020,6 +1158,10 @@ export class ProzenCommentsPanel {
 
       const canResolveThis = this.canResolveComment(c);
       const canDeleteThis = this.canDeleteComment(c);
+      const resolvedRange = resolveCommentRange(this.doc, c);
+      const pinnedNote = resolvedRange?.collapsed
+        ? `<div class="prozen-comment-pinned-note">Pinned near line ${resolvedRange.lines.startLine} (original text removed)</div>`
+        : "";
 
       itemEl.innerHTML = `
         <div class="prozen-comment-author-row">
@@ -1033,6 +1175,7 @@ export class ProzenCommentsPanel {
             ? `<div class="prozen-comment-popover-quote">“${escapeHtml(c.exactQuote)}”</div>`
             : ""
         }
+        ${pinnedNote}
         <div class="prozen-comment-body">${escapeHtml(c.body)}</div>
         ${repliesHtml ? `<div class="prozen-comment-popover-replies">${repliesHtml}</div>` : ""}
         <div class="prozen-comment-popover-actions">
@@ -1258,6 +1401,7 @@ export class ProzenCommentsPanel {
     document.removeEventListener("click", this.onDocumentClickOutsidePopover);
     this.drawerEl.remove();
     this.selectionBtnEl.remove();
+    this.inlineComposerEl.remove();
     this.markersLayerEl.remove();
     this.highlightLayerEl.remove();
     this.popoverEl.remove();

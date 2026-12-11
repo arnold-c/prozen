@@ -1085,4 +1085,82 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     panel.destroy();
     doc.destroy();
   });
+
+  test("ProzenCommentsPanel opens inline composer without opening sidebar, submits on Cmd/Ctrl+Enter, and pins deleted quotes without highlighting new text", () => {
+    const doc = new Y.Doc();
+    const initial = "# Title\n\nAlpha beta gamma sentence.\n";
+    const yText = getOrCreateFileText(doc, "paper.qmd", initial);
+
+    const p1 = document.createElement("p");
+    p1.setAttribute("data-prozen-editable", "true");
+    p1.setAttribute("data-prozen-file", "paper.qmd");
+    p1.setAttribute("data-prozen-line", "3");
+    p1.setAttribute("data-prozen-line-end", "4");
+    p1.textContent = "Alpha beta gamma sentence.";
+    p1.getBoundingClientRect = () =>
+      ({
+        top: 100,
+        bottom: 124,
+        left: 60,
+        right: 460,
+        width: 400,
+        height: 24,
+        x: 60,
+        y: 100,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    document.body.appendChild(p1);
+
+    const panel = new ProzenCommentsPanel({
+      doc,
+      canComment: true,
+      getUser: () => ({ name: "Alice", color: "#2563eb" }),
+      onJumpToFileLine: () => {},
+    });
+
+    const quoteStart = initial.indexOf("beta gamma");
+    panel.startCommentDraft({
+      file: "paper.qmd",
+      startOffset: quoteStart,
+      endOffset: quoteStart + "beta gamma".length,
+      exactQuote: "beta gamma",
+      line: 3,
+    });
+
+    // Floating inline composer is visible, sidebar stays closed
+    expect(panel.isOpen()).toBe(false);
+    expect(panel.inlineComposerEl.style.display).not.toBe("none");
+
+    // Cmd+Enter submits from the inline composer without opening sidebar
+    const input = panel.inlineComposerEl.querySelector<HTMLTextAreaElement>(
+      ".prozen-inline-composer-input",
+    )!;
+    input.value = "Tighten phrasing here.";
+    input.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Enter", metaKey: true, cancelable: true }),
+    );
+
+    expect(panel.isOpen()).toBe(false);
+    expect(panel.inlineComposerEl.style.display).toBe("none");
+    expect(listAnchoredComments(doc).length).toBe(1);
+
+    // Delete the quoted text and replace it with new text
+    doc.transact(() => {
+      yText.delete(quoteStart, "beta gamma".length);
+      yText.insert(quoteStart, "brand new replacement");
+    });
+    p1.textContent = "Alpha brand new replacement sentence.";
+    panel.refreshMarkers();
+
+    // Hovering the bubble pins cleanly at a single location instead of highlighting the new block text
+    const bubble = panel.markersLayerEl.querySelector<HTMLButtonElement>(".prozen-comment-bubble")!;
+    bubble.dispatchEvent(new window.MouseEvent("mouseenter", { bubbles: false }));
+    expect(p1.classList.contains("prozen-comment-block-pinned")).toBe(true);
+    expect(p1.classList.contains("prozen-comment-block-hover")).toBe(false);
+    expect(panel.highlightLayerEl.querySelector(".prozen-comment-anchor-pin")).not.toBeNull();
+    expect(panel.popoverEl.textContent).toContain("original text removed");
+
+    panel.destroy();
+    doc.destroy();
+  });
 });
