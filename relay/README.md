@@ -128,6 +128,8 @@ Open **Settings → Authentication → Login methods** *(or **Integrations → I
 - **One-time PIN** is enabled by default—collaborators enter their email and receive a 6-digit login code. This works for any university or company email with zero extra configuration.
 - *(Recommended)* Click **Add new** to also enable **GitHub** and/or **Google** OAuth so collaborators can sign in with their existing accounts (automatically inheriting their GitHub/Google 2FA and passkeys).
 
+> Is this actually needed?? Isn't this just created through the ZT application interface?
+
 #### 4c. Create a Service Token for Your Local `prozen` CLI
 
 Because Zero Trust puts a login gate in front of `prozen.yourdomain.com`, your local `prozen` CLI (`publish`, `pull`, `log`, `revoke`, `relay status`) needs a machine-to-machine **Service Token** to pass through the edge cleanly:
@@ -137,6 +139,9 @@ Because Zero Trust puts a login gate in front of `prozen.yourdomain.com`, your l
 3. Copy **both** values immediately into your password manager (the secret is only shown once; newer secrets may start with `cfast_`):
    - **Client ID** (`CF-Access-Client-Id`)
    - **Client Secret** (`CF-Access-Client-Secret`)
+
+
+> May need to manually rotate the secret if it doesn't pop up (mine didn't).
 
 #### 4d. Create the Self-Hosted Application & Two Policies
 
@@ -158,7 +163,7 @@ Because Zero Trust puts a login gate in front of `prozen.yourdomain.com`, your l
      - **Include rule:** **Service Token** → select `prozen-host-cli`.
 4. **Login methods:** Confirm **One-time PIN** (and GitHub/Google if configured) are enabled for this application.
 5. Save the application.
-6. Open the **Prozen Relay** application overview (or **Basic information**) and copy its **Application Audience (AUD) Tag** (a 64-character hex string).
+6. Open the **Prozen Relay** application **Additional settings** and copy its **Application Audience (AUD) Tag** (a 64-character hex string).
 
 ---
 
@@ -181,6 +186,8 @@ prozen relay deploy cloudflare \
 *(If you are protecting `*.workers.dev` without a custom domain, omit `--domain` and `--no-workers-dev`.)*
 
 All of these deploy settings (`customDomain`, `workersDev`, `cfAccessTeamDomain`, `cfAccessAud`, `hostEmail`, and Service Token headers) are now saved in `~/.config/prozen/relay.json`, so you will not need to re-type them on future upgrades.
+
+> When you navigate to `Build > Compute > Workers & Pages > prozen-relay > Domains` you'll see that the `*workers.dev` domains have been disabled.
 
 ---
 
@@ -218,7 +225,10 @@ Auth Headers:  CF-Access-Client-Id, CF-Access-Client-Secret
 curl -i https://prozen-relay.<your-subdomain>.workers.dev/health
 ```
 
-**Expected:** `404` or connection error (nobody can bypass Zero Trust Access via `workers.dev`).
+**Expected:** `404` or connection error (nobody can bypass Zero Trust Access via `workers.dev`) e.g.,
+```text
+curl: (6) Could not resolve host: prozen-relay.<your-subdomain>.workers.dev
+```
 
 #### 4. Publish a Quarto document with email allowlists (no `--with-tokens` needed)
 

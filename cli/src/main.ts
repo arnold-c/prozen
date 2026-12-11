@@ -44,6 +44,7 @@ import {
   exportDockerRelay,
   materializeCloudflareDeployDir,
 } from "./relay-deploy.ts";
+import { renderHelp, resolveHelpKey } from "./help.ts";
 
 const VERSION = "0.1.0";
 const DEFAULT_PORT = 4343;
@@ -65,66 +66,8 @@ interface CliArgs {
   extraQuartoArgs: string[];
 }
 
-function printHelp(): void {
-  console.log(`prozen v${VERSION} — Fast keystroke-level live prose previewer for Quarto HTML
-
-Usage:
-  prozen <document.qmd> [options] [-- <quarto render args...>]
-  prozen publish <document.qmd> [publish options]
-  prozen ls [document.qmd] [--json] [--local]
-  prozen pull <document.qmd|sessionId> [pull options]
-  prozen log <document.qmd|sessionId> [log options]
-  prozen revoke <document.qmd|sessionId> [revoke options]
-  prozen restore <document.qmd|sessionId> [restore options]
-  prozen relay <config|status|serve|deploy|destroy|export> [relay options]
-
-Preview Options:
-  -p, --port <port>          Port to bind on (default: ${DEFAULT_PORT}, falling back to a free port if busy)
-      --host <host>          Host address to bind on (default: 127.0.0.1)
-  -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
-      --no-browser           Do not open a browser tab (default)
-      --render               Force a fresh Pass-1 shadow render on launch (bypassing persistent cache)
-      --full-render          Run a real full quarto render (or --render-cmd) before launching
-      --render-cmd <cmd>     Custom shell command for --full-render and the web UI Render button
-      --cache-loc <loc>      Where to keep Pass-1 rendered _files/: tmp (default) or adjacent
-      --no-cache             Disable persistent on-disk Pass-1 caching
-      --reuse-html [path]    Attach to an existing rendered HTML file instead of running Pass 1
-      --no-edit              Disable in-browser prose editing (read-only preview for external editors)
-      --quarto-bin <path>    Path to the quarto executable (default: quarto)
-      --quarto-args <args>   Extra space-separated arguments passed to quarto render
-  -v, --version              Show version
-  -h, --help                 Show this help message
-
-Remote Collaboration Commands (air-gapped Publish -> Collaborate -> Pull):
-  publish   Render locally and upload Pass-1 HTML, allowlisted assets, and prose to a Prozen Relay
-            (--relay, --token, --session, --new, --update, --editors, --commenters, --viewers,
-             --with-tokens, --require-token, --expires, --host-email, -m/--message)
-  ls        List published sessions (IDs, active/revoked status, document paths, and URLs)
-            ([document.qmd], --json, --local, --relay)
-  pull      Download & locally verify prose-only edits, 3-way merge onto disk
-            (--branch, --rev, --all-branches, --branch-prefix, --dry-run, --jj, --git, --allow-unsafe)
-  log       Show the remote revision tree, branches, authors, and diff stats (--json)
-  revoke    Immediately revoke collaborator access (history remains pullable & restorable)
-  restore   Re-enable collaborator access on a revoked session (--expires)
-  relay     Manage saved default relay profile, check health, or self-host a relay:
-              prozen relay config [--url <url>] [--token <secret> | --generate-token]
-                                  [--host-email <email>] [--header "Name: value"]
-                                  [--provider <name>] [--clear]
-              prozen relay status [--relay <url>] [--header "Name: value"]
-              prozen relay serve  [--port <8787>] [--host <0.0.0.0>] [--data-dir <./prozen-relay-data>]
-                                  [--token <secret>] [--host-email <email>]
-                                  [--s3-endpoint <url> --s3-bucket <name> --s3-access-key <id> --s3-secret-key <sec>]
-                                  [--oidc-issuer <url> --oidc-jwks-uri <url> --oidc-aud <aud>]
-                                  [--cf-team-domain <domain> --cf-aud <aud>]
-                                  [--trusted-email-header <Header-Name>]
-              prozen relay deploy  [cloudflare] [--name <prozen-relay>] [--bucket <prozen-relay-assets>]
-                                   [--domain <prozen.yourdomain.com>] [--no-workers-dev]
-                                   [--cf-team-domain <domain> --cf-aud <aud>] [--host-email <email>]
-                                   [--cli <wrangler|cf>] [--out-dir <dir>]
-              prozen relay destroy [cloudflare] [--yes] [--name <prozen-relay>] [--bucket <prozen-relay-assets>]
-                                   [--keep-bucket] [--keep-config] [--cli <wrangler|cf>]
-              prozen relay export  <cloudflare|docker> --out-dir <dir> [provider options]
-`);
+function printHelp(commandPath: string[] = []): void {
+  console.log(renderHelp(commandPath, { version: VERSION, defaultPort: DEFAULT_PORT }));
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {
@@ -299,7 +242,7 @@ function parseEmailList(raw: string): string[] {
 
 async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void> {
   if (argv.includes("-h") || argv.includes("--help")) {
-    printHelp();
+    printHelp([subcmd]);
     return;
   }
 
@@ -722,11 +665,34 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
 async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
   const action = argv[0];
   if (!action || action === "-h" || action === "--help") {
-    printHelp();
+    printHelp(["relay"]);
     return;
   }
 
   const rest = argv.slice(1);
+  if (action === "help") {
+    printHelp(["relay", ...rest]);
+    return;
+  }
+
+  if (rest.includes("-h") || rest.includes("--help")) {
+    const providerCandidate = rest.find((tok, idx) => {
+      if (tok.startsWith("-")) return false;
+      const prev = rest[idx - 1];
+      if (prev && prev.startsWith("-") && prev !== "--provider") return false;
+      return resolveHelpKey(["relay", action, tok]) !== null;
+    });
+    if (providerCandidate) {
+      printHelp(["relay", action, providerCandidate]);
+      return;
+    }
+    if (resolveHelpKey(["relay", action]) !== null) {
+      printHelp(["relay", action]);
+      return;
+    }
+    printHelp(["relay"]);
+    return;
+  }
   if (action === "config") {
     let url: string | undefined;
     let token: string | undefined;
@@ -759,7 +725,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       else if (arg === "--cf-client-secret") cfSecret = nextVal(arg);
       else if (arg === "--clear") clear = true;
       else if (arg === "-h" || arg === "--help") {
-        printHelp();
+        printHelp(["relay", "config"]);
         return;
       } else {
         throw new Error(`Unknown option for "relay config": ${arg}`);
@@ -849,7 +815,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       } else if (arg === "--cf-client-id") cfId = nextVal(arg);
       else if (arg === "--cf-client-secret") cfSecret = nextVal(arg);
       else if (arg === "-h" || arg === "--help") {
-        printHelp();
+        printHelp(["relay", "status"]);
         return;
       } else {
         throw new Error(`Unknown option for "relay status": ${arg}`);
@@ -926,7 +892,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       else if (arg === "--trusted-email-header") trustedEmailHeader = nextVal(arg);
       else if (arg === "--trusted-name-header") trustedNameHeader = nextVal(arg);
       else if (arg === "-h" || arg === "--help") {
-        printHelp();
+        printHelp(["relay", "serve"]);
         return;
       } else {
         throw new Error(`Unknown option for "relay serve": ${arg}`);
@@ -1059,7 +1025,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       else if (arg === "--skip-secret") skipSecret = true;
       else if (arg === "--port" || arg === "-p") port = Number(nextVal(arg));
       else if (arg === "-h" || arg === "--help") {
-        printHelp();
+        printHelp(provider ? ["relay", action, provider] : ["relay", action]);
         return;
       } else if (!arg.startsWith("-") && !provider) {
         provider = arg;
@@ -1181,7 +1147,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       else if (arg === "--cf-client-secret") cfClientSecret = nextVal(arg);
       else if (arg === "--cli") cliCmd = nextVal(arg).split(/\s+/).filter(Boolean);
       else if (arg === "-h" || arg === "--help") {
-        printHelp();
+        printHelp(provider ? ["relay", "destroy", provider] : ["relay", "destroy"]);
         return;
       } else if (!arg.startsWith("-") && !provider) {
         provider = arg;
@@ -1277,6 +1243,10 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   const first = rawArgv[0];
+  if (first === "help") {
+    printHelp(rawArgv.slice(1));
+    return;
+  }
   if (first === "relay") {
     await runRelayAdminSubcommand(rawArgv.slice(1));
     return;

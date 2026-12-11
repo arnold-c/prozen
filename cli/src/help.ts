@@ -1,0 +1,760 @@
+/**
+ * Color-coded, nested per-subcommand CLI help renderer for Prozen.
+ *
+ * Supports:
+ *   - `prozen --help` / `prozen help`
+ *   - `prozen <command> --help` (`publish`, `ls`, `pull`, `log`, `revoke`, `restore`, `relay`)
+ *   - `prozen relay <subcommand> --help` (`config`, `status`, `serve`, `deploy`, `destroy`, `export`)
+ *   - `prozen relay <deploy|destroy|export> <provider> --help` (`cloudflare`, `docker`)
+ *   - `prozen help [command...]`
+ */
+
+export interface HelpRenderOptions {
+  version?: string;
+  defaultPort?: number;
+  /** Override ANSI color detection (defaults to TTY check honoring NO_COLOR / FORCE_COLOR) */
+  color?: boolean;
+}
+
+interface HelpOptionItem {
+  flags: string;
+  arg?: string;
+  description: string;
+}
+
+interface HelpCommandItem {
+  name: string;
+  description: string;
+}
+
+interface HelpSection {
+  title: string;
+  kind: "commands" | "options";
+  items: HelpCommandItem[] | HelpOptionItem[];
+}
+
+interface HelpPage {
+  title: string;
+  summary: string;
+  usage: string[];
+  notes?: string[];
+  sections: HelpSection[];
+  examples?: string[];
+  footer?: string;
+}
+
+export function shouldUseColor(env: Record<string, string | undefined> = process.env): boolean {
+  if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") return false;
+  if (env.FORCE_COLOR !== undefined) return env.FORCE_COLOR !== "0";
+  return Boolean(process.stdout.isTTY);
+}
+
+interface AnsiPalette {
+  boldCyan: (s: string) => string;
+  boldYellow: (s: string) => string;
+  boldGreen: (s: string) => string;
+  cyan: (s: string) => string;
+  magenta: (s: string) => string;
+  dim: (s: string) => string;
+  bold: (s: string) => string;
+}
+
+function makePalette(enabled: boolean): AnsiPalette {
+  const wrap = (code: string) => (s: string) => (enabled ? `\x1b[${code}m${s}\x1b[0m` : s);
+  return {
+    boldCyan: wrap("1;36"),
+    boldYellow: wrap("1;33"),
+    boldGreen: wrap("1;32"),
+    cyan: wrap("36"),
+    magenta: wrap("35"),
+    dim: wrap("2"),
+    bold: wrap("1"),
+  };
+}
+
+function colorizeUsageLine(line: string, p: AnsiPalette): string {
+  // Highlight `prozen` + leading command tokens, `<placeholders>`, and `[options]`
+  const tokens = line.split(" ");
+  let seenPlaceholderOrFlag = false;
+  return tokens
+    .map((tok, idx) => {
+      if (idx === 0 && tok === "prozen") return p.boldCyan(tok);
+      if (!seenPlaceholderOrFlag && /^[a-z0-9-]+$/i.test(tok)) {
+        return p.boldGreen(tok);
+      }
+      seenPlaceholderOrFlag = true;
+      if (tok.startsWith("<") && tok.endsWith(">")) return p.magenta(tok);
+      if (tok.startsWith("[") && tok.endsWith("]")) return p.dim(tok);
+      if (tok.startsWith("-")) return p.cyan(tok);
+      return tok;
+    })
+    .join(" ");
+}
+
+function colorizeExampleLine(line: string, p: AnsiPalette): string {
+  const commentIdx = line.indexOf("  #");
+  const cmdPart = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+  const commentPart = commentIdx >= 0 ? line.slice(commentIdx) : "";
+
+  const coloredCmd = cmdPart
+    .split(" ")
+    .map((tok, idx) => {
+      if (idx === 0 && tok === "prozen") return p.boldCyan(tok);
+      if (tok.startsWith("-")) return p.cyan(tok);
+      if (tok.startsWith("<") && tok.endsWith(">")) return p.magenta(tok);
+      return tok;
+    })
+    .join(" ");
+
+  return `${p.dim("$")} ${coloredCmd}${commentPart ? p.dim(commentPart) : ""}`;
+}
+
+function renderPage(page: HelpPage, p: AnsiPalette, versionSuffix?: string): string {
+  const lines: string[] = [];
+
+  const titleLine = versionSuffix
+    ? `${p.boldCyan(page.title)} ${p.dim(`v${versionSuffix}`)} ${p.dim("—")} ${page.summary}`
+    : `${p.boldCyan(page.title)} ${p.dim("—")} ${page.summary}`;
+  lines.push(titleLine, "");
+
+  lines.push(p.boldYellow("Usage:"));
+  for (const u of page.usage) {
+    lines.push(`  ${colorizeUsageLine(u, p)}`);
+  }
+
+  if (page.notes && page.notes.length > 0) {
+    lines.push("");
+    for (const note of page.notes) {
+      lines.push(`  ${p.dim(note)}`);
+    }
+  }
+
+  for (const section of page.sections) {
+    lines.push("", p.boldYellow(`${section.title}:`));
+    if (section.kind === "commands") {
+      const items = section.items as HelpCommandItem[];
+      const width = Math.max(12, ...items.map((i) => i.name.length));
+      for (const item of items) {
+        const pad = " ".repeat(width - item.name.length + 2);
+        lines.push(`  ${p.boldGreen(item.name)}${pad}${item.description}`);
+      }
+    } else {
+      const items = section.items as HelpOptionItem[];
+      const plainLabels = items.map((i) => (i.arg ? `${i.flags} ${i.arg}` : i.flags));
+      const width = Math.max(18, ...plainLabels.map((l) => l.length));
+      items.forEach((item, idx) => {
+        const plain = plainLabels[idx]!;
+        const pad = " ".repeat(width - plain.length + 2);
+        const coloredFlags = item.arg
+          ? `${p.cyan(item.flags)} ${p.magenta(item.arg)}`
+          : p.cyan(item.flags);
+        lines.push(`  ${coloredFlags}${pad}${item.description}`);
+      });
+    }
+  }
+
+  if (page.examples && page.examples.length > 0) {
+    lines.push("", p.boldYellow("Examples:"));
+    for (const ex of page.examples) {
+      lines.push(`  ${colorizeExampleLine(ex, p)}`);
+    }
+  }
+
+  if (page.footer) {
+    lines.push("", p.dim(page.footer));
+  }
+
+  return lines.join("\n");
+}
+
+const RELAY_CONNECTION_OPTIONS: HelpOptionItem[] = [
+  { flags: "--relay, --url", arg: "<url>", description: "Override relay URL (default: ~/.config/prozen/relay.json)" },
+  { flags: "--token", arg: "<secret>", description: "Override host admin secret (or PROZEN_RELAY_TOKEN)" },
+  { flags: "-H, --header", arg: "<Name: val>", description: "Attach extra HTTP header (repeatable)" },
+  { flags: "--cf-client-id", arg: "<id>", description: "Cloudflare Access Service Token Client ID" },
+  { flags: "--cf-client-secret", arg: "<sec>", description: "Cloudflare Access Service Token Client Secret" },
+];
+
+const HELP_FLAG: HelpOptionItem = {
+  flags: "-h, --help",
+  description: "Show help for this command",
+};
+
+function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
+  return {
+    "": {
+      title: "prozen",
+      summary: "Fast keystroke-level live prose previewer & air-gapped collaborator for Quarto",
+      usage: [
+        "prozen <document.qmd> [preview options] [-- <quarto render args...>]",
+        "prozen <command> [options]",
+      ],
+      sections: [
+        {
+          title: "Preview Options",
+          kind: "options",
+          items: [
+            { flags: "-p, --port", arg: "<port>", description: `Port to bind on (default: ${defaultPort}, falls back if busy)` },
+            { flags: "--host", arg: "<host>", description: "Host address to bind on (default: 127.0.0.1)" },
+            { flags: "-o, --open", description: "Open browser automatically on startup" },
+            { flags: "--no-browser", description: "Do not open a browser tab (default)" },
+            { flags: "--render", description: "Force a fresh Pass-1 shadow render (bypass cache)" },
+            { flags: "--full-render", description: "Run a real full quarto render (or --render-cmd) first" },
+            { flags: "--render-cmd", arg: "<cmd>", description: "Custom shell command for --full-render / UI Render" },
+            { flags: "--cache-loc", arg: "<tmp|adjacent>", description: "Where to store Pass-1 _files/ cache (default: tmp)" },
+            { flags: "--no-cache", description: "Disable persistent on-disk Pass-1 caching" },
+            { flags: "--reuse-html", arg: "[path]", description: "Attach to an existing rendered HTML instead of Pass 1" },
+            { flags: "--no-edit, --read-only", description: "Disable in-browser prose editing (preview-only)" },
+            { flags: "--quarto-bin", arg: "<path>", description: "Path to the quarto executable (default: quarto)" },
+            { flags: "--quarto-args", arg: "<args>", description: "Extra space-separated args passed to quarto render" },
+            { flags: "-v, --version", description: "Show version" },
+            HELP_FLAG,
+          ],
+        },
+        {
+          title: "Remote Collaboration Commands",
+          kind: "commands",
+          items: [
+            { name: "publish", description: "Publish or refresh a Quarto document on a Prozen Relay" },
+            { name: "ls", description: "List published sessions (IDs, status, branches, URLs)" },
+            { name: "pull", description: "Verify & 3-way merge remote prose edits (single or all branches)" },
+            { name: "log", description: "Show remote revision tree, branches, authors, and diff stats" },
+            { name: "revoke", description: "Immediately disable collaborator access (keeps history pullable)" },
+            { name: "restore", description: "Re-enable collaborator access on a revoked session" },
+            { name: "relay", description: "Configure, check, self-host, deploy, destroy, or export a relay" },
+            { name: "help", description: "Show help for any command or nested subcommand" },
+          ],
+        },
+      ],
+      examples: [
+        "prozen paper.qmd -o                           # local live prose preview",
+        "prozen publish paper.qmd --editors a@uni.edu  # share via Zero Trust Access",
+        "prozen pull paper.qmd --all-branches          # pull all branches to jj/git",
+      ],
+      footer: "Run 'prozen <command> --help' or 'prozen help <command>' for command-specific options.",
+    },
+
+    publish: {
+      title: "prozen publish",
+      summary: "Render locally and publish Pass-1 HTML, allowlisted assets, and prose to a relay",
+      usage: ["prozen publish <document.qmd> [options] [-- <quarto render args...>]"],
+      sections: [
+        {
+          title: "Session & Access Control",
+          kind: "options",
+          items: [
+            { flags: "--session", arg: "<id>", description: "Target or name a specific remote session ID" },
+            { flags: "--new", description: "Create a brand-new isolated session even if one already exists" },
+            { flags: "--update", description: "Refresh Pass-1 HTML on an existing session (preserves prose)" },
+            { flags: "--title", arg: "<text>", description: "Custom display title for the session" },
+            { flags: "-m, --message", arg: "<msg>", description: "Revision message recorded in history" },
+            { flags: "-b, --branch", arg: "<name>", description: "Target a single branch when refreshing with --update" },
+            { flags: "--all-branches", description: "Refresh Pass-1 HTML across all branches on --update (default)" },
+            { flags: "--no-all-branches", description: "Refresh only the target branch on --update" },
+            { flags: "--host-email", arg: "<email>", description: "Host email granted 'host' role via Access/OIDC" },
+            { flags: "--editors", arg: "<emails>", description: "Comma-separated collaborator emails with edit+branch access" },
+            { flags: "--commenters", arg: "<emails>", description: "Comma-separated collaborator emails with comment-only access" },
+            { flags: "--viewers", arg: "<emails>", description: "Comma-separated collaborator emails with read-only access" },
+            { flags: "--with-tokens", description: "Generate capability invite tokens (?token=...) for URLs" },
+            { flags: "--require-token", description: "Require both OAuth/Access login AND a valid invite token" },
+            { flags: "--edit-token", arg: "<tok>", description: "Explicit editor capability token" },
+            { flags: "--comment-token", arg: "<tok>", description: "Explicit commenter capability token" },
+            { flags: "--view-token", arg: "<tok>", description: "Explicit viewer capability token" },
+            { flags: "--expires", arg: "<ttl|ISO>", description: "Session expiration (e.g. 7d, 24h, 30m, or ISO date)" },
+          ],
+        },
+        {
+          title: "Pass-1 Render Options",
+          kind: "options",
+          items: [
+            { flags: "--render", description: "Force a fresh Pass-1 shadow render (bypass cache)" },
+            { flags: "--full-render", description: "Run a full quarto render before Pass-1 publish" },
+            { flags: "--render-cmd", arg: "<cmd>", description: "Custom shell command for --full-render" },
+            { flags: "--reuse-html", arg: "[path]", description: "Reuse an existing rendered HTML instead of running Pass 1" },
+            { flags: "--no-cache", description: "Disable persistent Pass-1 disk cache" },
+            { flags: "--cache-loc", arg: "<tmp|adjacent>", description: "Where to keep Pass-1 _files/ cache (default: tmp)" },
+            { flags: "--quarto-bin", arg: "<path>", description: "Path to the quarto executable (default: quarto)" },
+            { flags: "--quarto-args", arg: "<args>", description: "Extra space-separated args passed to quarto render" },
+          ],
+        },
+        {
+          title: "Relay Connection",
+          kind: "options",
+          items: [...RELAY_CONNECTION_OPTIONS, HELP_FLAG],
+        },
+      ],
+      examples: [
+        "prozen publish paper.qmd --editors alice@uni.edu --commenters rev@uni.edu --expires 7d",
+        "prozen publish paper.qmd --update --render -m \"Updated figures\"",
+        "prozen publish paper.qmd --new --editors group2@lab.org  # separate isolated group",
+      ],
+    },
+
+    ls: {
+      title: "prozen ls",
+      summary: "List published Prozen sessions (merges local registry and remote relay index)",
+      usage: ["prozen ls [document.qmd|sessionId] [options]"],
+      notes: ["Alias: 'prozen list'. Use returned session IDs with pull/log/revoke/restore when a file has multiple sessions."],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [
+            { flags: "--json", description: "Output machine-readable JSON array" },
+            { flags: "--local", description: "Show only local ~/.config/prozen/published.json (skip remote query)" },
+            ...RELAY_CONNECTION_OPTIONS,
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen ls",
+        "prozen ls paper.qmd  # filter sessions for one document",
+        "prozen ls --json",
+      ],
+    },
+
+    pull: {
+      title: "prozen pull",
+      summary: "Download, locally verify prose-only invariant, and 3-way merge remote edits",
+      usage: ["prozen pull <document.qmd|sessionId> [options]"],
+      notes: ["Works even after 'prozen revoke'. If multiple sessions exist for a file, pass the session ID from 'prozen ls'."],
+      sections: [
+        {
+          title: "Branch & VCS Options",
+          kind: "options",
+          items: [
+            { flags: "-b, --branch", arg: "<name>", description: "Pull a specific remote branch (default: main)" },
+            { flags: "-r, --rev", arg: "<revId>", description: "Pull a specific historical revision snapshot" },
+            { flags: "--all-branches", description: "Pull EVERY remote branch into its own jj bookmark or git branch" },
+            { flags: "--branch-prefix", arg: "<pfx>", description: "Prefix for --all-branches names (default: prozen/)" },
+            { flags: "--jj", description: "Single branch: create a new jj change; --all-branches: force jj bookmarks" },
+            { flags: "--git", description: "With --all-branches: force git branches (requires clean working tree)" },
+          ],
+        },
+        {
+          title: "Safety & Preview",
+          kind: "options",
+          items: [
+            { flags: "--dry-run", description: "Show diffs, stats, and open comments without writing files or VCS" },
+            { flags: "--allow-unsafe", description: "Bypass local prose-only & file-allowlist security checks (inspect only)" },
+          ],
+        },
+        {
+          title: "Relay Connection",
+          kind: "options",
+          items: [...RELAY_CONNECTION_OPTIONS, HELP_FLAG],
+        },
+      ],
+      examples: [
+        "prozen pull paper.qmd --dry-run",
+        "prozen pull paper.qmd --jj",
+        "prozen pull paper.qmd --all-branches             # auto-detects jj or git",
+        "prozen pull paper-0cfb551b --branch alt-draft --dry-run",
+      ],
+    },
+
+    log: {
+      title: "prozen log",
+      summary: "Show the remote revision DAG, branches, verified authors, and diff stats",
+      usage: ["prozen log <document.qmd|sessionId> [options]"],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [
+            { flags: "--json", description: "Output raw revision tree JSON" },
+            ...RELAY_CONNECTION_OPTIONS,
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen log paper.qmd",
+        "prozen log paper-0cfb551b --json",
+      ],
+    },
+
+    revoke: {
+      title: "prozen revoke",
+      summary: "Immediately disable collaborator access on a shared session (returns 410 Gone)",
+      usage: ["prozen revoke <document.qmd|sessionId> [options]"],
+      notes: [
+        "Edit history stays intact on the relay so you can still run 'prozen log', 'prozen pull', or 'prozen restore'.",
+        "If multiple sessions exist for a file, run 'prozen ls' and pass the exact session ID.",
+      ],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [...RELAY_CONNECTION_OPTIONS, HELP_FLAG],
+        },
+      ],
+      examples: [
+        "prozen revoke paper.qmd",
+        "prozen revoke paper-0cfb551b",
+      ],
+    },
+
+    restore: {
+      title: "prozen restore",
+      summary: "Re-enable collaborator access on a previously revoked session",
+      usage: ["prozen restore <document.qmd|sessionId> [options]"],
+      notes: [
+        "Restores web access with all branches, revision history, comments, and tokens preserved.",
+        "If multiple sessions exist for a file, run 'prozen ls' and pass the exact session ID.",
+      ],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [
+            { flags: "--expires", arg: "<ttl|ISO>", description: "Optionally set or extend session expiration (e.g. 7d, 24h)" },
+            ...RELAY_CONNECTION_OPTIONS,
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen restore paper.qmd",
+        "prozen restore paper-0cfb551b --expires 7d",
+      ],
+    },
+
+    relay: {
+      title: "prozen relay",
+      summary: "Manage relay configuration, check health, self-host, deploy, destroy, or export",
+      usage: ["prozen relay <subcommand> [options]"],
+      sections: [
+        {
+          title: "Subcommands",
+          kind: "commands",
+          items: [
+            { name: "config", description: "View, update, or clear saved profile (~/.config/prozen/relay.json)" },
+            { name: "status", description: "Check relay health, configured URL, token, and auth headers" },
+            { name: "serve", description: "Self-host a persistent Prozen relay (local disk or S3 + OIDC/Access)" },
+            { name: "deploy", description: "Deploy Worker + SQLite Durable Objects + R2 bucket to Cloudflare" },
+            { name: "destroy", description: "Purge R2 & tear down a deployed Cloudflare relay + local config" },
+            { name: "export", description: "Export standalone Cloudflare or Docker + Caddy deployment bundles" },
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay deploy cloudflare --domain prozen.yourdomain.com --host-email you@yourdomain.com",
+        "prozen relay status",
+        "prozen relay destroy cloudflare --yes",
+      ],
+      footer: "Run 'prozen relay <subcommand> --help' for subcommand-specific options.",
+    },
+
+    "relay config": {
+      title: "prozen relay config",
+      summary: "Inspect, save, or clear your default relay profile (~/.config/prozen/relay.json, mode 0600)",
+      usage: ["prozen relay config [options]"],
+      notes: ["Run with no flags to print the current saved profile (secret is masked)."],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [
+            { flags: "--url, --relay", arg: "<url>", description: "Save default relay base URL" },
+            { flags: "--token", arg: "<secret>", description: "Save host admin secret (PROZEN_HOST_SECRET)" },
+            { flags: "--generate-token", description: "Generate and save a random 64-char hex host secret" },
+            { flags: "--host-email", arg: "<email>", description: "Save default host email for browser login attribution" },
+            { flags: "--provider", arg: "<name>", description: "Optional provider label (e.g. cloudflare, self-hosted)" },
+            { flags: "-H, --header", arg: "<Name: val>", description: "Add/merge a custom auth header (repeatable)" },
+            { flags: "--replace-headers", description: "Replace all saved headers instead of merging" },
+            { flags: "--cf-client-id", arg: "<id>", description: "Save Cloudflare Access Service Token Client ID header" },
+            { flags: "--cf-client-secret", arg: "<sec>", description: "Save Cloudflare Access Service Token Client Secret header" },
+            { flags: "--clear", description: "Delete ~/.config/prozen/relay.json" },
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay config",
+        "prozen relay config --url https://prozen.yourdomain.com --generate-token --host-email you@uni.edu",
+        "prozen relay config --clear",
+      ],
+    },
+
+    "relay status": {
+      title: "prozen relay status",
+      summary: "Check connectivity, /health status, and active auth headers for your relay",
+      usage: ["prozen relay status [options]"],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [...RELAY_CONNECTION_OPTIONS, HELP_FLAG],
+        },
+      ],
+      examples: [
+        "prozen relay status",
+        "prozen relay status --relay https://prozen.yourdomain.com",
+      ],
+    },
+
+    "relay serve": {
+      title: "prozen relay serve",
+      summary: "Run a self-hosted persistent Prozen relay (no Cloudflare lock-in)",
+      usage: ["prozen relay serve [options]"],
+      notes: ["All options also read from corresponding environment variables (PORT, PROZEN_HOST_SECRET, PROZEN_S3_*, PROZEN_OIDC_*, CF_ACCESS_*)."],
+      sections: [
+        {
+          title: "Server & Local Storage",
+          kind: "options",
+          items: [
+            { flags: "-p, --port", arg: "<port>", description: "HTTP/WS port to listen on (default: 8787)" },
+            { flags: "--host", arg: "<host>", description: "Bind address (default: 0.0.0.0)" },
+            { flags: "--data-dir", arg: "<dir>", description: "Directory for SQLite session DBs & local assets (default: ./prozen-relay-data)" },
+            { flags: "--token, --host-secret", arg: "<sec>", description: "Required host admin secret (min 16 chars; or PROZEN_HOST_SECRET)" },
+            { flags: "--host-email", arg: "<email>", description: "Host email granted 'host' role via OIDC/Access/Proxy" },
+          ],
+        },
+        {
+          title: "S3-Compatible Object Storage (optional)",
+          kind: "options",
+          items: [
+            { flags: "--s3-endpoint", arg: "<url>", description: "S3 endpoint (AWS S3, Backblaze B2, Tigris, R2, MinIO, DO Spaces)" },
+            { flags: "--s3-bucket", arg: "<name>", description: "Private S3 bucket name for Pass-1 assets" },
+            { flags: "--s3-region", arg: "<region>", description: "S3 signing region (default: us-east-1)" },
+            { flags: "--s3-access-key", arg: "<id>", description: "S3 Access Key ID (or PROZEN_S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)" },
+            { flags: "--s3-secret-key", arg: "<sec>", description: "S3 Secret Access Key (or PROZEN_S3_SECRET_ACCESS_KEY)" },
+            { flags: "--s3-prefix", arg: "<prefix>", description: "Optional object key prefix inside the bucket" },
+            { flags: "--s3-virtual-host", description: "Use virtual-host-style S3 URLs instead of path-style" },
+          ],
+        },
+        {
+          title: "Authentication (optional; defaults to capability tokens)",
+          kind: "options",
+          items: [
+            { flags: "--oidc-issuer", arg: "<url>", description: "OIDC JWT issuer URL (Auth0, Keycloak, Authentik, Okta)" },
+            { flags: "--oidc-jwks-uri", arg: "<url>", description: "OIDC RS256 JWKS endpoint URL" },
+            { flags: "--oidc-aud", arg: "<aud>", description: "Expected OIDC JWT audience claim" },
+            { flags: "--oidc-header", arg: "<header>", description: "Custom HTTP header carrying the OIDC JWT" },
+            { flags: "--oidc-cookie", arg: "<name>", description: "Optional cookie name carrying the OIDC JWT" },
+            { flags: "--cf-team-domain", arg: "<dom>", description: "Cloudflare Access team domain (<team>.cloudflareaccess.com)" },
+            { flags: "--cf-aud", arg: "<aud>", description: "Cloudflare Access Application AUD tag" },
+            { flags: "--trusted-email-header", arg: "<hdr>", description: "Verified email header from locked-down proxy (e.g. Remote-Email)" },
+            { flags: "--trusted-name-header", arg: "<hdr>", description: "Optional display name header from proxy (e.g. Remote-Name)" },
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay serve --port 8787 --data-dir /var/lib/prozen --token \"$PROZEN_HOST_SECRET\"",
+        "prozen relay serve --s3-endpoint https://s3.us-west-004.backblazeb2.com --s3-bucket my-prozen ...",
+      ],
+    },
+
+    "relay deploy": {
+      title: "prozen relay deploy",
+      summary: "Deploy the embedded Prozen Relay Worker + SQLite Durable Objects + private R2 bucket to Cloudflare",
+      usage: ["prozen relay deploy [cloudflare] [options]"],
+      notes: [
+        "Settings (domain, --no-workers-dev, Zero Trust Access tags, Service Token) are saved in ~/.config/prozen/relay.json and preserved across future upgrade deploys.",
+      ],
+      sections: [
+        {
+          title: "Providers",
+          kind: "commands",
+          items: [
+            { name: "cloudflare", description: "Cloudflare Workers + SQLite Durable Objects + R2 (default)" },
+          ],
+        },
+        {
+          title: "Worker & Domain",
+          kind: "options",
+          items: [
+            { flags: "--name, --worker-name", arg: "<name>", description: "Cloudflare Worker name (default: prozen-relay)" },
+            { flags: "--bucket", arg: "<name>", description: "Private R2 bucket name (default: prozen-relay-assets)" },
+            { flags: "--domain", arg: "<host>", description: "Attach Custom Domain (e.g. prozen.yourdomain.com)" },
+            { flags: "--no-workers-dev", description: "Disable the unprotected *.workers.dev route" },
+            { flags: "--workers-dev", description: "Re-enable the *.workers.dev route" },
+            { flags: "--host-email", arg: "<email>", description: "Host email for browser login & edit attribution" },
+            { flags: "--token", arg: "<secret>", description: "Explicit PROZEN_HOST_SECRET (auto-generated if omitted)" },
+          ],
+        },
+        {
+          title: "Cloudflare Zero Trust Access & OIDC",
+          kind: "options",
+          items: [
+            { flags: "--cf-team-domain", arg: "<dom>", description: "Zero Trust team domain (<team>.cloudflareaccess.com)" },
+            { flags: "--cf-aud", arg: "<aud>", description: "Access Application Audience (AUD) tag" },
+            { flags: "--cf-client-id", arg: "<id>", description: "Service Token Client ID (saved to relay.json)" },
+            { flags: "--cf-client-secret", arg: "<sec>", description: "Service Token Client Secret (saved to relay.json)" },
+            { flags: "--oidc-issuer", arg: "<url>", description: "Generic OIDC issuer URL (alternative to Cloudflare Access)" },
+            { flags: "--oidc-jwks-uri", arg: "<url>", description: "Generic OIDC RS256 JWKS URI" },
+            { flags: "--oidc-aud", arg: "<aud>", description: "Generic OIDC expected audience" },
+          ],
+        },
+        {
+          title: "Advanced",
+          kind: "options",
+          items: [
+            { flags: "--skip-bucket", description: "Skip creating the R2 bucket (use on upgrades)" },
+            { flags: "--skip-secret", description: "Skip uploading PROZEN_HOST_SECRET (use on upgrades)" },
+            { flags: "--cli", arg: "<cmd>", description: "Override Cloudflare CLI command (e.g. 'wrangler' or 'cf')" },
+            { flags: "-o, --out-dir", arg: "<dir>", description: "Keep materialized worker bundle in this directory" },
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay deploy cloudflare --domain prozen.yourdomain.com --host-email you@yourdomain.com",
+        "prozen relay deploy cloudflare --skip-bucket --skip-secret  # upgrade keeping saved settings",
+      ],
+      footer: "See 'prozen relay destroy --help' to tear down, or 'prozen relay export --help' to eject files.",
+    },
+
+    "relay destroy": {
+      title: "prozen relay destroy",
+      summary: "Purge R2 objects, delete the Cloudflare Worker & R2 bucket, and clear local config",
+      usage: ["prozen relay destroy [cloudflare] [options]"],
+      notes: ["Runs in safe dry-run mode unless --yes (-y) is passed."],
+      sections: [
+        {
+          title: "Providers",
+          kind: "commands",
+          items: [
+            { name: "cloudflare", description: "Tear down Cloudflare Worker + R2 bucket + local config (default)" },
+          ],
+        },
+        {
+          title: "Teardown Options",
+          kind: "options",
+          items: [
+            { flags: "-y, --yes", description: "Confirm and execute destructive teardown" },
+            { flags: "--name, --worker-name", arg: "<name>", description: "Worker name to delete (default: saved or prozen-relay)" },
+            { flags: "--bucket", arg: "<name>", description: "R2 bucket name to purge & delete (default: saved or prozen-relay-assets)" },
+            { flags: "--keep-bucket", description: "Delete the Worker (stop serving) but keep the R2 bucket" },
+            { flags: "--keep-config", description: "Keep ~/.config/prozen/relay.json and published.json intact" },
+            { flags: "--cli", arg: "<cmd>", description: "Override Cloudflare CLI command (default: auto-detect wrangler)" },
+          ],
+        },
+        {
+          title: "Relay Connection (for remote R2 purge)",
+          kind: "options",
+          items: [...RELAY_CONNECTION_OPTIONS, HELP_FLAG],
+        },
+      ],
+      examples: [
+        "prozen relay destroy cloudflare                # dry-run preview",
+        "prozen relay destroy cloudflare --yes          # full teardown",
+        "prozen relay destroy cloudflare --yes --keep-bucket",
+      ],
+    },
+
+    "relay export": {
+      title: "prozen relay export",
+      summary: "Export standalone relay deployment files without deploying immediately",
+      usage: ["prozen relay export <cloudflare|docker> [options]"],
+      sections: [
+        {
+          title: "Providers",
+          kind: "commands",
+          items: [
+            { name: "cloudflare", description: "Export worker.mjs, worker-assets.mjs, and wrangler.toml" },
+            { name: "docker", description: "Export Dockerfile, docker-compose.yml, Caddyfile, and .env.example" },
+          ],
+        },
+        {
+          title: "Common Options",
+          kind: "options",
+          items: [
+            { flags: "-o, --out-dir", arg: "<dir>", description: "Output directory (default: ./prozen-relay-cf or ./prozen-relay-docker)" },
+            { flags: "--domain", arg: "<host>", description: "Custom domain for wrangler.toml or Caddyfile" },
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay export cloudflare --out-dir ./my-relay --domain prozen.yourdomain.com",
+        "prozen relay export docker --out-dir ./relay-docker --domain prozen.yourdomain.com",
+      ],
+      footer: "Run 'prozen relay export <cloudflare|docker> --help' for provider-specific options.",
+    },
+
+    "relay export cloudflare": {
+      title: "prozen relay export cloudflare",
+      summary: "Export a standalone Cloudflare Worker bundle (worker.mjs, worker-assets.mjs, wrangler.toml)",
+      usage: ["prozen relay export cloudflare [options]"],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [
+            { flags: "-o, --out-dir", arg: "<dir>", description: "Output directory (default: ./prozen-relay-cf)" },
+            { flags: "--name, --worker-name", arg: "<name>", description: "Cloudflare Worker name (default: prozen-relay)" },
+            { flags: "--bucket", arg: "<name>", description: "Private R2 bucket name (default: prozen-relay-assets)" },
+            { flags: "--domain", arg: "<host>", description: "Custom Domain route in wrangler.toml" },
+            { flags: "--no-workers-dev", description: "Set workers_dev = false in wrangler.toml" },
+            { flags: "--workers-dev", description: "Keep workers_dev enabled" },
+            { flags: "--host-email", arg: "<email>", description: "Set PROZEN_HOST_EMAIL in [vars]" },
+            { flags: "--cf-team-domain", arg: "<dom>", description: "Set CF_ACCESS_TEAM_DOMAIN in [vars]" },
+            { flags: "--cf-aud", arg: "<aud>", description: "Set CF_ACCESS_AUD in [vars]" },
+            { flags: "--oidc-issuer", arg: "<url>", description: "Set PROZEN_OIDC_ISSUER in [vars]" },
+            { flags: "--oidc-jwks-uri", arg: "<url>", description: "Set PROZEN_OIDC_JWKS_URI in [vars]" },
+            { flags: "--oidc-aud", arg: "<aud>", description: "Set PROZEN_OIDC_AUD in [vars]" },
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay export cloudflare --out-dir ./my-relay --domain prozen.yourdomain.com --no-workers-dev",
+      ],
+    },
+
+    "relay export docker": {
+      title: "prozen relay export docker",
+      summary: "Export a self-hosted Docker + Caddy bundle running 'prozen relay serve'",
+      usage: ["prozen relay export docker [options]"],
+      sections: [
+        {
+          title: "Options",
+          kind: "options",
+          items: [
+            { flags: "-o, --out-dir", arg: "<dir>", description: "Output directory (default: ./prozen-relay-docker)" },
+            { flags: "--domain", arg: "<host>", description: "Public domain written to Caddyfile (default: prozen.example.com)" },
+            { flags: "-p, --port", arg: "<port>", description: "Internal relay container port (default: 8787)" },
+            HELP_FLAG,
+          ],
+        },
+      ],
+      examples: [
+        "prozen relay export docker --out-dir ./prozen-relay-docker --domain prozen.yourdomain.com",
+      ],
+    },
+  };
+}
+
+const PATH_ALIASES: Record<string, string> = {
+  list: "ls",
+  "relay deploy cloudflare": "relay deploy",
+  "relay destroy cloudflare": "relay destroy",
+};
+
+export function resolveHelpKey(commandPath: string[]): string | null {
+  const normalized = commandPath
+    .map((p) => p.trim().toLowerCase())
+    .filter((p) => p && !p.startsWith("-"));
+  const rawKey = normalized.join(" ");
+  const key = PATH_ALIASES[rawKey] ?? rawKey;
+  const pages = buildHelpPages(4343);
+  return key in pages ? key : null;
+}
+
+export function renderHelp(commandPath: string[] = [], options: HelpRenderOptions = {}): string {
+  const defaultPort = options.defaultPort ?? 4343;
+  const pages = buildHelpPages(defaultPort);
+  const key = resolveHelpKey(commandPath);
+  if (key === null) {
+    throw new Error(
+      `Unknown help topic "${commandPath.join(" ")}". Run 'prozen --help' to list available commands.`,
+    );
+  }
+  const useColor = options.color ?? shouldUseColor();
+  const palette = makePalette(useColor);
+  return renderPage(pages[key]!, palette, key === "" ? options.version : undefined);
+}
