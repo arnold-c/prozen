@@ -12,7 +12,7 @@ Everything runs from the **single `prozen` binary** (no cloned git repo required
 
 | Mode | How collaborators authenticate | Best for |
 | --- | --- | --- |
-| **Cloudflare Zero Trust Access** *(recommended)* | Email One-Time PIN, GitHub OAuth, or Google OAuth (with 2FA/passkeys). Edge blocks unauthenticated traffic **and** the Worker cryptographically verifies the RS256 Cloudflare Access JWT + per-paper `--editors` / `--commenters` / `--viewers` allowlist. Author names/emails are locked to verified identities. | Sharing manuscripts securely with collaborators. |
+| **Cloudflare Zero Trust Access** *(recommended)* | Email One-Time PIN, GitHub OAuth, or Google OAuth (with 2FA/passkeys). Edge blocks unauthenticated traffic **and** the Worker cryptographically verifies the RS256 Cloudflare Access JWT + per-paper `--editors` / `--commenters` / `--viewers` allowlist. Verified emails are cryptographically locked (collaborators can customize their display-name label without affecting access control). | Sharing manuscripts securely with collaborators. |
 | **Zero Trust Access + Invite Token** (`--editors ... --with-tokens --require-token`) | Requires **both** a verified OAuth/OTP login on the allowlist **and** the per-session capability token. | Extra defense-in-depth for sensitive drafts. |
 | **Token-Only Mode** (`--with-tokens`, no Zero Trust) | Unlisted secret URL (`?token=...`). **Not** tied to any Cloudflare login—anyone who has the link can open it and pick a display name per tab. | Quick smoke tests before setting up Zero Trust. |
 | **Self-Hosted OIDC / Proxy Auth** (`prozen relay serve`) | Generic OIDC RS256 JWKS (Auth0, Keycloak, Authentik, Okta) or trusted reverse-proxy headers (Authelia, OAuth2-Proxy, Tailscale). | Teams running their own infrastructure. |
@@ -47,7 +47,14 @@ Typical academic and small-team usage fits inside Cloudflare's **$0 Free tier**:
 
 ## From-Scratch Setup: Cloudflare Workers + R2 + Zero Trust Access
 
-### Step 1: Authenticate Wrangler Once
+> **One-time infrastructure setup vs. everyday sharing:**
+>
+> | Phase | Steps | Frequency |
+> | --- | --- | --- |
+> | **Infrastructure setup** | **Steps 1–5** (`wrangler login`, activate R2, `prozen relay deploy cloudflare`, Zero Trust Access) | **Once per relay** *(never repeat per paper; only re-run `prozen relay deploy cloudflare --skip-bucket --skip-secret` when upgrading the `prozen` binary)* |
+> | **Sharing documents** | **Step 6** (`prozen publish`, `prozen pull`, `prozen log`, `prozen revoke`, `prozen restore`) | **Per document / project** *(run from any `.qmd` directory whenever you share or refresh a manuscript)* |
+
+### Step 1 (One-Time): Authenticate Wrangler Once
 
 From any directory in your terminal:
 
@@ -65,7 +72,7 @@ bunx wrangler whoami
 
 ---
 
-### Step 2: Activate R2 Once in the Cloudflare Dashboard
+### Step 2 (One-Time): Activate R2 Once in the Cloudflare Dashboard
 
 1. Open the [Cloudflare Dashboard](https://dash.cloudflare.com/).
 2. Go to **Storage & Databases → R2 Object Storage** and click **Purchase R2 Plan** (the free tier is $0/month up to 10 GB; Cloudflare just requires a billing method on file).
@@ -75,7 +82,7 @@ bunx wrangler whoami
 
 ---
 
-### Step 3: Deploy the Relay Worker & Custom Domain
+### Step 3 (One-Time): Deploy the Relay Worker & Custom Domain
 
 Run this command from any directory, replacing `prozen.yourdomain.com` with your desired subdomain and `you@yourdomain.com` with the email you want to sign in with:
 
@@ -111,7 +118,7 @@ prozen relay status
 
 ---
 
-### Step 4: Configure Cloudflare Zero Trust Access (OAuth + 2FA + Email OTP)
+### Step 4 (One-Time): Configure Cloudflare Zero Trust Access (OAuth + 2FA + Email OTP)
 
 Zero Trust Access sits at Cloudflare's edge in front of `prozen.yourdomain.com` so unauthenticated visitors never even reach your Worker. Inside the Worker, Prozen **also** cryptographically verifies the signed RS256 Access JWT on every HTTP and WebSocket request (defense-in-depth).
 
@@ -122,13 +129,11 @@ Zero Trust Access sits at Cloudflare's edge in front of `prozen.yourdomain.com` 
    - Choose a team name (for example `myresearchlab`) → your team domain becomes **`myresearchlab.cloudflareaccess.com`**.
    - Select the **Zero Trust Free** plan ($0/month, up to 50 users).
 
-#### 4b. Configure Login Methods (Identity Providers)
+#### 4b. Configure External OAuth Login Methods *(Optional — skip if using Email One-time PIN only)*
 
-Open **Settings → Authentication → Login methods** *(or **Integrations → Identity providers** in newer dashboard layouts)*:
-- **One-time PIN** is enabled by default—collaborators enter their email and receive a 6-digit login code. This works for any university or company email with zero extra configuration.
-- *(Recommended)* Click **Add new** to also enable **GitHub** and/or **Google** OAuth so collaborators can sign in with their existing accounts (automatically inheriting their GitHub/Google 2FA and passkeys).
+**One-time PIN** is already created by default and can be selected directly inside the Application setup in Step 4d—you can skip this step completely if you only want Email One-time PIN login.
 
-> Is this actually needed?? Isn't this just created through the ZT application interface?
+If you also want one-click **GitHub** or **Google** OAuth (so collaborators inherit their existing 2FA/passkeys), configure those once under **Integrations → Identity providers** *(older UI: **Settings → Authentication → Login methods**) → **Add new***. Once added here, they become selectable in Step 4d.
 
 #### 4c. Create a Service Token for Your Local `prozen` CLI
 
@@ -139,9 +144,7 @@ Because Zero Trust puts a login gate in front of `prozen.yourdomain.com`, your l
 3. Copy **both** values immediately into your password manager (the secret is only shown once; newer secrets may start with `cfast_`):
    - **Client ID** (`CF-Access-Client-Id`)
    - **Client Secret** (`CF-Access-Client-Secret`)
-
-
-> May need to manually rotate the secret if it doesn't pop up (mine didn't).
+   - *Tip:* If the Client Secret popup doesn't appear immediately after creation, click **Rotate** (or **Refresh**) on the Service Token to generate and display a fresh secret.
 
 #### 4d. Create the Self-Hosted Application & Two Policies
 
@@ -157,17 +160,18 @@ Because Zero Trust puts a login gate in front of `prozen.yourdomain.com`, your l
      - **Action:** `Allow`
      - **Include rule:** **Emails** (include your `--host-email` plus your collaborators' emails) and/or **Emails ending in** (e.g. `@university.edu`) or **GitHub Organizations**.
      - *Tip:* Allowing a broader domain like `@university.edu` at the Access layer is safe—each published Prozen session still enforces its own exact per-document `--editors` / `--commenters` / `--viewers` allowlist inside the Worker.
+     - *Important (Cloudflare account email):* If your Cloudflare Dashboard login/billing email is different from your `--host-email`, **do not** add your Cloudflare billing email to this policy (and uncheck the built-in **Cloudflare** login method below)—otherwise your active Cloudflare Dashboard session can mint an Access cookie for that billing email and trigger `403 Account <cf-email> is not authorized`. If you *do* want to sign in with your Cloudflare account email, either set it as `--host-email` or include it in `--editors`.
    - **Policy 2 — Local `prozen` CLI access (Service Token):**
      - **Policy name:** `Host CLI Service Auth`
      - **Action:** **`Service Auth`** *(important: choose **`Service Auth`**, NOT **`Allow`**, otherwise CLI requests get redirected to the HTML login page!)*
      - **Include rule:** **Service Token** → select `prozen-host-cli`.
-4. **Login methods:** Confirm **One-time PIN** (and GitHub/Google if configured) are enabled for this application.
+4. **Login methods:** Enable **One-time PIN** (and GitHub/Google if configured in 4b). Uncheck the built-in **Cloudflare** login method unless you intentionally want to sign in with your Cloudflare account email.
 5. Save the application.
 6. Open the **Prozen Relay** application **Additional settings** and copy its **Application Audience (AUD) Tag** (a 64-character hex string).
 
 ---
 
-### Step 5: Enable Zero Trust Verification on the Worker & Disable `*.workers.dev`
+### Step 5 (One-Time): Enable Zero Trust Verification on the Worker & Disable `*.workers.dev`
 
 Re-deploy once to wire `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` into the Worker, shut off the unprotected `*.workers.dev` route, and save your Service Token headers into `~/.config/prozen/relay.json` (mode `0600`):
 
@@ -187,13 +191,13 @@ prozen relay deploy cloudflare \
 
 All of these deploy settings (`customDomain`, `workersDev`, `cfAccessTeamDomain`, `cfAccessAud`, `hostEmail`, and Service Token headers) are now saved in `~/.config/prozen/relay.json`, so you will not need to re-type them on future upgrades.
 
-> When you navigate to `Build > Compute > Workers & Pages > prozen-relay > Domains` you'll see that the `*workers.dev` domains have been disabled.
+> **Verify in the Dashboard:** Under **Build → Compute → Workers & Pages → `prozen-relay` → Settings → Domains & Routes**, you should see your custom domain active and `*.workers.dev` disabled.
 
 ---
 
-### Step 6: Verify Zero Trust Access End-to-End
+### Step 6 (Per-Document): Verify End-to-End & Share a Quarto Document
 
-Run through this checklist to confirm every security layer is active:
+Steps 1–5 are now completely done. Sub-steps **6.1–6.3** are a quick one-time verification; **6.4–6.6** are the everyday commands you run whenever you publish, refresh, pull, or revoke a manuscript.
 
 #### 1. Confirm unauthenticated requests are blocked at Cloudflare's edge
 
@@ -252,9 +256,15 @@ prozen publish paper.qmd \
 
 1. Open `https://prozen.yourdomain.com/s/paper-xxxxxxxx` in a **Private / Incognito** browser window.
 2. You should be redirected to Cloudflare Access (One-Time PIN / GitHub / Google). Sign in with your `--host-email` or an email from `--editors`.
-3. Open the **History** drawer in Prozen: the top identity badge should display **`Signed in as <Your Name> (<your-email>)`** (locked to your verified Access identity—not an editable "Collaborator" field).
-4. Make a prose edit or add a comment (select text → **Comment**, or open **Comments**). Your verified name/email should appear on the revision, comment, and live branch presence pill.
+3. Open the **History** (or **Comments**) drawer in Prozen: your verified email badge should display **`Signed in as <your-email>`** alongside an editable **Display name** label (purely cosmetic—changing your display label never affects your verified email or access policies).
+4. Make a prose edit or add a comment (select text → **+ Comment**, or open **Comments**). Commented passages display a bubble indicator in the right margin—hover it to highlight the quoted text and resolve/delete/reply inline, or click it to jump to the thread in the Comments sidebar.
 5. *(Optional negative test)* Sign in using another private window with an email that passes your Cloudflare Access policy (e.g. another `@university.edu` address) but is **not** in `--editors`/`--commenters`/`--viewers`/`--host-email`. The Worker should block it with `403 Account <email> is not authorized for this Prozen session`.
+
+> **Switching accounts / logging out of Cloudflare Access in your browser:**
+> Cloudflare Access caches **two** `CF_Authorization` cookies (an application cookie on `prozen.yourdomain.com` and a global team cookie on `<team>.cloudflareaccess.com`). To force a clean account switch in a normal browser window, visit **both** logout URLs:
+> - App logout: `https://prozen.yourdomain.com/cdn-cgi/access/logout`
+> - Global team logout: `https://<team>.cloudflareaccess.com/cdn-cgi/access/logout`
+> - Inspect who Cloudflare currently thinks you are: `https://prozen.yourdomain.com/cdn-cgi/access/get-identity`
 
 #### 6. Test the full Publish → Refresh → Log → Pull → Revoke cycle
 
@@ -276,8 +286,10 @@ prozen log paper.qmd
 # Preview diffs safely before modifying any local files:
 prozen pull paper.qmd --dry-run
 
-# Pull verified prose-only edits from the default branch with 3-way merge into a fresh jj change:
-prozen pull paper.qmd --jj
+# Pull verified prose-only edits from the default branch with 3-way merge:
+prozen pull paper.qmd                   # writes merged edits to your working copy (no VCS commit)
+prozen pull paper.qmd --jj              # creates a fresh jj change (`jj new -m ...`) before writing
+prozen pull paper.qmd --git             # writes & creates a dedicated git commit (requires clean index)
 
 # Pull ALL remote Prozen branches at once into dedicated jj bookmarks or git branches
 # (auto-detects jj or git; creates `prozen/<branch>` bookmarks/branches and restores your working copy):
@@ -329,7 +341,7 @@ prozen ls
 
 ### Inspecting or Changing `~/.config/prozen/relay.json`
 
-`prozen` resolves relay settings in this order: **explicit CLI flags > environment variables (`PROZEN_RELAY_URL`, `PROZEN_RELAY_TOKEN`, `PROZEN_HOST_EMAIL`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`) > `~/.config/prozen/relay.json`**.
+`prozen` resolves relay settings in this order: **explicit CLI flags > environment variables (`PROZEN_RELAY_URL`, `PROZEN_RELAY_TOKEN`, `PROZEN_HOST_EMAIL`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`) > configured secret backend (`.env` / `age` / `pass-cli`) > `~/.config/prozen/relay.json`**.
 
 ```bash
 # View your saved profile (host secret is masked)
@@ -342,6 +354,76 @@ prozen relay config --cf-client-id <new-id> --cf-client-secret <new-secret>
 # Clear the saved profile
 prozen relay config --clear
 ```
+
+### Securing Local Relay Secrets (`.env`, `age`, Proton Pass `pass-cli`, 1Password)
+
+By default, `prozen relay deploy` stores `hostToken` and Service Token headers in `~/.config/prozen/relay.json` (`0600` permissions). You can instead store secrets in a dedicated `.env` file, an [`age`](https://github.com/FiloSottile/age)-encrypted file, or inject them directly from a password manager like [Proton Pass `pass-cli run`](https://developer.proton.me/pass-cli/reference/run) or 1Password (`op run`)—either **before initial deploy** (`init`) or by **migrating an existing setup later** (`migrate`):
+
+```bash
+# Inspect your current secrets backend and whether plaintext secrets remain in relay.json:
+prozen relay secrets status
+```
+
+#### Option 1: Dedicated `~/.config/prozen/.env` file (`0600`)
+
+Keeps `~/.config/prozen/relay.json` free of secrets (non-secret URL, email, and deploy metadata only) and stores `PROZEN_RELAY_TOKEN`, `CF_ACCESS_CLIENT_ID`, and `CF_ACCESS_CLIENT_SECRET` in `~/.config/prozen/.env`:
+
+```bash
+# Migrate an existing setup (or run 'init' before Step 3):
+prozen relay secrets migrate env-file
+# Or set it up right during initial deploy:
+prozen relay deploy cloudflare --domain prozen.yourdomain.com --host-email you@yourdomain.com --secrets-mode env-file
+```
+
+#### Option 2: `age`-encrypted secrets file (`~/.config/prozen/secrets.env.age`)
+
+Encrypts your secrets with `age` and decrypts them strictly in memory on demand (never writes plaintext secrets to disk):
+
+```bash
+# Migrate existing secrets using an age public key + identity file (or use --passphrase instead of -r):
+prozen relay secrets migrate age \
+  --recipient age1yourpublickey... \
+  --identity ~/.config/age/keys.txt
+
+# Or initialize before Step 3 so 'prozen relay deploy cloudflare' encrypts straight to secrets.env.age:
+prozen relay secrets init age \
+  --recipient age1yourpublickey... \
+  --identity ~/.config/age/keys.txt
+```
+
+#### Option 3: Proton Pass CLI (`pass-cli run`) or 1Password (`op run`) injection
+
+Stores **zero plaintext secrets on disk**—only a safe `~/.config/prozen/secrets.env` template with `pass://` URIs. Whenever you run `prozen publish`, `pull`, `log`, `ls`, `revoke`, `restore`, `relay status`, or `relay reset`, `prozen` automatically executes itself through `pass-cli run --env-file ~/.config/prozen/secrets.env --` (preserving `pass-cli`'s stdout secret masking):
+
+```bash
+# Step A (migrating an existing relay): generates ~/.config/prozen/secrets.env with pass:// URIs
+# and shows your current values once (with --show-secrets) so you can paste them into Proton Pass:
+prozen relay secrets migrate pass-cli \
+  --vault "Personal" \
+  --item "Prozen Relay" \
+  --show-secrets
+
+# Step B: Create the item in Proton Pass with fields:
+#   host_token, cf_client_id, cf_client_secret
+# Then re-run with --yes to scrub plaintext secrets from relay.json and activate auto-injection:
+prozen relay secrets migrate pass-cli \
+  --vault "Personal" \
+  --item "Prozen Relay" \
+  --yes
+
+# Now plain commands inject secrets automatically via Proton Pass:
+prozen relay status
+prozen publish paper.qmd --editors alice@uni.edu
+```
+
+- **Starting fresh with `pass-cli` before Step 3:** Deploy with `--secrets-mode env` (so `prozen` prints the new `PROZEN_RELAY_TOKEN` once without saving plaintext to `relay.json`), save it + your Service Token in Proton Pass, then run `prozen relay secrets init pass-cli --vault "Personal" --item "Prozen Relay"`.
+- **Other password managers (1Password `op run`, Doppler, Infisical):**
+  ```bash
+  prozen relay secrets migrate exec \
+    --cmd "op run --env-file ~/.config/prozen/secrets.env --" \
+    --yes
+  ```
+- **Pure manual wrapper mode (`env`):** Prefer running `pass-cli run --env-file ~/.config/prozen/secrets.env -- prozen publish ...` yourself without auto-wrapping? Run `prozen relay secrets migrate env --yes` so `relay.json` holds zero secrets and `prozen` reads purely from environment variables.
 
 ### Upgrading the Worker After Updating `prozen`
 
@@ -364,6 +446,20 @@ Because your custom domain, `--no-workers-dev`, Zero Trust `[vars]`, and Service
   prozen restore paper.qmd
   ```
   Revoking disconnects active collaborators immediately and returns `410 Gone` on all collaborator session and asset URLs for that document, while keeping the SQLite revision history intact so you can still run `prozen log`, `prozen pull`, or `prozen restore`.
+
+- **Reset relay data and start fresh (keeps your Worker, R2 bucket, Zero Trust Access, & local config intact):**
+  ```bash
+  # Preview what will be wiped (dry run — deletes nothing)
+  prozen relay reset
+
+  # Wipe ALL published session histories, branches, comments, and R2 assets,
+  # while keeping the deployed Worker, custom domain, R2 bucket, Zero Trust setup, & relay.json:
+  prozen relay reset --yes
+
+  # Or purge just ONE document's session history without touching other sessions or shared blobs:
+  prozen relay reset --session paper.qmd --yes
+  ```
+  Immediately after `prozen relay reset --yes`, your relay is a clean slate and ready for a fresh `prozen publish paper.qmd ...` with zero reconfiguration.
 
 - **Tear down the entire Cloudflare Worker + R2 bucket + local config** *(counterpart to `prozen relay deploy cloudflare`)*:
   ```bash
@@ -469,7 +565,8 @@ Follow the generated `./prozen-relay-docker/README.md` to copy your Linux `proze
 | `prozen relay status` or `prozen publish` fails with `302` or unexpected HTML | Check that Policy 2 in Cloudflare Zero Trust Access uses Action **`Service Auth`** (not `Allow`) and includes your `prozen-host-cli` Service Token, and run `prozen relay config` to verify `CF-Access-Client-Id, CF-Access-Client-Secret` are saved. |
 | `401 Cloudflare Access login required` when opening `/s/<id>` in a browser | You opened the unprotected `*.workers.dev` URL or a hostname not matched by your Access application. Re-run Step 5 with `--domain prozen.yourdomain.com --no-workers-dev` and open `https://prozen.yourdomain.com/s/<id>`. |
 | `401 Cloudflare Access JWT audience mismatch` or `Unexpected JWT issuer` | Double-check `--cf-aud` (must be the Application's **AUD Tag**, not the Service Token Client ID) and `--cf-team-domain` (`<team>.cloudflareaccess.com`), then re-run Step 5. |
-| `403 Account <email> is not authorized for this Prozen session` after Zero Trust login | The user authenticated via Cloudflare Access, but their email isn't in `--editors` / `--commenters` / `--viewers` or `--host-email`. Run `prozen publish paper.qmd --update --editors ...` with the full allowlist. |
+| `403 Account <email> is not authorized for this Prozen session` after Zero Trust login | The user authenticated via Cloudflare Access, but their email isn't in `--editors` / `--commenters` / `--viewers` or `--host-email`. Run `prozen publish paper.qmd --update --editors ... --commenters ...` with the full allowlist. |
+| Browser stays stuck on your Cloudflare billing/login email (`403 Account <cf-email> is not authorized`) even after trying another login method | Cloudflare Access caches two `CF_Authorization` cookies (app + team domain). Visit **both** `https://prozen.yourdomain.com/cdn-cgi/access/logout` and `https://<team>.cloudflareaccess.com/cdn-cgi/access/logout`, verify via `https://prozen.yourdomain.com/cdn-cgi/access/get-identity`, and remove your Cloudflare login email from Policy 1 (and uncheck the built-in **Cloudflare** login method on the Access app) unless you also add it as `--host-email` or `--editors`. |
 | `prozen pull` / `log` / `revoke` still hits an old `*.workers.dev` URL after switching to a custom domain | `~/.config/prozen/published.json` stored the previous URL for that file. Re-publish with `prozen publish paper.qmd --update --editors ...` to update it, or revoke the old session via `prozen revoke --relay https://prozen-relay.<subdomain>.workers.dev paper.qmd` and publish fresh. |
 | `No loader is configured for ".html" files: paper.html` | You ran `wrangler deploy paper.html`. `wrangler` deploys the relay Worker, not Quarto output—use `prozen relay deploy cloudflare` once, then `prozen publish paper.qmd`. |
 | `Failed to create R2 bucket "prozen-relay-assets"` | Activate R2 once in Cloudflare Dashboard (**Storage & Databases → R2 Object Storage**, Step 2), then re-run `prozen relay deploy cloudflare`. |
