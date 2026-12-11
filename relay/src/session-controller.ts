@@ -1,6 +1,7 @@
 import {
   type ClientToServerMessage,
   type PreviewManifest,
+  type RelayBranchPeerPresence,
   type ServerToClientMessage,
   Y,
   encodeSyncUpdateFrame,
@@ -107,6 +108,7 @@ export class RelaySessionController {
   private readonly wsPeers = new Set<RelayWsPeer>();
   private readonly ssePeers = new Map<number, RelaySsePeer>();
   private nextSseId = 1;
+  private lastPresenceSnapshot = "";
 
   constructor(options: SessionControllerOptions) {
     this.store = options.store;
@@ -157,6 +159,66 @@ export class RelaySessionController {
     }
   }
 
+  /**
+   * Build live cross-branch collaborator presence across every connected WebSocket
+   * and SSE peer on all branches of this session.
+   */
+  public getActiveBranchPresence(): RelayBranchPeerPresence[] {
+    const palette = ["#2563eb", "#10b981", "#8b5cf6", "#f59e0b", "#ec4899", "#0891b2"];
+    const colorForId = (seed: string) => {
+      let h = 0;
+      for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+      return palette[h % palette.length]!;
+    };
+
+    const peers: RelayBranchPeerPresence[] = [];
+
+    const addPeer = (
+      id: string,
+      branchId: string,
+      actor: AuthenticatedActor,
+      sender: unknown,
+    ) => {
+      const aw = this.store.getPeerAwarenessState(branchId, sender);
+      const name = aw?.user?.name?.trim() || actor.name;
+      const email = actor.email || aw?.user?.email;
+      const color = aw?.user?.color || colorForId(email || name || id);
+      const editing =
+        aw?.editing && typeof aw.editing.file === "string"
+          ? {
+              file: aw.editing.file,
+              startLine: aw.editing.startLine,
+              endLine: aw.editing.endLine,
+            }
+          : undefined;
+      peers.push({
+        id,
+        branchId,
+        name,
+        email,
+        color,
+        role: actor.role,
+        editing,
+      });
+    };
+
+    for (const peer of this.wsPeers) {
+      addPeer(peer.id, peer.branchId, peer.actor, peer);
+    }
+    for (const peer of this.ssePeers.values()) {
+      addPeer(`sse:${peer.id}`, peer.branchId, peer.actor, peer);
+    }
+    return peers;
+  }
+
+  public broadcastBranchPresence(): void {
+    const activePeers = this.getActiveBranchPresence();
+    const snap = JSON.stringify(activePeers);
+    if (snap === this.lastPresenceSnapshot) return;
+    this.lastPresenceSnapshot = snap;
+    this.broadcastJson({ type: "branch_presence", activePeers });
+  }
+
   private buildConnectedMessage(branchId: string, actor: AuthenticatedActor): ServerToClientMessage {
     const branch = this.store.getBranch(branchId) ?? this.store.getBranch("main");
     if (!branch) {
@@ -181,6 +243,7 @@ export class RelaySessionController {
       sessionId: this.store.getSessionId(),
       branchId: branch.id,
       branches: this.store.listBranches(),
+      activePeers: this.getActiveBranchPresence(),
       capabilities: actor.capabilities,
     };
   }
@@ -189,11 +252,13 @@ export class RelaySessionController {
 
   public registerWsPeer(peer: RelayWsPeer): void {
     this.wsPeers.add(peer);
+    this.broadcastBranchPresence();
   }
 
   public unregisterWsPeer(peer: RelayWsPeer): void {
     this.wsPeers.delete(peer);
     this.store.handleClientDisconnect(peer.branchId, peer);
+    this.broadcastBranchPresence();
   }
 
   public handleWsMessage(peer: RelayWsPeer, raw: string | Uint8Array): void {
@@ -205,6 +270,9 @@ export class RelaySessionController {
         raw,
         (frame) => peer.sendBinary(frame),
       );
+      if (res.mutatedAwareness) {
+        this.broadcastBranchPresence();
+      }
       if (!res.ok && res.rejected) {
         peer.sendText(
           JSON.stringify({
@@ -370,6 +438,9 @@ export class RelaySessionController {
       const res = this.store.applyClientBinary(peer.branchId, peer, peer.actor, buf, (frame) => {
         peer.sendEvent("bin", bytesToBase64(frame));
       });
+      if (res.mutatedAwareness) {
+        this.broadcastBranchPresence();
+      }
       if (!res.ok && res.rejected) {
         peer.sendEvent(
           "json",
@@ -388,7 +459,10 @@ export class RelaySessionController {
 
     // History tree (`GET /s/:id/__prozen/history`)
     if (subPath === "/__prozen/history" && req.method === "GET") {
-      return jsonResponse(this.store.getHistoryTree());
+      return jsonResponse({
+        ...this.store.getHistoryTree(),
+        activePeers: this.getActiveBranchPresence(),
+      });
     }
 
     // Revision detail + unified diffs (`GET /s/:id/__prozen/revisions/:revId`)
@@ -600,6 +674,7 @@ export class RelaySessionController {
           if (peerRef) {
             this.store.handleClientDisconnect(branchId, peerRef);
           }
+          this.broadcastBranchPresence();
           try {
             controller.close();
           } catch {
@@ -633,6 +708,7 @@ export class RelaySessionController {
         this.store.handleClientConnect(branchId, peer, (frame) => {
           peer.sendEvent("bin", bytesToBase64(frame));
         });
+        this.broadcastBranchPresence();
       },
       cancel: () => {
         peerRef?.close();

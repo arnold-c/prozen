@@ -123,6 +123,26 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
           createdAt: "2026-12-11T00:07:00Z",
         },
       ],
+      activePeers: [
+        {
+          id: "peer-alice",
+          branchId: "main",
+          name: "Alice",
+          email: "alice@uni.edu",
+          color: "#2563eb",
+          role: "editor",
+          editing: { file: "paper.qmd", startLine: 12, endLine: 15 },
+        },
+        {
+          id: "peer-bob",
+          branchId: "alt-draft",
+          name: "Bob",
+          email: "bob@uni.edu",
+          color: "#10b981",
+          role: "editor",
+          editing: { file: "paper.qmd", startLine: 22, endLine: 25 },
+        },
+      ],
     };
 
     // Pure helper checks: active branch lineage only includes rev_1 & rev_0 with alt-draft nested at rev_0
@@ -184,6 +204,13 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
 
       if (url.endsWith("/__prozen/history")) {
         return Response.json(historyPayload);
+      }
+      if (url.includes("/__prozen/revisions/rev_0")) {
+        return Response.json({
+          revision: historyPayload.revisions[0]!,
+          files: { "paper.qmd": "# Title\n\nInitial prose.\n" },
+          diffs: [],
+        });
       }
       if (url.includes("/__prozen/revisions/rev_1")) {
         return Response.json(detailPayload);
@@ -265,11 +292,18 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(items[0]!.classList.contains("is-current")).toBe(true);
     expect(items[0]!.textContent).toContain("CURRENT");
 
-    // Nested depth-1 fork tag appears inside originating node rev_0
+    // Nested depth-1 fork tag appears inside originating node rev_0 with tree icon to its left + live Bob indicator
     const rev0Wrapper = panel.drawerEl.querySelector<HTMLElement>('.prozen-rev-wrapper[data-rev-id="rev_0"]')!;
+    const forksRow = rev0Wrapper.querySelector<HTMLElement>(".prozen-nested-forks")!;
+    expect(forksRow.firstElementChild?.querySelector(".prozen-forks-tree-icon")).not.toBeNull();
     const nestedTag = rev0Wrapper.querySelector<HTMLButtonElement>('.prozen-nested-branch-tag[data-branch-id="alt-draft"]')!;
     expect(nestedTag).not.toBeNull();
     expect(nestedTag.textContent).toContain("Alt Draft (2)");
+    expect(nestedTag.querySelector(".prozen-branch-peer-dot.editing")).not.toBeNull();
+
+    // Active branch HEAD (rev_1) displays Alice's live editing presence chip
+    expect(items[0]!.textContent).toContain("Alice");
+    expect(items[0]!.textContent).toContain("editing paper.qmd:12");
 
     // Single-clicking nested tag does NOT switch branch; double-clicking DOES switch & keeps History open!
     nestedTag.click();
@@ -277,6 +311,14 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     nestedTag.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true, cancelable: true }));
     expect(switches[0]).toEqual({ id: "alt-draft", keepOpen: true });
     expect(sessionStorage.getItem(HISTORY_KEEP_OPEN_KEY)).toBe("1");
+
+    // Clicking a PREVIOUS revision (rev_0) renders "Restore version" BEFORE "Preview version"
+    await panel.selectRevision("rev_0");
+    const rev0WrapperAfter = panel.drawerEl.querySelector<HTMLElement>('.prozen-rev-wrapper[data-rev-id="rev_0"]')!;
+    const rev0Actions = Array.from(
+      rev0WrapperAfter.querySelectorAll<HTMLButtonElement>(".prozen-detail-actions button"),
+    ).map((b) => b.textContent?.trim());
+    expect(rev0Actions).toEqual(["Restore version", "Preview version"]);
 
     // 2. Clicking rev_1 expands Change Details INLINE immediately underneath rev_1 (inside rev_1's wrapper, above rev_0!)
     await panel.selectRevision("rev_1");
@@ -295,26 +337,37 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(exitedPreview).toBe(true);
     expect(panel.previewBannerEl.style.display).toBe("none");
 
-    // 3. Toggle to GitKraken-style Graph view -> renders all 4 revisions with SVG nodes & fork curves
+    // 3. Toggle to GitKraken-style Graph view -> renders all 4 revisions with SVG nodes, fork curves & live presence
     panel.setViewMode("graph");
     const graphRows = panel.drawerEl.querySelectorAll(".prozen-graph-row");
     expect(graphRows.length).toBe(4);
     expect(panel.drawerEl.querySelectorAll(".prozen-graph-svg circle.prozen-graph-node-dot").length).toBe(4);
     expect(panel.drawerEl.querySelectorAll(".prozen-graph-svg path").length).toBeGreaterThanOrEqual(1);
 
-    // Hovering a graph node shows tooltip with edit time & authors; mouseleave hides it
+    // Graph nodes show who is currently editing each branch!
     const rev3Row = panel.drawerEl.querySelector<HTMLElement>('.prozen-graph-row[data-rev-id="rev_3"]')!;
+    expect(rev3Row.textContent).toContain("Bob");
+    expect(rev3Row.textContent).toContain("editing paper.qmd:22");
+    const rev1GraphRow = panel.drawerEl.querySelector<HTMLElement>('.prozen-graph-row[data-rev-id="rev_1"]')!;
+    expect(rev1GraphRow.textContent).toContain("Alice");
+
+    // Hovering a graph node shows tooltip with edit time, authors, AND active collaborator
     rev3Row.dispatchEvent(new window.MouseEvent("mouseenter", { bubbles: false }));
     expect(panel.tooltipEl.style.display).not.toBe("none");
     expect(panel.tooltipEl.textContent).toContain("bob@uni.edu");
     expect(panel.tooltipEl.textContent).toContain("Edited:");
+    expect(panel.tooltipEl.textContent).toContain("Active now:");
     rev3Row.dispatchEvent(new window.MouseEvent("mouseleave", { bubbles: false }));
     expect(panel.tooltipEl.style.display).toBe("none");
 
-    // Clicking a graph node opens inline details right underneath that node!
+    // Clicking a graph node opens inline details right underneath WITH "Restore version" before "Preview version"!
     await panel.selectRevision("rev_3");
     const rev3Wrapper = panel.drawerEl.querySelector<HTMLElement>('.prozen-graph-wrapper[data-rev-id="rev_3"]')!;
     expect(rev3Wrapper.querySelector('.prozen-inline-detail[data-detail-for="rev_3"]')).not.toBeNull();
+    const rev3GraphActions = Array.from(
+      rev3Wrapper.querySelectorAll<HTMLButtonElement>(".prozen-detail-actions button"),
+    ).map((b) => b.textContent?.trim());
+    expect(rev3GraphActions).toEqual(["Restore version", "Preview version"]);
 
     // 4. Save checkpoint, rollback, and create branch
     await panel.saveCheckpoint("Before figures");
@@ -327,7 +380,7 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(switches[switches.length - 1]?.id).toBe("reviewer-pass");
 
     // Downgrade to viewer capabilities -> checkpoint form, restore, and branch UI hidden
-    await panel.selectRevision("rev_1");
+    await panel.selectRevision("rev_0");
     panel.updateCapabilities({
       canComment: false,
       canEdit: false,

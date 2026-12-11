@@ -7,8 +7,10 @@ import {
   Y,
   addAnchoredComment,
   applyTextDiffToYText,
+  awarenessProtocol,
   CRDT_MSG_SYNC,
   decoding,
+  encodeAwarenessUpdateFrame,
   encodeSyncStep1Frame,
   encodeSyncUpdateFrame,
   encoding,
@@ -400,12 +402,44 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       const branchJson = (await branchRes.json()) as { branch: { id: string } };
       expect(branchJson.branch.id).toBe("alt-draft");
 
-      // Inspect history tree
-      const histRes = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
-        headers: { "Cf-Access-Jwt-Assertion": aliceJwt },
+      // Inspect history tree + simultaneous cross-branch editing presence!
+      const bobAltUrl =
+        relay.url.replace("http://", "ws://") + "/s/paper-demo/__prozen/ws?branch=alt-draft";
+      const bobAltClient = await connectRelayWsClient(bobAltUrl, {
+        "Cf-Access-Jwt-Assertion": bobJwt,
       });
-      const hist = (await histRes.json()) as RelayHistoryPayload;
-      expect(hist.branches.map((b) => b.id)).toEqual(["main", "alt-draft"]);
+      try {
+        // Bob edits on alt-draft simultaneously while Alice is on main
+        const bobAw = new awarenessProtocol.Awareness(bobAltClient.doc);
+        bobAw.setLocalState({
+          user: { name: "Bob", color: "#10b981", email: "bob@uni.edu" },
+          editing: { file: "paper.qmd", startLine: 3, endLine: 4 },
+        });
+        bobAltClient.ws.send(encodeAwarenessUpdateFrame(bobAw, [bobAw.clientID]));
+
+        // Alice receives live cross-branch `branch_presence` showing Bob editing on `alt-draft`!
+        const presMsg = await aliceClient.waitForJson(
+          (m) =>
+            m.type === "branch_presence" &&
+            m.activePeers.some((p) => p.branchId === "alt-draft" && p.editing?.startLine === 3),
+        );
+        expect(presMsg.type).toBe("branch_presence");
+
+        const histRes = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
+          headers: { "Cf-Access-Jwt-Assertion": aliceJwt },
+        });
+        const hist = (await histRes.json()) as RelayHistoryPayload;
+        expect(hist.branches.map((b) => b.id)).toEqual(["main", "alt-draft"]);
+        expect(
+          hist.activePeers?.some((p) => p.branchId === "alt-draft" && p.email === "bob@uni.edu"),
+        ).toBe(true);
+        expect(
+          hist.activePeers?.some((p) => p.branchId === "main" && p.email === "alice@uni.edu"),
+        ).toBe(true);
+        bobAw.destroy();
+      } finally {
+        bobAltClient.close();
+      }
 
       // Host uploads updated figure V2 & pushes updated Pass-1 HTML -> connected browsers receive
       // sync_complete, ETag invalidates cached plot.svg, AND Alice's prose edit stays preserved!

@@ -1530,6 +1530,9 @@ export class ProzenClient {
         if (this.branches.length > 0) {
           this.historyPanel?.updateBranches(this.branches, this.branchId);
         }
+        if (Array.isArray(msg.activePeers)) {
+          this.historyPanel?.updateActivePeers(msg.activePeers);
+        }
 
         // Request full CRDT state sync from server now that manifest & staleFiles are ready
         if (msg.crdt) {
@@ -1618,6 +1621,10 @@ export class ProzenClient {
         this.branches = msg.branches;
         this.historyPanel?.updateBranches(msg.branches, this.branchId);
         this.syncCapabilitiesUI();
+        break;
+      }
+      case "branch_presence": {
+        this.historyPanel?.updateActivePeers(msg.activePeers);
         break;
       }
     }

@@ -80,11 +80,27 @@ export interface RelayBranchInfo {
   status: "active" | "archived";
 }
 
+export interface RelayBranchPeerPresence {
+  id: string;
+  branchId: string;
+  name: string;
+  email?: string;
+  color: string;
+  role: SessionRole;
+  editing?: {
+    file: string;
+    startLine: number;
+    endLine: number;
+  };
+}
+
 export interface RelayHistoryPayload {
   sessionId: string;
   rootFile: string;
   branches: RelayBranchInfo[];
   revisions: RelayRevisionSummary[];
+  /** Live collaborators currently connected/editing across all branches of this session */
+  activePeers?: RelayBranchPeerPresence[];
 }
 
 export interface RelayRevisionDetail {
@@ -258,6 +274,7 @@ export type ServerToClientMessage =
       sessionId?: string;
       branchId?: string;
       branches?: RelayBranchInfo[];
+      activePeers?: RelayBranchPeerPresence[];
       capabilities?: SessionCapabilities;
     }
   | { type: "patch_file"; file: string; content: string; cursorLine?: number; source: "editor" | "watcher" }
@@ -272,4 +289,5 @@ export type ServerToClientMessage =
   | { type: "citations_update"; citations: Record<string, CitationInfo> }
   | { type: "editor_status"; editors: string[] }
   | { type: "prose_rejected"; file?: string; reason: string }
-  | { type: "history_updated"; branches: RelayBranchInfo[]; latestRevision?: RelayRevisionSummary };
+  | { type: "history_updated"; branches: RelayBranchInfo[]; latestRevision?: RelayRevisionSummary }
+  | { type: "branch_presence"; activePeers: RelayBranchPeerPresence[] };

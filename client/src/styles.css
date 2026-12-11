@@ -959,15 +959,29 @@
   padding-top: 5px;
   border-top: 1px dashed rgba(0, 0, 0, 0.09);
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 5px;
+}
+
+.prozen-forks-tree-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #71717a;
+  margin-right: 1px;
+  flex-shrink: 0;
+}
+
+.prozen-forks-tree-icon {
+  display: block;
 }
 
 .prozen-nested-branch-tag {
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   padding: 2px 8px;
   border-radius: 9999px;
   border: 1.5px solid var(--prozen-branch-color, #8b5cf6);
@@ -985,9 +999,72 @@
   transform: translateY(-0.5px);
 }
 
-.prozen-fork-glyph {
-  font-size: 11px;
+/* Cross-branch live collaborator presence chips & compact dots */
+.prozen-branch-peers-row {
+  margin-top: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.prozen-branch-peer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  border: 1px solid color-mix(in srgb, var(--prozen-peer-color, #2563eb) 45%, transparent);
+  background: color-mix(in srgb, var(--prozen-peer-color, #2563eb) 11%, transparent);
+  color: inherit;
+}
+
+.prozen-branch-peer-chip .prozen-peer-loc {
+  opacity: 0.78;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+}
+
+.prozen-peer-pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--prozen-peer-color, #2563eb);
+  flex-shrink: 0;
+}
+
+.prozen-branch-peer-chip.editing .prozen-peer-pulse-dot {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--prozen-peer-color, #2563eb) 32%, transparent);
+  animation: prozen-pulse 1.4s infinite;
+}
+
+.prozen-branch-peers-compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 2px;
+}
+
+.prozen-branch-peer-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   line-height: 1;
+}
+
+.prozen-branch-peer-dot.editing {
+  box-shadow: 0 0 0 1.5px #ffffff, 0 0 0 3px currentColor;
+}
+
+.prozen-tooltip-live {
+  margin-top: 3px;
+  color: #86efac;
 }
 
 .prozen-rev-top {

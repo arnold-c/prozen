@@ -1,5 +1,6 @@
 import {
   type PreviewManifest,
+  type ProzenAwarenessState,
   type ProzenCommentAnchor,
   type RelayBranchInfo,
   type RelayHistoryPayload,
@@ -93,6 +94,7 @@ export interface BinaryApplyResult {
   ok: boolean;
   mutatedFiles?: boolean;
   mutatedComments?: boolean;
+  mutatedAwareness?: boolean;
   rejected?: { file?: string; reason: string };
 }
 
@@ -1002,7 +1004,7 @@ export class RelaySessionStore {
           update,
           { kind: "client", sender } satisfies ClientOrigin,
         );
-        return { ok: true };
+        return { ok: true, mutatedAwareness: true };
       }
 
       if (msgType !== CRDT_MSG_SYNC) {
@@ -1448,6 +1450,22 @@ export class RelaySessionStore {
       revisions: lineage,
       comments: listAnchoredComments(rt.doc),
     };
+  }
+
+  /**
+   * Look up the latest live Yjs Awareness state (name, color, active editing block)
+   * reported by a connected peer on `branchId`.
+   */
+  public getPeerAwarenessState(branchId: string, sender: unknown): ProzenAwarenessState | null {
+    const rt = this.runtimes.get(branchId);
+    if (!rt) return null;
+    const ids = rt.clientAwarenessIds.get(sender);
+    if (!ids) return null;
+    for (const clientId of ids) {
+      const st = rt.awareness.getStates().get(clientId) as ProzenAwarenessState | undefined;
+      if (st) return st;
+    }
+    return null;
   }
 
   public close(): void {

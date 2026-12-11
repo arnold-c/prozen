@@ -1,5 +1,6 @@
 import type {
   RelayBranchInfo,
+  RelayBranchPeerPresence,
   RelayHistoryPayload,
   RelayRevisionDetail,
   RelayRevisionSummary,
@@ -489,6 +490,55 @@ function renderGraphRowSvg(row: GitGraphRow, laneCount: number, isCurrent: boole
   </svg>`;
 }
 
+const FORK_TREE_ICON_SVG = `<svg class="prozen-forks-tree-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <circle cx="4.5" cy="3.5" r="2" stroke="currentColor" stroke-width="1.6" />
+  <circle cx="4.5" cy="12.5" r="2" stroke="currentColor" stroke-width="1.6" />
+  <circle cx="11.5" cy="6.5" r="2" stroke="currentColor" stroke-width="1.6" />
+  <path d="M4.5 5.5V10.5M4.5 10.5C4.5 8.5 11.5 9.5 11.5 8.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+</svg>`;
+
+function describePeerPresence(peer: RelayBranchPeerPresence): string {
+  const who = peer.email ? `${peer.name} (${peer.email})` : peer.name;
+  if (peer.editing) {
+    return `${who} — editing ${peer.editing.file}:${peer.editing.startLine}`;
+  }
+  return `${who} — viewing`;
+}
+
+function renderPeerChipsHtml(peers: RelayBranchPeerPresence[], compact = false): string {
+  if (peers.length === 0) return "";
+  const sorted = [...peers].sort((a, b) => Number(Boolean(b.editing)) - Number(Boolean(a.editing)));
+  if (compact) {
+    return (
+      `<span class="prozen-branch-peers-compact">` +
+      sorted
+        .slice(0, 4)
+        .map((p) => {
+          const initial = (p.name.trim()[0] || "?").toUpperCase();
+          return `<span class="prozen-branch-peer-dot${p.editing ? " editing" : ""}" style="background:${escapeHtml(
+            p.color,
+          )}" title="${escapeHtml(describePeerPresence(p))}">${escapeHtml(initial)}</span>`;
+        })
+        .join("") +
+      `</span>`
+    );
+  }
+  return (
+    `<div class="prozen-branch-peers-row">` +
+    sorted
+      .map((p) => {
+        const loc = p.editing ? `editing ${p.editing.file}:${p.editing.startLine}` : "viewing";
+        return `<span class="prozen-branch-peer-chip${p.editing ? " editing" : ""}" style="--prozen-peer-color:${escapeHtml(
+          p.color,
+        )}" title="${escapeHtml(describePeerPresence(p))}"><span class="prozen-peer-pulse-dot"></span><strong>${escapeHtml(
+          p.name,
+        )}</strong> <span class="prozen-peer-loc">${escapeHtml(loc)}</span></span>`;
+      })
+      .join("") +
+    `</div>`
+  );
+}
+
 /**
  * Slide-over History, Inline Change Details, Active-Branch Lineage, GitKraken-style
  * Branch Graph, Time-Travel Preview, Rollback, and Branching drawer.
@@ -517,6 +567,7 @@ export class ProzenHistoryPanel {
   private openState = false;
   private viewMode: HistoryViewMode = "timeline";
   private history: RelayHistoryPayload | null = null;
+  private activePeers: RelayBranchPeerPresence[] = [];
   private selectedRevId: string | null = null;
   private selectedDetail: RelayRevisionDetail | null = null;
   private detailLoadingRevId: string | null = null;
@@ -731,6 +782,18 @@ export class ProzenHistoryPanel {
     }
   }
 
+  public updateActivePeers(peers: RelayBranchPeerPresence[]): void {
+    this.activePeers = peers;
+    if (this.history) {
+      this.renderBranchOptions(this.history.branches);
+      this.renderHistoryView();
+    }
+  }
+
+  private getPeersForBranch(branchId: string): RelayBranchPeerPresence[] {
+    return this.activePeers.filter((p) => p.branchId === branchId);
+  }
+
   private triggerBranchSwitch(nextBranchId: string): void {
     try {
       if (this.openState) {
@@ -781,6 +844,9 @@ export class ProzenHistoryPanel {
           throw new Error(`Failed to load history (${res.status})`);
         }
         this.history = (await res.json()) as RelayHistoryPayload;
+        if (Array.isArray(this.history.activePeers)) {
+          this.activePeers = this.history.activePeers;
+        }
         this.setStatus(null);
         this.renderBranchOptions(this.history.branches);
         this.renderCurrentRevBand();
@@ -800,7 +866,9 @@ export class ProzenHistoryPanel {
     for (const b of branches) {
       const opt = document.createElement("option");
       opt.value = b.id;
-      opt.textContent = `${b.name} (${b.id})`;
+      const peerCount = this.getPeersForBranch(b.id).length;
+      const peerSuffix = peerCount > 0 ? ` · ${peerCount} active` : "";
+      opt.textContent = `${b.name} (${b.id})${peerSuffix}`;
       opt.selected = b.id === this.currentBranchId;
       this.branchSelectEl.appendChild(opt);
     }
@@ -875,6 +943,9 @@ export class ProzenHistoryPanel {
       const msgHtml = rev.message
         ? `<div class="prozen-rev-msg">${escapeHtml(rev.message)}</div>`
         : "";
+      const activeHeadPeersHtml = row.isCurrentHead
+        ? renderPeerChipsHtml(this.getPeersForBranch(this.currentBranchId), false)
+        : "";
 
       item.innerHTML = `
         <div class="prozen-rev-top">
@@ -889,12 +960,21 @@ export class ProzenHistoryPanel {
           <span class="prozen-rev-author">${escapeHtml(authorLabel)}</span>
           <span class="prozen-rev-time" title="${escapeHtml(formatExactTime(rev.createdAt))}">${escapeHtml(formatRelativeTime(rev.createdAt))}</span>
         </div>
+        ${activeHeadPeersHtml}
       `;
 
-      // Nest alternative branch tags (depth 1) inside their originating revision node!
+      // Nest alternative branch tags (depth 1) inside their originating revision node
+      // with a clear branch/tree icon on the left; double-clicking switches to that branch's HEAD!
       if (nestedBranches.length > 0) {
         const forksRow = document.createElement("div");
         forksRow.className = "prozen-nested-forks";
+
+        const treeIcon = document.createElement("span");
+        treeIcon.className = "prozen-forks-tree-wrap";
+        treeIcon.title = "Branches forked from this revision (double-click a branch to switch to its HEAD)";
+        treeIcon.innerHTML = FORK_TREE_ICON_SVG;
+        forksRow.appendChild(treeIcon);
+
         for (const fork of nestedBranches) {
           const pill = document.createElement("button");
           pill.type = "button";
@@ -903,8 +983,14 @@ export class ProzenHistoryPanel {
           pill.style.setProperty("--prozen-branch-color", fork.color);
           const countTxt =
             fork.commitCount > 0 ? ` (${fork.commitCount})` : "";
-          pill.innerHTML = `<span class="prozen-fork-glyph">⑂</span> ${escapeHtml(fork.branch.name)}${escapeHtml(countTxt)}`;
-          pill.title = `Double-click to switch to branch "${fork.branch.name}" at HEAD (${fork.branch.headRevisionId})`;
+          const forkPeers = this.getPeersForBranch(fork.branch.id);
+          const peersCompact = renderPeerChipsHtml(forkPeers, true);
+          pill.innerHTML = `${escapeHtml(fork.branch.name)}${escapeHtml(countTxt)}${peersCompact}`;
+          const peerTip =
+            forkPeers.length > 0
+              ? `\nActive now: ${forkPeers.map(describePeerPresence).join("; ")}`
+              : "";
+          pill.title = `Double-click to switch to branch "${fork.branch.name}" at HEAD (${fork.branch.headRevisionId})${peerTip}`;
 
           pill.addEventListener("click", (ev) => {
             ev.stopPropagation();
@@ -953,10 +1039,13 @@ export class ProzenHistoryPanel {
       chip.className = `prozen-graph-branch-pill${b.isActive ? " active" : ""}`;
       chip.dataset.branchId = b.branch.id;
       chip.style.setProperty("--prozen-branch-color", b.color);
-      chip.textContent = b.branch.name;
+      const bPeers = this.getPeersForBranch(b.branch.id);
+      chip.innerHTML = `${escapeHtml(b.branch.name)}${renderPeerChipsHtml(bPeers, true)}`;
+      const peerNote =
+        bPeers.length > 0 ? `\nActive now: ${bPeers.map(describePeerPresence).join("; ")}` : "";
       chip.title = b.isActive
-        ? `Active branch: ${b.branch.name}`
-        : `Double-click to switch to branch "${b.branch.name}" (HEAD: ${b.branch.headRevisionId})`;
+        ? `Active branch: ${b.branch.name}${peerNote}`
+        : `Double-click to switch to branch "${b.branch.name}" (HEAD: ${b.branch.headRevisionId})${peerNote}`;
       chip.addEventListener("click", (ev) => ev.stopPropagation());
       chip.addEventListener("dblclick", (ev) => {
         ev.stopPropagation();
@@ -1019,6 +1108,10 @@ export class ProzenHistoryPanel {
         ? `<span class="prozen-graph-msg">${escapeHtml(rev.message)}</span>`
         : `<span class="prozen-graph-msg muted">${escapeHtml(rev.kind)}</span>`;
 
+      // Show collaborators currently editing/viewing on any branch whose HEAD is this node
+      const nodePeers = row.branchHeads.flatMap((bh) => this.getPeersForBranch(bh.branch.id));
+      const nodePeersHtml = renderPeerChipsHtml(nodePeers, false);
+
       info.innerHTML = `
         <div class="prozen-graph-top">
           ${headTags}
@@ -1028,6 +1121,7 @@ export class ProzenHistoryPanel {
         <div class="prozen-graph-bottom">
           ${summaryLine}
         </div>
+        ${nodePeersHtml}
       `;
 
       // Bind double-click branch switch on inline branch head pills
@@ -1043,9 +1137,9 @@ export class ProzenHistoryPanel {
         });
       });
 
-      // Hover popup showing exact edit time & authors!
+      // Hover popup showing exact edit time, authors, and active collaborators!
       rowEl.addEventListener("mouseenter", () => {
-        this.showGraphTooltip(rev, rowEl);
+        this.showGraphTooltip(rev, rowEl, nodePeers);
       });
       rowEl.addEventListener("mouseleave", () => {
         this.hideGraphTooltip();
@@ -1078,11 +1172,21 @@ export class ProzenHistoryPanel {
     this.listEl.appendChild(graphContainer);
   }
 
-  private showGraphTooltip(rev: RelayRevisionSummary, anchorEl: HTMLElement): void {
+  private showGraphTooltip(
+    rev: RelayRevisionSummary,
+    anchorEl: HTMLElement,
+    livePeers: RelayBranchPeerPresence[] = [],
+  ): void {
     const authors = rev.authors.length > 0 ? rev.authors.join(", ") : "unknown";
     const exactTime = formatExactTime(rev.createdAt);
     const relTime = formatRelativeTime(rev.createdAt);
     const stats = `+${rev.stats.linesAdded}/-${rev.stats.linesRemoved}`;
+    const liveHtml =
+      livePeers.length > 0
+        ? `<div class="prozen-tooltip-row prozen-tooltip-live"><strong>Active now:</strong> ${escapeHtml(
+            livePeers.map(describePeerPresence).join(" · "),
+          )}</div>`
+        : "";
 
     this.tooltipEl.innerHTML = `
       <div class="prozen-tooltip-title">
@@ -1093,6 +1197,7 @@ export class ProzenHistoryPanel {
       ${rev.message ? `<div class="prozen-tooltip-msg">${escapeHtml(rev.message)}</div>` : ""}
       <div class="prozen-tooltip-row"><strong>Edited:</strong> ${escapeHtml(exactTime)} (${escapeHtml(relTime)})</div>
       <div class="prozen-tooltip-row"><strong>Authors:</strong> ${escapeHtml(authors)}</div>
+      ${liveHtml}
       <div class="prozen-tooltip-hint">Click node for full change details</div>
     `;
     this.tooltipEl.style.display = "";
@@ -1147,6 +1252,10 @@ export class ProzenHistoryPanel {
       )
       .join("");
 
+    const activeHeadId =
+      this.history?.branches.find((b) => b.id === this.currentBranchId)?.headRevisionId ?? null;
+    const isAlreadyHead = rev.id === activeHeadId;
+
     panel.innerHTML = `
       <div class="prozen-inline-detail-banner">
         <span>Change Details · <code>${escapeHtml(rev.id)}</code></span>
@@ -1157,14 +1266,14 @@ export class ProzenHistoryPanel {
         <span><strong>Edited:</strong> ${escapeHtml(formatExactTime(rev.createdAt))}</span>
       </div>
       <div class="prozen-detail-actions">
+        ${
+          this.capabilities.canRollback && !isAlreadyHead
+            ? `<button type="button" class="prozen-primary-btn prozen-detail-restore-btn" title="Restore ${escapeHtml(this.currentBranchId)} directly to this version">Restore version</button>`
+            : ""
+        }
         <button type="button" class="prozen-secondary-btn prozen-detail-preview-btn">
           ${isPreviewingThis ? "Exit preview" : "Preview version"}
         </button>
-        ${
-          this.capabilities.canRollback
-            ? `<button type="button" class="prozen-secondary-btn prozen-detail-restore-btn">Restore on ${escapeHtml(this.currentBranchId)}</button>`
-            : ""
-        }
       </div>
       ${
         this.capabilities.canBranch
