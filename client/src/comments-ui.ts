@@ -88,6 +88,95 @@ export function offsetToLine(fileText: string, offset: number): number {
   return line;
 }
 
+const COMMENT_BUBBLE_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <path d="M2.5 3.75C2.5 2.78 3.28 2 4.25 2h7.5C12.72 2 13.5 2.78 13.5 3.75v5.5c0 .97-.78 1.75-1.75 1.75H6.6l-2.85 2.35c-.32.26-.8.03-.8-.38V11H4.25C3.28 11 2.5 10.22 2.5 9.25v-5.5Z" fill="currentColor"/>
+</svg>`;
+
+/**
+ * Locate the exact DOM `Range` corresponding to `exactQuote` inside `rootEl`, normalizing
+ * whitespace across inline formatting elements (e.g., `<em>`, `<strong>`, `<a>`, `<code>`).
+ * Returns `null` if the quote no longer matches verbatim in the rendered block.
+ */
+export function findQuoteRangeInElement(rootEl: HTMLElement, exactQuote: string): Range | null {
+  const rawNeedle = exactQuote.trim();
+  if (!rawNeedle) return null;
+
+  const doc = rootEl.ownerDocument;
+  if (!doc || typeof doc.createTreeWalker !== "function" || typeof doc.createRange !== "function") {
+    return null;
+  }
+
+  // Collect visible text nodes, skipping Prozen chrome/editor overlays inside the block
+  const chars: string[] = [];
+  const refs: Array<{ node: Text; offset: number }> = [];
+  let prevWasSpace = true;
+
+  const walker = doc.createTreeWalker(rootEl, 4 /* NodeFilter.SHOW_TEXT */);
+  let cur = walker.nextNode() as Text | null;
+  while (cur) {
+    const parentEl = cur.parentElement;
+    if (
+      parentEl &&
+      !parentEl.closest(
+        `.prozen-peer-badge, .prozen-editor-slot, .prozen-comment-bubble, .prozen-comment-popover`,
+      )
+    ) {
+      const value = cur.nodeValue ?? "";
+      for (let i = 0; i < value.length; i++) {
+        const ch = value[i]!;
+        if (/\s/.test(ch)) {
+          if (!prevWasSpace) {
+            chars.push(" ");
+            refs.push({ node: cur, offset: i });
+            prevWasSpace = true;
+          }
+        } else {
+          chars.push(ch);
+          refs.push({ node: cur, offset: i });
+          prevWasSpace = false;
+        }
+      }
+    }
+    cur = walker.nextNode() as Text | null;
+  }
+
+  // Trim trailing synthetic space
+  while (chars.length > 0 && chars[chars.length - 1] === " ") {
+    chars.pop();
+    refs.pop();
+  }
+  if (chars.length === 0) return null;
+
+  const haystack = chars.join("");
+  const candidates = [
+    rawNeedle.replace(/\s+/g, " "),
+    rawNeedle.replace(/[*_`~]+/g, "").replace(/\s+/g, " ").trim(),
+  ].filter((s, idx, arr) => s.length >= 2 && arr.indexOf(s) === idx);
+
+  for (const needle of candidates) {
+    let idx = haystack.indexOf(needle);
+    if (idx === -1) {
+      idx = haystack.toLowerCase().indexOf(needle.toLowerCase());
+    }
+    if (idx !== -1) {
+      const endIdx = idx + needle.length - 1;
+      const startRef = refs[idx];
+      const endRef = refs[endIdx];
+      if (!startRef || !endRef) continue;
+      try {
+        const range = doc.createRange();
+        range.setStart(startRef.node, startRef.offset);
+        range.setEnd(endRef.node, endRef.offset + 1);
+        return range;
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Real-time CRDT-backed Anchored Comments drawer + selection quick-comment button.
  * Works identically in local mode and on remote relay sessions for `host`, `editor`,
@@ -105,6 +194,9 @@ export class ProzenCommentsPanel {
 
   public readonly drawerEl: HTMLDivElement;
   public readonly selectionBtnEl: HTMLButtonElement;
+  public readonly markersLayerEl: HTMLDivElement;
+  public readonly highlightLayerEl: HTMLDivElement;
+  public readonly popoverEl: HTMLDivElement;
 
   private identityRowEl!: HTMLDivElement;
   private composerEl!: HTMLFormElement;
@@ -113,9 +205,19 @@ export class ProzenCommentsPanel {
   private listEl!: HTMLDivElement;
   private filter: "open" | "resolved" | "all" = "open";
   private openState = false;
+  private focusedCommentId: string | null = null;
   private pendingTarget: CommentTargetDraft | null = null;
+  private activeHoverAnchorEl: HTMLElement | null = null;
+  private activeHoverBubbleEl: HTMLButtonElement | null = null;
+  private activeHoverCommentIds: string[] = [];
+  private pointerOverBubbleOrPopover = false;
+  private hidePopoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private resizeRaf: number | null = null;
   private readonly onCommentsDeep: () => void;
   private readonly onSelectionUp: () => void;
+  private readonly onWindowResize: () => void;
+  private readonly onDocumentKeyDown: (ev: KeyboardEvent) => void;
+  private readonly onDocumentClickOutsidePopover: (ev: MouseEvent) => void;
 
   constructor(options: CommentsPanelOptions) {
     this.doc = options.doc;
@@ -129,7 +231,13 @@ export class ProzenCommentsPanel {
 
     this.drawerEl = this.createDrawer();
     this.selectionBtnEl = this.createSelectionButton();
+    this.highlightLayerEl = this.createHighlightLayer();
+    this.markersLayerEl = this.createMarkersLayer();
+    this.popoverEl = this.createCommentPopover();
 
+    document.body.appendChild(this.highlightLayerEl);
+    document.body.appendChild(this.markersLayerEl);
+    document.body.appendChild(this.popoverEl);
     document.body.appendChild(this.drawerEl);
     document.body.appendChild(this.selectionBtnEl);
 
@@ -142,6 +250,35 @@ export class ProzenCommentsPanel {
       this.checkTextSelectionForComment();
     };
     document.addEventListener("mouseup", this.onSelectionUp);
+
+    this.onWindowResize = () => {
+      if (this.resizeRaf !== null) cancelAnimationFrame(this.resizeRaf);
+      this.resizeRaf = requestAnimationFrame(() => {
+        this.resizeRaf = null;
+        this.refreshMarkers();
+      });
+    };
+    window.addEventListener("resize", this.onWindowResize, { passive: true });
+
+    this.onDocumentKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && this.popoverEl.style.display !== "none") {
+        this.hideCommentPopoverNow();
+      }
+    };
+    document.addEventListener("keydown", this.onDocumentKeyDown);
+
+    this.onDocumentClickOutsidePopover = (ev: MouseEvent) => {
+      if (this.popoverEl.style.display === "none") return;
+      const target = ev.target as Node | null;
+      if (
+        target &&
+        !this.popoverEl.contains(target) &&
+        !this.markersLayerEl.contains(target)
+      ) {
+        this.hideCommentPopoverNow();
+      }
+    };
+    document.addEventListener("click", this.onDocumentClickOutsidePopover);
 
     this.syncIdentityUI();
     this.renderComments();
@@ -231,6 +368,49 @@ export class ProzenCommentsPanel {
     return btn;
   }
 
+  private createHighlightLayer(): HTMLDivElement {
+    const el = document.createElement("div");
+    el.className = "prozen-comment-highlight-layer";
+    el.setAttribute("aria-hidden", "true");
+    return el;
+  }
+
+  private createMarkersLayer(): HTMLDivElement {
+    const el = document.createElement("div");
+    el.className = "prozen-comment-markers-layer";
+    el.setAttribute("aria-label", "Document comment indicators");
+    return el;
+  }
+
+  private createCommentPopover(): HTMLDivElement {
+    const el = document.createElement("div");
+    el.className = "prozen-comment-popover";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", "Comment thread preview");
+    el.style.display = "none";
+
+    el.addEventListener("click", (ev) => ev.stopPropagation());
+    el.addEventListener("mouseenter", () => {
+      this.pointerOverBubbleOrPopover = true;
+      this.cancelHidePopoverTimer();
+    });
+    el.addEventListener("mouseleave", () => {
+      this.pointerOverBubbleOrPopover = false;
+      this.scheduleHidePopover();
+    });
+    el.addEventListener("focusin", () => {
+      this.cancelHidePopoverTimer();
+    });
+    el.addEventListener("focusout", () => {
+      setTimeout(() => {
+        if (!this.pointerOverBubbleOrPopover && !this.popoverEl.contains(document.activeElement)) {
+          this.scheduleHidePopover();
+        }
+      }, 0);
+    });
+    return el;
+  }
+
   public syncIdentityUI(): void {
     const id = this.getUserIdentity?.();
     if (!id) {
@@ -278,6 +458,36 @@ export class ProzenCommentsPanel {
     this.drawerEl.classList.add("open");
     this.syncIdentityUI();
     this.renderComments();
+  }
+
+  public focusComment(commentId: string): void {
+    const all = listAnchoredComments(this.doc);
+    const target = all.find((c) => c.id === commentId);
+    if (!target) {
+      this.open();
+      return;
+    }
+
+    const desiredFilter: "open" | "resolved" = target.resolved ? "resolved" : "open";
+    if (this.filter !== "all" && this.filter !== desiredFilter) {
+      this.filter = desiredFilter;
+      this.drawerEl.querySelectorAll<HTMLButtonElement>(".prozen-tab-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.filter === this.filter);
+      });
+    }
+
+    this.focusedCommentId = commentId;
+    this.hideCommentPopoverNow();
+    this.open();
+
+    const card = this.listEl.querySelector<HTMLElement>(
+      `.prozen-comment-card[data-comment-id="${CSS?.escape ? CSS.escape(commentId) : commentId}"]`,
+    );
+    if (card) {
+      card.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      const replyInput = card.querySelector<HTMLInputElement>(".prozen-reply-input");
+      replyInput?.focus();
+    }
   }
 
   public close(): void {
@@ -384,7 +594,7 @@ export class ProzenCommentsPanel {
     }
     if (
       container.closest(
-        `.prozen-drawer, .prozen-pill, .prozen-config-popover, #${MARKERS.editorSlotId}`,
+        `.prozen-drawer, .prozen-pill, .prozen-config-popover, .prozen-comment-popover, .prozen-comment-markers-layer, #${MARKERS.editorSlotId}`,
       )
     ) {
       this.hideSelectionButton();
@@ -448,14 +658,418 @@ export class ProzenCommentsPanel {
       this.listEl.innerHTML = `<div class="prozen-drawer-empty">No ${
         this.filter === "all" ? "" : `${this.filter} `
       }comments yet.</div>`;
+      this.refreshMarkers(all);
       return;
     }
 
     const filesMap = getFilesMap(this.doc);
 
     for (const c of visible) {
-      this.listEl.appendChild(this.renderCommentCard(c, filesMap));
+      const card = this.renderCommentCard(c, filesMap);
+      if (this.focusedCommentId === c.id) {
+        card.classList.add("focused");
+      }
+      this.listEl.appendChild(card);
     }
+
+    this.refreshMarkers(all);
+  }
+
+  private findAnchorElementForComment(
+    file: string,
+    startLine: number,
+    endLine: number,
+  ): HTMLElement | null {
+    const blocks = Array.from(
+      document.querySelectorAll<HTMLElement>(`[${MARKERS.editableAttr}="true"]`),
+    ).filter(
+      (el) => el.getAttribute(MARKERS.fileAttr) === file && !el.closest(".prozen-cell-wrapper"),
+    );
+    if (blocks.length === 0) return null;
+
+    let bestOverlap: HTMLElement | null = null;
+    let bestOverlapDist = Infinity;
+    let bestClosest: HTMLElement | null = null;
+    let bestClosestDist = Infinity;
+
+    for (const el of blocks) {
+      const elStart = Number(el.getAttribute(MARKERS.lineAttr));
+      const elEnd = Number(el.getAttribute(MARKERS.lineEndAttr));
+      if (!Number.isFinite(elStart)) continue;
+      const effectiveEnd = Number.isFinite(elEnd) && elEnd > elStart ? elEnd : elStart + 1;
+
+      const overlaps = startLine < effectiveEnd && Math.max(startLine + 1, endLine) > elStart;
+      const dist = Math.abs(elStart - startLine);
+      if (overlaps && dist < bestOverlapDist) {
+        bestOverlapDist = dist;
+        bestOverlap = el;
+      }
+      if (dist < bestClosestDist) {
+        bestClosestDist = dist;
+        bestClosest = el;
+      }
+    }
+
+    return bestOverlap ?? bestClosest;
+  }
+
+  public refreshMarkers(preloadedComments?: ProzenCommentAnchor[]): void {
+    // Clear previous block indicators
+    document.querySelectorAll<HTMLElement>("[data-prozen-has-comments]").forEach((el) => {
+      el.removeAttribute("data-prozen-has-comments");
+    });
+    this.markersLayerEl.innerHTML = "";
+
+    const all = preloadedComments ?? listAnchoredComments(this.doc);
+    const openComments = all.filter((c) => !c.resolved);
+
+    if (openComments.length === 0) {
+      if (this.popoverEl.style.display !== "none") {
+        this.hideCommentPopoverNow();
+      }
+      return;
+    }
+
+    // Group open comments by their resolved anchor DOM block
+    const grouped = new Map<
+      HTMLElement,
+      Array<{ comment: ProzenCommentAnchor; startLine: number; endLine: number }>
+    >();
+
+    for (const c of openComments) {
+      const resolved = resolveCommentRange(this.doc, c);
+      const startLine = resolved ? resolved.lines.startLine : 1;
+      const endLine = resolved ? resolved.lines.endLine : startLine + 1;
+      const anchorEl = this.findAnchorElementForComment(c.file, startLine, endLine);
+      if (!anchorEl) continue;
+
+      const list = grouped.get(anchorEl) ?? [];
+      list.push({ comment: c, startLine, endLine });
+      grouped.set(anchorEl, list);
+    }
+
+    const scrollX = window.scrollX || 0;
+    const scrollY = window.scrollY || 0;
+    const docWidth = Math.max(
+      document.documentElement?.clientWidth || 0,
+      window.innerWidth || 0,
+    );
+
+    const entries = Array.from(grouped.entries()).map(([el, items]) => {
+      const rect = el.getBoundingClientRect();
+      return { el, items, rect };
+    });
+    entries.sort((a, b) => a.rect.top - b.rect.top);
+
+    let lastPlacedBottom = -Infinity;
+    let refreshedActiveAnchor: {
+      el: HTMLElement;
+      bubble: HTMLButtonElement;
+      items: Array<{ comment: ProzenCommentAnchor; startLine: number; endLine: number }>;
+    } | null = null;
+
+    for (const { el, items, rect } of entries) {
+      el.setAttribute("data-prozen-has-comments", String(items.length));
+
+      const rawTop = Math.round(rect.top + scrollY + 2);
+      const top = Math.max(rawTop, lastPlacedBottom + 6);
+      lastPlacedBottom = top + 26;
+
+      const desiredLeft = Math.round(rect.right + scrollX + 10);
+      const maxLeft = docWidth > 60 ? docWidth + scrollX - 48 : desiredLeft;
+      const left = Math.max(4, Math.min(desiredLeft, maxLeft));
+
+      const bubble = document.createElement("button");
+      bubble.type = "button";
+      bubble.className = "prozen-comment-bubble";
+      bubble.style.top = `${top}px`;
+      bubble.style.left = `${left}px`;
+      bubble.dataset.commentIds = items.map((it) => it.comment.id).join(",");
+      bubble.dataset.primaryCommentId = items[0]!.comment.id;
+
+      const accentColor = items[0]!.comment.author.color || "#d97706";
+      bubble.style.setProperty("--prozen-comment-accent", accentColor);
+
+      const countBadge =
+        items.length > 1
+          ? `<span class="prozen-comment-bubble-count">${items.length}</span>`
+          : "";
+      bubble.innerHTML = `${COMMENT_BUBBLE_ICON_SVG}${countBadge}`;
+      bubble.title =
+        items.length === 1
+          ? `${items[0]!.comment.author.name}: ${items[0]!.comment.body.slice(0, 80)} (click to open in Comments)`
+          : `${items.length} comments on this section (click to open in Comments)`;
+      bubble.setAttribute(
+        "aria-label",
+        items.length === 1 ? "1 comment on this section" : `${items.length} comments on this section`,
+      );
+
+      bubble.addEventListener("mouseenter", () => {
+        this.pointerOverBubbleOrPopover = true;
+        this.cancelHidePopoverTimer();
+        this.showCommentPopover(el, bubble, items);
+      });
+      bubble.addEventListener("mouseleave", () => {
+        this.pointerOverBubbleOrPopover = false;
+        this.scheduleHidePopover();
+      });
+      bubble.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.focusComment(items[0]!.comment.id);
+      });
+
+      this.markersLayerEl.appendChild(bubble);
+
+      // Keep active hover popover synchronized if its comments were updated (e.g. reply posted)
+      if (
+        this.popoverEl.style.display !== "none" &&
+        (this.activeHoverAnchorEl === el ||
+          items.some((it) => this.activeHoverCommentIds.includes(it.comment.id)))
+      ) {
+        refreshedActiveAnchor = { el, bubble, items };
+      }
+    }
+
+    if (this.popoverEl.style.display !== "none") {
+      if (refreshedActiveAnchor) {
+        this.showCommentPopover(
+          refreshedActiveAnchor.el,
+          refreshedActiveAnchor.bubble,
+          refreshedActiveAnchor.items,
+        );
+      } else {
+        this.hideCommentPopoverNow();
+      }
+    }
+  }
+
+  private cancelHidePopoverTimer(): void {
+    if (this.hidePopoverTimer !== null) {
+      clearTimeout(this.hidePopoverTimer);
+      this.hidePopoverTimer = null;
+    }
+  }
+
+  private scheduleHidePopover(): void {
+    this.cancelHidePopoverTimer();
+    this.hidePopoverTimer = setTimeout(() => {
+      this.hidePopoverTimer = null;
+      if (
+        this.pointerOverBubbleOrPopover ||
+        this.popoverEl.contains(document.activeElement)
+      ) {
+        return;
+      }
+      this.hideCommentPopoverNow();
+    }, 220);
+  }
+
+  private clearActiveHighlights(): void {
+    this.highlightLayerEl.innerHTML = "";
+    document
+      .querySelectorAll<HTMLElement>(
+        ".prozen-comment-block-hover, .prozen-comment-block-hover-exact",
+      )
+      .forEach((el) => {
+        el.classList.remove("prozen-comment-block-hover", "prozen-comment-block-hover-exact");
+      });
+    this.markersLayerEl.querySelectorAll(".prozen-comment-bubble.active").forEach((el) => {
+      el.classList.remove("active");
+    });
+  }
+
+  private highlightCommentTarget(anchorEl: HTMLElement, comment: ProzenCommentAnchor): void {
+    this.clearActiveHighlights();
+    this.activeHoverBubbleEl?.classList.add("active");
+
+    const range = findQuoteRangeInElement(anchorEl, comment.exactQuote);
+    let renderedRects = 0;
+    if (range && typeof range.getClientRects === "function") {
+      const scrollX = window.scrollX || 0;
+      const scrollY = window.scrollY || 0;
+      const rects = Array.from(range.getClientRects());
+      for (const r of rects) {
+        if (r.width <= 0 || r.height <= 0) continue;
+        const box = document.createElement("div");
+        box.className = "prozen-comment-text-highlight";
+        box.style.top = `${Math.round(r.top + scrollY)}px`;
+        box.style.left = `${Math.round(r.left + scrollX)}px`;
+        box.style.width = `${Math.round(r.width)}px`;
+        box.style.height = `${Math.round(r.height)}px`;
+        this.highlightLayerEl.appendChild(box);
+        renderedRects++;
+      }
+    }
+
+    if (renderedRects > 0) {
+      anchorEl.classList.add("prozen-comment-block-hover-exact");
+    } else {
+      anchorEl.classList.add("prozen-comment-block-hover");
+    }
+  }
+
+  private showCommentPopover(
+    anchorEl: HTMLElement,
+    bubbleEl: HTMLButtonElement,
+    items: Array<{ comment: ProzenCommentAnchor; startLine: number; endLine: number }>,
+  ): void {
+    this.activeHoverAnchorEl = anchorEl;
+    this.activeHoverBubbleEl = bubbleEl;
+    this.activeHoverCommentIds = items.map((it) => it.comment.id);
+
+    // Preserve any in-progress reply text across live re-renders
+    const draftReplies = new Map<string, string>();
+    let focusedReplyCommentId: string | null = null;
+    this.popoverEl
+      .querySelectorAll<HTMLInputElement>(".prozen-popover-reply-input")
+      .forEach((inp) => {
+        const cid = inp.dataset.commentId;
+        if (!cid) return;
+        if (inp.value) draftReplies.set(cid, inp.value);
+        if (document.activeElement === inp) focusedReplyCommentId = cid;
+      });
+
+    this.highlightCommentTarget(anchorEl, items[0]!.comment);
+
+    this.popoverEl.innerHTML = "";
+    for (const { comment: c } of items) {
+      const itemEl = document.createElement("div");
+      itemEl.className = "prozen-comment-popover-item";
+      itemEl.dataset.commentId = c.id;
+
+      const repliesHtml = (c.replies ?? [])
+        .map(
+          (r) => `
+          <div class="prozen-comment-popover-reply">
+            <div class="prozen-comment-author-row">
+              <span class="prozen-author-dot" style="background:${escapeHtml(r.author.color)}"></span>
+              <strong>${escapeHtml(r.author.name)}</strong>
+              <span class="prozen-comment-time">${escapeHtml(formatTime(r.createdAt))}</span>
+            </div>
+            <div class="prozen-comment-body">${escapeHtml(r.body)}</div>
+          </div>
+        `,
+        )
+        .join("");
+
+      itemEl.innerHTML = `
+        <div class="prozen-comment-author-row">
+          <span class="prozen-author-dot" style="background:${escapeHtml(c.author.color)}"></span>
+          <strong>${escapeHtml(c.author.name)}</strong>
+          ${c.author.email ? `<span class="prozen-comment-email">${escapeHtml(c.author.email)}</span>` : ""}
+          <span class="prozen-comment-time">${escapeHtml(formatTime(c.createdAt))}</span>
+        </div>
+        ${
+          c.exactQuote
+            ? `<div class="prozen-comment-popover-quote">“${escapeHtml(c.exactQuote)}”</div>`
+            : ""
+        }
+        <div class="prozen-comment-body">${escapeHtml(c.body)}</div>
+        ${repliesHtml ? `<div class="prozen-comment-popover-replies">${repliesHtml}</div>` : ""}
+        <div class="prozen-comment-popover-actions">
+          ${
+            this.canComment
+              ? `<button type="button" class="prozen-link-btn prozen-popover-resolve-btn">Resolve</button>
+                 <button type="button" class="prozen-link-btn danger prozen-popover-delete-btn">Delete</button>`
+              : ""
+          }
+          <button type="button" class="prozen-link-btn prozen-popover-open-btn">Open in panel →</button>
+        </div>
+        ${
+          this.canComment
+            ? `<form class="prozen-reply-form prozen-popover-reply-form">
+                 <input type="text" class="prozen-reply-input prozen-popover-reply-input" data-comment-id="${escapeHtml(c.id)}" placeholder="Reply…" />
+                 <button type="submit" class="prozen-secondary-btn">Reply</button>
+               </form>`
+            : ""
+        }
+      `;
+
+      itemEl.addEventListener("mouseenter", () => {
+        this.highlightCommentTarget(anchorEl, c);
+      });
+
+      itemEl.querySelector<HTMLButtonElement>(".prozen-popover-resolve-btn")?.addEventListener(
+        "click",
+        (ev) => {
+          ev.stopPropagation();
+          setCommentResolved(this.doc, c.id, true);
+        },
+      );
+
+      itemEl.querySelector<HTMLButtonElement>(".prozen-popover-delete-btn")?.addEventListener(
+        "click",
+        (ev) => {
+          ev.stopPropagation();
+          deleteAnchoredComment(this.doc, c.id);
+        },
+      );
+
+      itemEl.querySelector<HTMLButtonElement>(".prozen-popover-open-btn")?.addEventListener(
+        "click",
+        (ev) => {
+          ev.stopPropagation();
+          this.focusComment(c.id);
+        },
+      );
+
+      const replyForm = itemEl.querySelector<HTMLFormElement>(".prozen-popover-reply-form");
+      const replyInput = itemEl.querySelector<HTMLInputElement>(".prozen-popover-reply-input");
+      if (replyInput && draftReplies.has(c.id)) {
+        replyInput.value = draftReplies.get(c.id)!;
+      }
+      replyForm?.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!replyInput) return;
+        const body = replyInput.value.trim();
+        if (!body) return;
+        replyInput.value = "";
+        replyToAnchoredComment(this.doc, c.id, {
+          body,
+          author: this.getUser(),
+        });
+      });
+
+      this.popoverEl.appendChild(itemEl);
+    }
+
+    this.popoverEl.style.display = "";
+
+    // Position fixed relative to the bubble's viewport rect, clamped inside the viewport
+    const bRect = bubbleEl.getBoundingClientRect();
+    const pRect = this.popoverEl.getBoundingClientRect();
+    const popW = pRect.width || 310;
+    const popH = pRect.height || 180;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+
+    // Prefer placing to the left of the right-margin bubble if there's room, else clamp cleanly
+    let left = bRect.left - popW - 10;
+    if (left < 12) {
+      left = Math.min(vw - popW - 12, Math.max(12, bRect.right + 10));
+    }
+    const top = Math.max(12, Math.min(vh - popH - 12, bRect.top - 6));
+
+    this.popoverEl.style.left = `${Math.round(left)}px`;
+    this.popoverEl.style.top = `${Math.round(top)}px`;
+
+    if (focusedReplyCommentId) {
+      const restore = this.popoverEl.querySelector<HTMLInputElement>(
+        `.prozen-popover-reply-input[data-comment-id="${CSS?.escape ? CSS.escape(focusedReplyCommentId) : focusedReplyCommentId}"]`,
+      );
+      restore?.focus();
+    }
+  }
+
+  public hideCommentPopoverNow(): void {
+    this.cancelHidePopoverTimer();
+    this.popoverEl.style.display = "none";
+    this.activeHoverAnchorEl = null;
+    this.activeHoverBubbleEl = null;
+    this.activeHoverCommentIds = [];
+    this.clearActiveHighlights();
   }
 
   private renderCommentCard(
@@ -544,9 +1158,21 @@ export class ProzenCommentsPanel {
   }
 
   public destroy(): void {
+    this.cancelHidePopoverTimer();
+    if (this.resizeRaf !== null) {
+      cancelAnimationFrame(this.resizeRaf);
+      this.resizeRaf = null;
+    }
+    this.clearActiveHighlights();
     getCommentsArray(this.doc).unobserveDeep(this.onCommentsDeep);
     document.removeEventListener("mouseup", this.onSelectionUp);
+    window.removeEventListener("resize", this.onWindowResize);
+    document.removeEventListener("keydown", this.onDocumentKeyDown);
+    document.removeEventListener("click", this.onDocumentClickOutsidePopover);
     this.drawerEl.remove();
     this.selectionBtnEl.remove();
+    this.markersLayerEl.remove();
+    this.highlightLayerEl.remove();
+    this.popoverEl.remove();
   }
 }

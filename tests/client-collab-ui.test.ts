@@ -9,7 +9,12 @@ import {
   getOrCreateFileText,
   listAnchoredComments,
 } from "@prozen/shared";
-import { ProzenCommentsPanel, lineRangeToOffsets, offsetToLine } from "../client/src/comments-ui.ts";
+import {
+  ProzenCommentsPanel,
+  findQuoteRangeInElement,
+  lineRangeToOffsets,
+  offsetToLine,
+} from "../client/src/comments-ui.ts";
 import {
   HISTORY_KEEP_OPEN_KEY,
   ProzenHistoryPanel,
@@ -765,5 +770,119 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     await panel.refresh();
     expect(panel.drawerEl.textContent).toContain("Dr. Callum (x9k2m7@uni.edu)");
     panel.destroy();
+  });
+
+  test("ProzenCommentsPanel renders inline margin bubbles, matches exact quote ranges, supports hover quick reply/resolve/delete, and focuses sidebar on click", () => {
+    installDom(`<!doctype html>
+      <html>
+        <head></head>
+        <body>
+          <main>
+            <p id="p1" data-prozen-editable="true" data-prozen-file="paper.qmd" data-prozen-line="3" data-prozen-line-end="4">First <em>emphasized</em> paragraph line.</p>
+            <p id="p2" data-prozen-editable="true" data-prozen-file="paper.qmd" data-prozen-line="5" data-prozen-line-end="6">Second paragraph line.</p>
+          </main>
+        </body>
+      </html>`);
+
+    const p1 = document.getElementById("p1") as HTMLElement;
+    const matchedRange = findQuoteRangeInElement(p1, "emphasized paragraph");
+    expect(matchedRange).not.toBeNull();
+    expect(matchedRange!.toString()).toBe("emphasized paragraph");
+
+    const doc = new Y.Doc();
+    const text = "# Heading\n\nFirst *emphasized* paragraph line.\n\nSecond paragraph line.\n";
+    getOrCreateFileText(doc, "paper.qmd", text);
+
+    const panel = new ProzenCommentsPanel({
+      doc,
+      canComment: true,
+      getUser: () => ({ name: "Dr. Callum", color: "#059669", email: "callum@uni.edu" }),
+      onJumpToFileLine: () => {},
+    });
+
+    // Add two comments on p1 -> single grouped bubble with count "2"
+    panel.startCommentDraft({
+      file: "paper.qmd",
+      startOffset: 17,
+      endOffset: 37,
+      exactQuote: "emphasized paragraph",
+      line: 3,
+    });
+    panel.drawerEl.querySelector<HTMLTextAreaElement>(".prozen-composer-input")!.value =
+      "Clarify emphasis here.";
+    panel.drawerEl.querySelector<HTMLFormElement>(".prozen-comment-composer")!.dispatchEvent(
+      new window.Event("submit", { cancelable: true }),
+    );
+    panel.close();
+
+    panel.startCommentDraft({
+      file: "paper.qmd",
+      startOffset: 11,
+      endOffset: 16,
+      exactQuote: "First",
+      line: 3,
+    });
+    panel.drawerEl.querySelector<HTMLTextAreaElement>(".prozen-composer-input")!.value =
+      "Second note on same paragraph.";
+    panel.drawerEl.querySelector<HTMLFormElement>(".prozen-comment-composer")!.dispatchEvent(
+      new window.Event("submit", { cancelable: true }),
+    );
+    panel.close();
+
+    const bubbles = panel.markersLayerEl.querySelectorAll<HTMLButtonElement>(".prozen-comment-bubble");
+    expect(bubbles.length).toBe(1);
+    expect(bubbles[0]!.textContent).toContain("2");
+    expect(p1.getAttribute("data-prozen-has-comments")).toBe("2");
+
+    // Hovering the bubble displays the interactive hover popover AND highlights the anchored block
+    bubbles[0]!.dispatchEvent(new window.MouseEvent("mouseenter", { bubbles: false }));
+    expect(panel.popoverEl.style.display).not.toBe("none");
+    expect(panel.popoverEl.textContent).toContain("Clarify emphasis here.");
+    expect(panel.popoverEl.textContent).toContain("Second note on same paragraph.");
+    expect(
+      p1.classList.contains("prozen-comment-block-hover") ||
+        p1.classList.contains("prozen-comment-block-hover-exact"),
+    ).toBe(true);
+
+    // Quick-reply directly inside the hover popover WITHOUT launching the sidebar!
+    expect(panel.isOpen()).toBe(false);
+    const popReplyInput = panel.popoverEl.querySelector<HTMLInputElement>(".prozen-popover-reply-input")!;
+    popReplyInput.value = "Replied inline from hover!";
+    panel.popoverEl.querySelector<HTMLFormElement>(".prozen-popover-reply-form")!.dispatchEvent(
+      new window.Event("submit", { cancelable: true }),
+    );
+    expect(panel.isOpen()).toBe(false);
+    expect(listAnchoredComments(doc)[0]!.replies?.[0]?.body).toBe("Replied inline from hover!");
+    expect(panel.popoverEl.textContent).toContain("Replied inline from hover!");
+
+    // Quick-resolve the first comment from inside the hover popover -> bubble count drops from 2 to 1!
+    panel.popoverEl.querySelector<HTMLButtonElement>(".prozen-popover-resolve-btn")!.click();
+    const afterResolveBubbles = panel.markersLayerEl.querySelectorAll<HTMLButtonElement>(
+      ".prozen-comment-bubble",
+    );
+    expect(afterResolveBubbles.length).toBe(1);
+    expect(p1.getAttribute("data-prozen-has-comments")).toBe("1");
+
+    // Clicking the bubble opens the main Comments sidebar with that comment focused & hides the popover!
+    const remainingId = afterResolveBubbles[0]!.dataset.primaryCommentId!;
+    afterResolveBubbles[0]!.click();
+    expect(panel.isOpen()).toBe(true);
+    expect(panel.popoverEl.style.display).toBe("none");
+    const focusedCard = panel.drawerEl.querySelector<HTMLElement>(
+      `.prozen-comment-card[data-comment-id="${remainingId}"]`,
+    );
+    expect(focusedCard?.classList.contains("focused")).toBe(true);
+
+    // Re-hover & delete the remaining comment from the popover -> bubble & popover disappear completely!
+    panel.close();
+    const lastBubble = panel.markersLayerEl.querySelector<HTMLButtonElement>(".prozen-comment-bubble")!;
+    lastBubble.dispatchEvent(new window.MouseEvent("mouseenter", { bubbles: false }));
+    panel.popoverEl.querySelector<HTMLButtonElement>(".prozen-popover-delete-btn")!.click();
+    expect(panel.markersLayerEl.querySelectorAll(".prozen-comment-bubble").length).toBe(0);
+    expect(panel.popoverEl.style.display).toBe("none");
+    expect(p1.hasAttribute("data-prozen-has-comments")).toBe(false);
+
+    panel.destroy();
+    doc.destroy();
   });
 });

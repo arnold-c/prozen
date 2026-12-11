@@ -1548,6 +1548,11 @@
   background: #fafafa;
 }
 
+.prozen-comment-card.focused {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2.5px rgba(37, 99, 235, 0.25);
+}
+
 .prozen-comment-author-row {
   display: flex;
   align-items: center;
@@ -1648,6 +1653,152 @@
   cursor: pointer;
 }
 
+/* Inline Document Comment Indicators, Hover Exact-Text Highlights & Quick-Action Popover */
+[data-prozen-has-comments] {
+  border-right: 2px solid rgba(245, 158, 11, 0.42);
+  padding-right: 6px;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.prozen-comment-block-hover {
+  background-color: rgba(254, 240, 138, 0.42) !important;
+  box-shadow: -3px 0 0 0 rgba(217, 119, 6, 0.75);
+  border-radius: 4px;
+}
+
+.prozen-comment-block-hover-exact {
+  background-color: rgba(254, 243, 199, 0.2);
+  border-radius: 4px;
+}
+
+.prozen-comment-highlight-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  z-index: 99989;
+}
+
+.prozen-comment-text-highlight {
+  position: absolute;
+  background: rgba(250, 204, 21, 0.42);
+  border-bottom: 2px solid rgba(217, 119, 6, 0.85);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.prozen-comment-markers-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  z-index: 99990;
+}
+
+.prozen-comment-bubble {
+  position: absolute;
+  pointer-events: auto;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  border: 1.5px solid color-mix(in srgb, var(--prozen-comment-accent, #d97706) 55%, transparent);
+  background: #fffbeb;
+  color: var(--prozen-comment-accent, #b45309);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
+  cursor: pointer;
+  transition: transform 110ms ease, background-color 110ms ease, box-shadow 110ms ease;
+}
+
+.prozen-comment-bubble:hover,
+.prozen-comment-bubble.active {
+  transform: scale(1.06);
+  background: var(--prozen-comment-accent, #d97706);
+  border-color: var(--prozen-comment-accent, #d97706);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.24);
+}
+
+.prozen-comment-bubble-count {
+  font-size: 10.5px;
+  line-height: 1;
+}
+
+.prozen-comment-popover {
+  position: fixed;
+  z-index: 100001;
+  width: 316px;
+  max-width: calc(100vw - 24px);
+  max-height: min(440px, calc(100vh - 24px));
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #18181b;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.prozen-comment-popover-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.prozen-comment-popover-item + .prozen-comment-popover-item {
+  padding-top: 10px;
+  border-top: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+.prozen-comment-popover-quote {
+  font-size: 11px;
+  color: #52525b;
+  padding: 3px 7px;
+  border-left: 2.5px solid #d97706;
+  background: rgba(245, 158, 11, 0.09);
+  border-radius: 0 4px 4px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prozen-comment-popover-replies {
+  border-top: 1px solid rgba(0, 0, 0, 0.07);
+  padding-top: 6px;
+  padding-left: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.prozen-comment-popover-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.prozen-popover-open-btn {
+  margin-left: auto;
+}
+
 @media (prefers-color-scheme: dark) {
   .prozen-drawer {
     background: #18181b;
@@ -1663,6 +1814,30 @@
   }
   .prozen-comments-verified-email {
     color: #93c5fd;
+  }
+  .prozen-comment-bubble {
+    background: #27272a;
+    color: #fbbf24;
+  }
+  .prozen-comment-popover {
+    background: #18181b;
+    color: #f4f4f5;
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+  }
+  .prozen-comment-popover-item + .prozen-comment-popover-item,
+  .prozen-comment-popover-replies {
+    border-color: rgba(255, 255, 255, 0.1);
+  }
+  .prozen-comment-popover-quote {
+    color: #fde68a;
+    background: rgba(245, 158, 11, 0.16);
+  }
+  .prozen-comment-block-hover {
+    background-color: rgba(245, 158, 11, 0.24) !important;
+  }
+  .prozen-comment-text-highlight {
+    background: rgba(250, 204, 21, 0.34);
   }
   .prozen-branch-select,
   .prozen-checkpoint-input,

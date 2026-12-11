@@ -397,6 +397,7 @@ export class ProzenClient {
     }
     this.staleFiles.clear();
     this.renderRemotePresence();
+    this.commentsPanel.refreshMarkers();
     this.updatePillUI();
   }
 
@@ -1007,10 +1008,10 @@ export class ProzenClient {
       const target = ev.target as Element | null;
       if (!target) return;
 
-      // Ignore clicks inside Prozen chrome, drawers, active editor, or frozen code cells
+      // Ignore clicks inside Prozen chrome, drawers, comment bubbles/popovers, active editor, or frozen code cells
       if (
         target.closest(
-          `.prozen-pill, .prozen-config-popover, .prozen-popover, .prozen-drawer, .prozen-preview-banner, .prozen-graph-tooltip, .prozen-selection-comment-btn, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
+          `.prozen-pill, .prozen-config-popover, .prozen-popover, .prozen-drawer, .prozen-preview-banner, .prozen-graph-tooltip, .prozen-selection-comment-btn, .prozen-comment-bubble, .prozen-comment-popover, .prozen-comment-markers-layer, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
         )
       ) {
         return;
@@ -1845,6 +1846,7 @@ export class ProzenClient {
     this.unsyncedByFile.set(file, fileReasons);
     this.updatePillUI();
     this.tocSync.scheduleSync();
+    this.commentsPanel.refreshMarkers();
 
     if (typeof cursorLine === "number") {
       this.scrollToLine(file, cursorLine);
