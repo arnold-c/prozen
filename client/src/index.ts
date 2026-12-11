@@ -3,7 +3,11 @@ import {
   type PreviewManifest,
   type ProzenAwarenessState,
   type ProzenUserIdentity,
+  type RelayBranchInfo,
+  type RelayRevisionDetail,
   type ServerToClientMessage,
+  type SessionCapabilities,
+  type SessionRole,
   CRDT_MSG_AWARENESS,
   CRDT_MSG_SYNC,
   MARKERS,
@@ -19,7 +23,9 @@ import {
   splitByIncludes,
   syncProtocol,
 } from "@prozen/shared";
+import { ProzenCommentsPanel } from "./comments-ui.ts";
 import { LOCAL_EDIT_ORIGIN, ProzenBlockEditor } from "./editor.ts";
+import { ProzenHistoryPanel } from "./history-ui.ts";
 import { hydrateDocument, morphRegion, type HydratedState } from "./morph.ts";
 import { annotatePass1Region } from "./pass1-annotate.ts";
 import { type ActiveEditRange, createQuartoRenderer, renderQuartoChunk } from "./renderer.ts";
@@ -100,7 +106,46 @@ function saveUserPrefs(prefs: UserPrefs): void {
   }
 }
 
-class ProzenClient {
+export interface RelayPageMeta {
+  mode: "local" | "relay";
+  basePath: string;
+  branchId: string;
+}
+
+export function readRelayMetaFromDocument(doc: Document): RelayPageMeta {
+  const modeMeta = doc.querySelector('meta[name="prozen-mode"]')?.getAttribute("content")?.trim();
+  const baseMeta = doc.querySelector('meta[name="prozen-base"]')?.getAttribute("content")?.trim() ?? "";
+  const branchMeta = doc.querySelector('meta[name="prozen-branch"]')?.getAttribute("content")?.trim() ?? "";
+  const mode: "local" | "relay" = modeMeta === "relay" ? "relay" : "local";
+  const basePath = baseMeta.replace(/\/+$/, "");
+  const branchId = branchMeta || "main";
+  return { mode, basePath, branchId };
+}
+
+function defaultCapabilitiesForMode(mode: "local" | "relay", browserEdit: boolean): SessionCapabilities {
+  if (mode === "relay") {
+    return {
+      canComment: true,
+      canEdit: browserEdit,
+      canCheckpoint: browserEdit,
+      canRollback: browserEdit,
+      canBranch: browserEdit,
+      canResync: false,
+      canFullRender: false,
+    };
+  }
+  return {
+    canComment: true,
+    canEdit: browserEdit,
+    canCheckpoint: false,
+    canRollback: false,
+    canBranch: false,
+    canResync: true,
+    canFullRender: true,
+  };
+}
+
+export class ProzenClient {
   private md = createQuartoRenderer();
   private hydrated: HydratedState;
   private tocSync: ProzenTocSync;
@@ -113,6 +158,18 @@ class ProzenClient {
   private wsEverConnected = false;
   private wsFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelayMs = 400;
+
+  // Relay & capability state
+  private mode: "local" | "relay";
+  private basePath: string;
+  private branchId: string;
+  private branches: RelayBranchInfo[] = [];
+  private role: SessionRole = "host";
+  private capabilities: SessionCapabilities;
+  private verifiedUser: { name: string; email?: string } | null = null;
+  private isPreviewingRevision = false;
+  private openCommentCount = 0;
+  private totalCommentCount = 0;
 
   // CRDT state (shared session Y.Doc + Awareness)
   private ydoc = new Y.Doc();
@@ -133,6 +190,7 @@ class ProzenClient {
   private rendering = false;
   private renderNotice: string | null = null;
   private renderNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private editors: string[] = [];
   private scrollSyncEnabled = true;
   private unsyncedByFile = new Map<string, string[]>();
@@ -144,15 +202,27 @@ class ProzenClient {
   private pillEl!: HTMLDivElement;
   private dotEl!: HTMLSpanElement;
   private statusTextEl!: HTMLSpanElement;
+  private peersEl!: HTMLSpanElement;
   private unsyncedEl!: HTMLSpanElement;
+  private historyBtn!: HTMLButtonElement;
+  private commentsBtn!: HTMLButtonElement;
   private configBtn!: HTMLButtonElement;
   private configPopoverEl!: HTMLDivElement;
   private resyncBtn!: HTMLButtonElement;
   private renderBtn!: HTMLButtonElement;
   private scrollBtn!: HTMLButtonElement;
   private popoverEl!: HTMLDivElement;
+  private toastEl!: HTMLDivElement;
+  private historyPanel: ProzenHistoryPanel | null = null;
+  private commentsPanel!: ProzenCommentsPanel;
 
-  constructor() {
+  constructor(options: { autoConnect?: boolean } = {}) {
+    const pageMeta = readRelayMetaFromDocument(document);
+    this.mode = pageMeta.mode;
+    this.basePath = pageMeta.basePath;
+    this.branchId = pageMeta.branchId;
+    this.capabilities = defaultCapabilitiesForMode(this.mode, true);
+
     this.hydrated = hydrateDocument(document);
     this.tocSync = new ProzenTocSync(document, window);
     this.tocSync.mount();
@@ -161,10 +231,15 @@ class ProzenClient {
     this.restoreScrollAfterSync();
     this.mountStatusPill();
     this.mountConfigPopover();
+    this.mountToast();
+    this.mountCollaborationPanels();
     this.mountDelegatedPopovers();
     this.mountBlockEditing();
     this.trackManualScroll();
-    this.connect();
+    this.syncCapabilitiesUI();
+    if (options.autoConnect !== false) {
+      this.connect();
+    }
 
     window.addEventListener("beforeunload", () => {
       this.awareness.setLocalState(null);
@@ -173,13 +248,19 @@ class ProzenClient {
 
   private get userIdentity(): ProzenUserIdentity {
     return {
-      name: this.prefs.userName || "You",
+      name: this.verifiedUser?.name || this.prefs.userName || "You",
       color: this.prefs.userColor,
+      email: this.verifiedUser?.email,
     };
   }
 
   private isBrowserEditActive(): boolean {
-    return this.serverBrowserEdit && this.prefs.browserEditEnabled;
+    return (
+      !this.isPreviewingRevision &&
+      this.capabilities.canEdit &&
+      this.serverBrowserEdit &&
+      this.prefs.browserEditEnabled
+    );
   }
 
   private applyDomPrefs(): void {
@@ -188,6 +269,7 @@ class ProzenClient {
       this.isBrowserEditActive() ? "active" : "preview",
     );
     document.documentElement.setAttribute("data-prozen-edit-layout", this.prefs.editLayout);
+    document.documentElement.setAttribute("data-prozen-mode", this.mode);
   }
 
   private setupCrdtListeners(): void {
@@ -232,7 +314,7 @@ class ProzenClient {
     this.observedYTexts.add(yText);
 
     yText.observe((_ev, tr) => {
-      if (!this.crdtSynced) return;
+      if (!this.crdtSynced || this.isPreviewingRevision) return;
       // Refresh live DOM whenever a file changes (from local typing, remote peer, Neovim, or disk)
       const content = yText.toString();
       this.patchFile(relFile, content);
@@ -306,8 +388,11 @@ class ProzenClient {
     pill.innerHTML = `
       <span class="prozen-dot disconnected"></span>
       <span class="prozen-status-text">Connecting…</span>
+      <span class="prozen-peers-bar" style="display:none"></span>
       <span class="prozen-pill-details">
         <span class="prozen-unsynced-count" style="display:none"></span>
+        <button type="button" class="prozen-btn prozen-history-btn" style="display:none" title="View change history, diffs, rollback, and branches">History</button>
+        <button type="button" class="prozen-btn prozen-comments-btn" title="Open anchored comments">Comments</button>
         <button type="button" class="prozen-btn prozen-config-btn" title="Configure in-browser editing &amp; layout">Edit: Split ⚙</button>
         <button type="button" class="prozen-btn prozen-resync-btn" title="Refresh Pass-1 preview &amp; cache (resolves new links, cross-refs, citations, and code outputs)">Re-sync</button>
         <button type="button" class="prozen-btn prozen-render-btn" title="Run a real full Quarto render (writes final output HTML)">Full Render</button>
@@ -319,12 +404,31 @@ class ProzenClient {
     this.pillEl = pill;
     this.dotEl = pill.querySelector(".prozen-dot")!;
     this.statusTextEl = pill.querySelector(".prozen-status-text")!;
+    this.peersEl = pill.querySelector(".prozen-peers-bar")!;
     this.unsyncedEl = pill.querySelector(".prozen-unsynced-count")!;
+    this.historyBtn = pill.querySelector(".prozen-history-btn")!;
+    this.commentsBtn = pill.querySelector(".prozen-comments-btn")!;
     this.configBtn = pill.querySelector(".prozen-config-btn")!;
     this.resyncBtn = pill.querySelector(".prozen-resync-btn")!;
     this.renderBtn = pill.querySelector(".prozen-render-btn")!;
     this.scrollBtn = pill.querySelector(".prozen-scroll-btn")!;
     const toggleBtn = pill.querySelector<HTMLButtonElement>(".prozen-toggle-btn")!;
+
+    this.historyBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.commentsPanel.close();
+      this.historyPanel?.toggle();
+      this.historyBtn.classList.toggle("active", Boolean(this.historyPanel?.isOpen()));
+      this.commentsBtn.classList.remove("active");
+    });
+
+    this.commentsBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.historyPanel?.close();
+      this.commentsPanel.toggle();
+      this.commentsBtn.classList.toggle("active", this.commentsPanel.isOpen());
+      this.historyBtn.classList.remove("active");
+    });
 
     this.unsyncedEl.addEventListener("click", () => {
       const target = document.querySelector<HTMLElement>(
@@ -349,10 +453,12 @@ class ProzenClient {
     });
 
     this.resyncBtn.addEventListener("click", () => {
+      if (!this.capabilities.canResync) return;
       this.sendCommand({ type: "resync_request" }, "/api/resync");
     });
 
     this.renderBtn.addEventListener("click", () => {
+      if (!this.capabilities.canFullRender) return;
       this.sendCommand({ type: "render_request" }, "/api/render");
     });
 
@@ -457,6 +563,155 @@ class ProzenClient {
     this.syncConfigPopoverUI();
   }
 
+  private mountToast(): void {
+    const toast = document.createElement("div");
+    toast.className = "prozen-toast";
+    toast.style.display = "none";
+    document.body.appendChild(toast);
+    this.toastEl = toast;
+  }
+
+  public showToast(message: string, tone: "info" | "warn" | "error" = "info"): void {
+    this.toastEl.textContent = message;
+    this.toastEl.className = `prozen-toast visible tone-${tone}`;
+    this.toastEl.style.display = "";
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      this.toastEl.classList.remove("visible");
+      this.toastEl.style.display = "none";
+    }, 4500);
+  }
+
+  private mountCollaborationPanels(): void {
+    this.commentsPanel = new ProzenCommentsPanel({
+      doc: this.ydoc,
+      canComment: this.capabilities.canComment,
+      getUser: () => this.userIdentity,
+      onJumpToFileLine: (file, line) => {
+        this.jumpToFileLine(file, line);
+      },
+      onCountChange: (openCount, totalCount) => {
+        this.openCommentCount = openCount;
+        this.totalCommentCount = totalCount;
+        this.updateCommentsBadge();
+      },
+    });
+
+    if (this.mode === "relay") {
+      this.ensureHistoryPanel();
+    }
+  }
+
+  private ensureHistoryPanel(): void {
+    if (this.historyPanel) return;
+    this.historyPanel = new ProzenHistoryPanel({
+      basePath: this.basePath,
+      currentBranchId: this.branchId,
+      capabilities: this.capabilities,
+      onPreviewSnapshot: (detail) => this.enterRevisionPreview(detail),
+      onExitPreview: () => this.exitRevisionPreview(),
+      onSwitchBranch: (nextBranchId) => this.switchBranch(nextBranchId),
+      onToast: (msg, tone) => this.showToast(msg, tone),
+    });
+  }
+
+  private enterRevisionPreview(detail: RelayRevisionDetail): void {
+    this.closeBlockEditor();
+    this.isPreviewingRevision = true;
+    this.applyDomPrefs();
+    for (const [relFile, content] of Object.entries(detail.files)) {
+      this.patchFile(relFile, content);
+    }
+    this.updatePillUI();
+  }
+
+  private exitRevisionPreview(): void {
+    if (!this.isPreviewingRevision) return;
+    this.isPreviewingRevision = false;
+    this.applyDomPrefs();
+    const filesMap = getFilesMap(this.ydoc);
+    for (const [relFile, yText] of filesMap.entries()) {
+      this.patchFile(relFile, yText.toString());
+    }
+    this.renderRemotePresence();
+    this.updatePillUI();
+  }
+
+  private switchBranch(nextBranchId: string): void {
+    const url = new URL(window.location.href);
+    url.searchParams.set("branch", nextBranchId);
+    window.location.href = url.toString();
+  }
+
+  private syncCapabilitiesUI(): void {
+    // Strictly hide Re-sync and Full Render on remote relay sessions (or whenever disallowed)
+    this.resyncBtn.style.display = this.capabilities.canResync ? "" : "none";
+    this.renderBtn.style.display = this.capabilities.canFullRender ? "" : "none";
+
+    // History button visible in relay mode with active branch label
+    if (this.mode === "relay") {
+      this.ensureHistoryPanel();
+      this.historyBtn.style.display = "";
+      this.historyBtn.textContent =
+        this.branchId && this.branchId !== "main"
+          ? `History (${this.branchId})`
+          : "History";
+      this.historyPanel?.updateCapabilities(this.capabilities);
+    } else {
+      this.historyBtn.style.display = "none";
+    }
+
+    // Comments button visible whenever commenting is permitted or comments exist
+    this.updateCommentsBadge();
+    this.commentsPanel?.setCanComment(this.capabilities.canComment);
+
+    // Hide Edit config button for read-only viewer/commenter roles on relay
+    if (this.mode === "relay" && !this.capabilities.canEdit) {
+      this.configBtn.style.display = "none";
+      if (this.activeEditor) {
+        this.closeBlockEditor();
+      }
+    } else {
+      this.configBtn.style.display = "";
+    }
+  }
+
+  private updateCommentsBadge(): void {
+    const showComments = this.capabilities.canComment || this.totalCommentCount > 0;
+    this.commentsBtn.style.display = showComments ? "" : "none";
+    this.commentsBtn.textContent =
+      this.openCommentCount > 0 ? `Comments (${this.openCommentCount})` : "Comments";
+  }
+
+  private jumpToFileLine(file: string, line: number): void {
+    const hosts = Array.from(this.hydrated.regionHosts.values()).filter(
+      (h) => h.getAttribute(MARKERS.fileAttr) === file,
+    );
+    let bestEl: HTMLElement | null = null;
+    let bestDist = Infinity;
+    for (const host of hosts) {
+      const candidates = host.querySelectorAll<HTMLElement>(`[${MARKERS.lineAttr}]`);
+      for (const el of candidates) {
+        const elLine = Number(el.getAttribute(MARKERS.lineAttr));
+        if (!Number.isFinite(elLine)) continue;
+        const dist = Math.abs(elLine - line);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestEl = el;
+        }
+      }
+    }
+    if (bestEl) {
+      this.programmaticScroll = true;
+      bestEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      bestEl.classList.add("prozen-jump-highlight");
+      setTimeout(() => {
+        bestEl?.classList.remove("prozen-jump-highlight");
+        this.programmaticScroll = false;
+      }, 1100);
+    }
+  }
+
   private syncConfigPopoverUI(): void {
     const browserActive = this.isBrowserEditActive();
     this.configPopoverEl.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
@@ -468,7 +723,11 @@ class ProzenClient {
     });
 
     const roNote = this.configPopoverEl.querySelector<HTMLElement>(".prozen-readonly-note")!;
-    roNote.style.display = this.serverBrowserEdit ? "none" : "";
+    const canEdit = this.capabilities.canEdit && this.serverBrowserEdit;
+    roNote.style.display = canEdit ? "none" : "";
+    if (!this.capabilities.canEdit && this.mode === "relay") {
+      roNote.textContent = `Signed in as ${this.role} (editing disabled for this role).`;
+    }
 
     const layoutRow = this.configPopoverEl.querySelector<HTMLElement>(".prozen-layout-row")!;
     layoutRow.classList.toggle("disabled", !browserActive);
@@ -481,7 +740,10 @@ class ProzenClient {
     const nameInput =
       this.configPopoverEl.querySelector<HTMLInputElement>("#prozen-user-name-input");
     if (nameInput && document.activeElement !== nameInput) {
-      nameInput.value = this.prefs.userName;
+      nameInput.value = this.verifiedUser?.email
+        ? `${this.verifiedUser.name} (${this.verifiedUser.email})`
+        : this.prefs.userName;
+      nameInput.disabled = Boolean(this.verifiedUser?.email);
     }
   }
 
@@ -540,10 +802,16 @@ class ProzenClient {
     } else {
       this.pillEl.title =
         this.transport === "sse" ? "Connected via HTTP/SSE fallback (proxy-safe)" : "";
-      if (this.editors.length > 0) {
+      if (this.isPreviewingRevision) {
+        this.statusTextEl.textContent = `Previewing history`;
+      } else if (this.mode === "relay" && !this.capabilities.canEdit) {
+        const roleLabel = this.role === "commenter" ? "Commenter" : "Viewer";
+        this.statusTextEl.textContent = `${roleLabel}${peerSuffix}`;
+      } else if (this.editors.length > 0) {
         this.statusTextEl.textContent = `Live (${this.editors.join(", ")})${peerSuffix}`;
       } else if (this.isBrowserEditActive()) {
-        this.statusTextEl.textContent = `Live Edit${peerSuffix}`;
+        this.statusTextEl.textContent =
+          this.mode === "relay" ? `Shared Edit${peerSuffix}` : `Live Edit${peerSuffix}`;
       } else {
         this.statusTextEl.textContent = `Watching files${peerSuffix}`;
       }
@@ -579,7 +847,10 @@ class ProzenClient {
 
   private mountBlockEditing(): void {
     document.addEventListener("click", (ev) => {
-      if (!this.isBrowserEditActive() || !this.crdtSynced) return;
+      if (!this.crdtSynced || this.isPreviewingRevision) return;
+      const canEdit = this.isBrowserEditActive();
+      const commenterMode = !canEdit && this.mode === "relay" && this.capabilities.canComment;
+      if (!canEdit && !commenterMode) return;
       if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.altKey) {
         return;
       }
@@ -587,10 +858,10 @@ class ProzenClient {
       const target = ev.target as Element | null;
       if (!target) return;
 
-      // Ignore clicks inside Prozen chrome, active editor, or frozen code cells
+      // Ignore clicks inside Prozen chrome, drawers, active editor, or frozen code cells
       if (
         target.closest(
-          `.prozen-pill, .prozen-config-popover, .prozen-popover, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
+          `.prozen-pill, .prozen-config-popover, .prozen-popover, .prozen-drawer, .prozen-preview-banner, .prozen-selection-comment-btn, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
         )
       ) {
         return;
@@ -617,19 +888,25 @@ class ProzenClient {
         return;
       }
 
+      const file = editable.getAttribute(MARKERS.fileAttr);
+      const startLine = Number(editable.getAttribute(MARKERS.lineAttr));
+      const endLine = Number(editable.getAttribute(MARKERS.lineEndAttr));
+      if (!file || !Number.isFinite(startLine) || !Number.isFinite(endLine)) {
+        return;
+      }
+
+      // For commenter role, clicking a prose block opens the anchored comment composer
+      if (commenterMode) {
+        this.commentsPanel.startCommentOnBlock(file, startLine, endLine, editable.textContent ?? "");
+        return;
+      }
+
       // Clicking the rendered preview directly below the currently open editor in Split mode keeps it open
       if (
         this.activeEditor &&
         editable.getAttribute(MARKERS.editingTargetAttr) === "true"
       ) {
         this.activeEditor.focus();
-        return;
-      }
-
-      const file = editable.getAttribute(MARKERS.fileAttr);
-      const startLine = Number(editable.getAttribute(MARKERS.lineAttr));
-      const endLine = Number(editable.getAttribute(MARKERS.lineEndAttr));
-      if (!file || !Number.isFinite(startLine) || !Number.isFinite(endLine)) {
         return;
       }
 
@@ -772,14 +1049,27 @@ class ProzenClient {
     });
 
     const localId = this.awareness.clientID;
+    const remotePeers: Array<{
+      name: string;
+      email?: string;
+      color: string;
+      editing?: { file: string; startLine: number };
+    }> = [];
+
     for (const [clientId, rawState] of this.awareness.getStates().entries()) {
       if (clientId === localId) continue;
       const st = rawState as ProzenAwarenessState | undefined;
-      const editing = st?.editing;
-      if (!editing) continue;
-
       const color = st?.user?.color || "#8b5cf6";
       const name = st?.user?.name || "Collaborator";
+      const email = st?.user?.email;
+      const editing = st?.editing;
+      remotePeers.push({
+        name,
+        email,
+        color,
+        editing: editing ? { file: editing.file, startLine: editing.startLine } : undefined,
+      });
+      if (!editing) continue;
 
       // Find matching prose block element for that peer
       const candidates = Array.from(
@@ -806,6 +1096,31 @@ class ProzenClient {
         badge.style.backgroundColor = color;
         badge.textContent = `${name} editing`;
         best.appendChild(badge);
+      }
+    }
+
+    // Render compact presence avatars in the status pill (click-to-jump to peer's block)
+    this.peersEl.innerHTML = "";
+    if (remotePeers.length === 0) {
+      this.peersEl.style.display = "none";
+    } else {
+      this.peersEl.style.display = "";
+      for (const p of remotePeers.slice(0, 5)) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "prozen-peer-avatar";
+        chip.style.backgroundColor = p.color;
+        chip.textContent = (p.name.trim()[0] || "?").toUpperCase();
+        chip.title = p.editing
+          ? `${p.name}${p.email ? ` (${p.email})` : ""} — editing ${p.editing.file}:${p.editing.startLine} (click to jump)`
+          : `${p.name}${p.email ? ` (${p.email})` : ""} — viewing`;
+        if (p.editing) {
+          const targetEdit = p.editing;
+          chip.addEventListener("click", () => {
+            this.jumpToFileLine(targetEdit.file, targetEdit.startLine);
+          });
+        }
+        this.peersEl.appendChild(chip);
       }
     }
   }
@@ -867,6 +1182,20 @@ class ProzenClient {
     });
   }
 
+  private endpointUrl(path: string, extraQuery?: Record<string, string>): string {
+    const params = new URLSearchParams();
+    if (this.mode === "relay" && this.branchId) {
+      params.set("branch", this.branchId);
+    }
+    if (extraQuery) {
+      for (const [k, v] of Object.entries(extraQuery)) {
+        params.set(k, v);
+      }
+    }
+    const qs = params.toString();
+    return `${this.basePath}${path}${qs ? `?${qs}` : ""}`;
+  }
+
   private sendCommand(
     msg: { type: "resync_request" } | { type: "render_request" },
     httpFallbackPath: string,
@@ -875,7 +1204,7 @@ class ProzenClient {
       this.ws.send(JSON.stringify(msg));
     } else if (this.transport === "sse" && this.sseClientId !== null) {
       const id = this.sseClientId;
-      void fetch(`/__prozen/sync?clientId=${encodeURIComponent(String(id))}`, {
+      void fetch(this.endpointUrl("/__prozen/sync", { clientId: String(id) }), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(msg),
@@ -896,7 +1225,7 @@ class ProzenClient {
       this.sseSendChain = this.sseSendChain
         .then(async () => {
           if (this.transport !== "sse" || this.sseClientId !== id) return;
-          const res = await fetch(`/__prozen/sync?clientId=${encodeURIComponent(String(id))}`, {
+          const res = await fetch(this.endpointUrl("/__prozen/sync", { clientId: String(id) }), {
             method: "POST",
             headers: { "Content-Type": "application/octet-stream" },
             body,
@@ -938,7 +1267,7 @@ class ProzenClient {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     let ws: WebSocket;
     try {
-      ws = new WebSocket(`${proto}//${location.host}/__prozen/ws`);
+      ws = new WebSocket(`${proto}//${location.host}${this.endpointUrl("/__prozen/ws")}`);
     } catch {
       this.connectSse();
       return;
@@ -1046,7 +1375,7 @@ class ProzenClient {
       return;
     }
 
-    const es = new EventSource("/__prozen/events");
+    const es = new EventSource(this.endpointUrl("/__prozen/events"));
     this.es = es;
     this.transport = "sse";
 
@@ -1124,7 +1453,7 @@ class ProzenClient {
     }
   }
 
-  private handleMessage(msg: ServerToClientMessage): void {
+  public handleMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case "connected": {
         const prev = this.manifest;
@@ -1133,6 +1462,23 @@ class ProzenClient {
         this.rendering = Boolean(msg.rendering);
         this.editors = msg.editors;
         this.serverBrowserEdit = msg.browserEdit !== false;
+        if (msg.mode === "relay" || msg.mode === "local") {
+          this.mode = msg.mode;
+        }
+        if (msg.role) {
+          this.role = msg.role;
+        }
+        if (msg.user?.name) {
+          this.verifiedUser = msg.user;
+        }
+        if (msg.branchId) {
+          this.branchId = msg.branchId;
+        }
+        if (Array.isArray(msg.branches)) {
+          this.branches = msg.branches;
+        }
+        this.capabilities =
+          msg.capabilities ?? defaultCapabilitiesForMode(this.mode, this.serverBrowserEdit);
 
         // If reconnecting after a server restart with a fresh Pass-1 render or different document,
         // reload the existing tab in place while preserving scroll position.
@@ -1158,8 +1504,12 @@ class ProzenClient {
         }
 
         this.applyDomPrefs();
+        this.syncCapabilitiesUI();
         this.syncConfigPopoverUI();
         this.publishBaseAwareness();
+        if (this.branches.length > 0) {
+          this.historyPanel?.updateBranches(this.branches, this.branchId);
+        }
 
         // Request full CRDT state sync from server now that manifest & staleFiles are ready
         if (msg.crdt) {
@@ -1237,6 +1587,17 @@ class ProzenClient {
         if (this.manifest) {
           this.manifest.citations = msg.citations;
         }
+        break;
+      }
+      case "prose_rejected": {
+        const prefix = msg.file ? `${msg.file}: ` : "";
+        this.showToast(`Edit reverted — ${prefix}${msg.reason}`, "warn");
+        break;
+      }
+      case "history_updated": {
+        this.branches = msg.branches;
+        this.historyPanel?.updateBranches(msg.branches, this.branchId);
+        this.syncCapabilitiesUI();
         break;
       }
     }
@@ -1371,7 +1732,11 @@ class ProzenClient {
   }
 }
 
-if (typeof window !== "undefined" && typeof document !== "undefined") {
+if (
+  typeof window !== "undefined" &&
+  typeof document !== "undefined" &&
+  !(globalThis as { __PROZEN_NO_AUTOBOOT__?: boolean }).__PROZEN_NO_AUTOBOOT__
+) {
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => new ProzenClient());
   } else {
