@@ -32,6 +32,11 @@ import { annotatePass1Region } from "./pass1-annotate.ts";
 import { PreviewCursorController } from "./preview-cursor.ts";
 import { type ActiveEditRange, createQuartoRenderer, renderQuartoChunk } from "./renderer.ts";
 import { ProzenTocSync } from "./toc.ts";
+import {
+  SandboxHistoryStore,
+  type SandboxHistorySeed,
+  type SandboxHistoryWireState,
+} from "./sandbox-history.ts";
 
 const SCROLL_STORAGE_KEY = "prozen:savedScrollY";
 const PREFS_STORAGE_KEY = "prozen:prefs:v1";
@@ -227,6 +232,8 @@ export interface LocalSandboxConfig {
   userColor?: string;
   /** Optional BroadcastChannel name for live multi-tab / side-by-side CRDT sync */
   broadcastChannel?: string;
+  /** Optional in-browser History / Branching seed so the History drawer & Git graph work offline */
+  history?: SandboxHistorySeed;
 }
 
 export class ProzenClient {
@@ -275,6 +282,7 @@ export class ProzenClient {
   private connected = false;
   private sandboxStatusLabel: string | null = null;
   private sandboxChannel: BroadcastChannel | null = null;
+  private sandboxHistory: SandboxHistoryStore | null = null;
   private syncing = false;
   private rendering = false;
   private renderNotice: string | null = null;
@@ -751,10 +759,34 @@ export class ProzenClient {
 
   private ensureHistoryPanel(): void {
     if (this.historyPanel) return;
+    const sandboxFetch = this.sandboxHistory
+      ? this.sandboxHistory.createFetch({
+          getCurrentFiles: () => this.snapshotCurrentFiles(),
+          applyFiles: (files) => this.replaceSandboxFiles(files),
+          getActivePeers: () => this.getSandboxActivePeers(),
+          onMutated: () => {
+            if (!this.sandboxHistory) return;
+            this.branches = this.sandboxHistory.getBranches();
+            this.historyPanel?.updateBranches(this.branches, this.branchId);
+            this.syncCapabilitiesUI();
+            if (this.sandboxChannel) {
+              try {
+                this.sandboxChannel.postMessage({
+                  __prozenSandboxHistory: this.sandboxHistory.exportWireState(),
+                });
+              } catch {
+                // Ignore closed BroadcastChannel
+              }
+            }
+          },
+        })
+      : undefined;
+
     this.historyPanel = new ProzenHistoryPanel({
       basePath: this.basePath,
       currentBranchId: this.branchId,
       capabilities: this.capabilities,
+      fetchFn: sandboxFetch,
       getUserIdentity: () => ({
         name: this.userIdentity.name,
         color: this.userIdentity.color,
@@ -810,6 +842,19 @@ export class ProzenClient {
   }
 
   private switchBranch(nextBranchId: string, options?: { keepHistoryOpen?: boolean }): void {
+    if (this.sandboxHistory) {
+      const files = this.sandboxHistory.setBranch(nextBranchId);
+      if (!files) return;
+      this.exitRevisionPreview();
+      this.branchId = this.sandboxHistory.getBranchId();
+      this.branches = this.sandboxHistory.getBranches();
+      this.replaceSandboxFiles(files);
+      this.historyPanel?.updateBranches(this.branches, this.branchId);
+      void this.historyPanel?.refresh();
+      this.syncCapabilitiesUI();
+      this.showToast(`Switched to branch "${this.branchId}"`, "info");
+      return;
+    }
     try {
       if (options?.keepHistoryOpen || this.historyPanel?.isOpen()) {
         sessionStorage.setItem(HISTORY_KEEP_OPEN_KEY, "1");
@@ -1989,6 +2034,60 @@ export class ProzenClient {
     }
   }
 
+  private snapshotCurrentFiles(): Record<string, string> {
+    const out: Record<string, string> = {};
+    const filesMap = getFilesMap(this.ydoc);
+    for (const [relFile, yText] of filesMap.entries()) {
+      out[relFile] = yText.toString();
+    }
+    return out;
+  }
+
+  private replaceSandboxFiles(files: Record<string, string>): void {
+    if (this.activeEditor) {
+      this.closeBlockEditor();
+    }
+    const filesMap = getFilesMap(this.ydoc);
+    this.ydoc.transact(() => {
+      for (const [relFile, content] of Object.entries(files)) {
+        let yText = filesMap.get(relFile);
+        if (!yText) {
+          yText = new Y.Text();
+          filesMap.set(relFile, yText);
+        }
+        if (yText.length > 0) {
+          yText.delete(0, yText.length);
+        }
+        yText.insert(0, content);
+      }
+    }, LOCAL_EDIT_ORIGIN);
+    this.commentsPanel.refreshMarkers();
+  }
+
+  private getSandboxActivePeers() {
+    const peers: Array<{
+      id: string;
+      branchId: string;
+      name: string;
+      color: string;
+      email?: string;
+      role: SessionRole;
+    }> = [];
+    for (const [clientId, raw] of this.awareness.getStates().entries()) {
+      const st = raw as ProzenAwarenessState | undefined;
+      if (!st?.user?.name) continue;
+      peers.push({
+        id: String(clientId),
+        branchId: this.branchId,
+        name: st.user.name,
+        color: st.user.color || "#2563eb",
+        email: st.user.email,
+        role: "editor",
+      });
+    }
+    return peers;
+  }
+
   public bootLocalSandbox(config: LocalSandboxConfig): void {
     this.connected = true;
     this.sandboxStatusLabel = config.statusLabel ?? "Live Sandbox";
@@ -2001,6 +2100,13 @@ export class ProzenClient {
       this.prefs = { ...this.prefs, userColor: config.userColor };
     }
 
+    const hasHistory = Boolean(config.history && config.history.revisions.length > 0);
+    if (hasHistory && config.history) {
+      this.sandboxHistory = new SandboxHistoryStore(config.history);
+      this.branchId = this.sandboxHistory.getBranchId();
+      this.branches = this.sandboxHistory.getBranches();
+    }
+
     this.handleMessage({
       type: "connected",
       manifest: config.manifest,
@@ -2009,17 +2115,20 @@ export class ProzenClient {
       editors: [],
       browserEdit: true,
       crdt: false,
-      mode: "local",
+      mode: hasHistory ? "relay" : "local",
+      branchId: this.branchId,
+      branches: this.branches,
       capabilities: {
         canEdit: true,
         canComment: true,
         commentLevel: "moderate",
         canResync: false,
         canFullRender: false,
-        canCheckpoint: false,
-        canRollback: false,
-        canViewHistory: false,
-        canBranch: false,
+        canCheckpoint: hasHistory,
+        canRollback: hasHistory,
+        canViewHistory: hasHistory,
+        canViewAllBranches: hasHistory,
+        canBranch: hasHistory,
       },
     });
 
@@ -2048,6 +2157,20 @@ export class ProzenClient {
           this.handleBinaryMessage(ev.data);
         } else if (ev.data instanceof ArrayBuffer) {
           this.handleBinaryMessage(new Uint8Array(ev.data));
+        } else if (
+          ev.data &&
+          typeof ev.data === "object" &&
+          "__prozenSandboxHistory" in ev.data &&
+          this.sandboxHistory
+        ) {
+          this.sandboxHistory.mergeRemoteWireState(
+            (ev.data as { __prozenSandboxHistory: SandboxHistoryWireState }).__prozenSandboxHistory,
+          );
+          this.branches = this.sandboxHistory.getBranches();
+          this.historyPanel?.updateBranches(this.branches, this.branchId);
+          if (this.historyPanel?.isOpen()) {
+            void this.historyPanel.refresh();
+          }
         }
       });
       this.sendBinary(encodeSyncStep1Frame(this.ydoc));
@@ -2062,6 +2185,17 @@ export class ProzenClient {
   public resetLocalSandbox(files: Record<string, string>): void {
     if (this.activeEditor) {
       this.closeBlockEditor();
+    }
+    this.exitRevisionPreview();
+    if (this.sandboxHistory) {
+      this.sandboxHistory.reset();
+      this.branchId = this.sandboxHistory.getBranchId();
+      this.branches = this.sandboxHistory.getBranches();
+      this.historyPanel?.updateBranches(this.branches, this.branchId);
+      if (this.historyPanel?.isOpen()) {
+        void this.historyPanel.refresh();
+      }
+      this.syncCapabilitiesUI();
     }
     const filesMap = getFilesMap(this.ydoc);
     const commentsArray = getCommentsArray(this.ydoc);
