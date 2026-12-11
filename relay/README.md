@@ -277,8 +277,14 @@ prozen ls
 prozen publish paper.qmd --update --render -m "Updated model figures"
 # (Tip: pass --reuse-html instead of --render if you already rendered paper.html.)
 
-# Update a live session's allowlist later (pass the full desired lists):
-prozen publish paper.qmd --update --editors alice@uni.edu,bob@uni.edu,carol@uni.edu
+# Inspect or update a live session's roles, branch scopes, history & comment privileges
+# without re-rendering Quarto (connected tabs whose permissions change auto-reconnect):
+prozen access paper.qmd
+prozen access paper.qmd --add-editor carol@uni.edu
+prozen access paper.qmd --commenter-all-branches
+prozen access paper.qmd --grant bob@uni.edu:branches=main+alt-draft,resolve
+
+# (You can also pass access flags directly on `prozen publish --update`; unspecified role lists are preserved.)
 
 # Inspect the remote revision tree, branches, verified authors, and diff stats:
 prozen log paper.qmd
@@ -310,6 +316,62 @@ prozen restore paper.qmd
 
 ---
 
+## Collaborator Roles, Viewing Privileges & `prozen access`
+
+Prozen enforces viewing scope (branches and version history) and comment action levels **server-side** on every HTML, WebSocket, SSE, asset, history, and CRDT frame—and mirrors them in the browser UI:
+
+| Role | Default branches | Default history | Default comment actions | Prose editing / branching |
+| --- | --- | --- | --- | --- |
+| `host` | All branches | Full history | `moderate` (create, reply, resolve/delete any) | Full prose edit, checkpoint, rollback, branch |
+| `editor` | All branches | Full history | `moderate` (create, reply, resolve/delete any) | Full prose edit, checkpoint, rollback, branch |
+| `commenter` | **`main` only** | **`main`'s history** | **`own`** (create, reply, resolve/delete own only) | None |
+| `viewer` | **`main` only** | **None (hidden)** | **`none`** (read-only view of comments) | None |
+
+### Comment action levels (`--commenter-level` / `--grant`)
+
+- **`none`**: Read-only view of existing comments (cannot create, reply, resolve, or delete).
+- **`own`** *(default for `commenter`)*: Can anchor new comments, reply to any thread, and resolve/reopen or delete **their own** comments only (server rejects attempts to resolve/delete another collaborator's thread or spoof another email).
+- **`resolve`**: Everything in `own` plus resolve/reopen **any** comment thread; still only deletes own comments.
+- **`moderate`** *(default for `host` & `editor`)*: Everything in `resolve` plus delete **any** comment thread.
+
+### Configuring privileges on `prozen publish` or live with `prozen access`
+
+```bash
+# Open all branches to commenters (default is main only) and opt viewers into history:
+prozen publish paper.qmd \
+  --editors alice@uni.edu \
+  --commenters bob@uni.edu,carol@uni.edu \
+  --viewers dave@uni.edu \
+  --commenter-all-branches \
+  --viewer-history
+
+# Assign DIFFERENT privileges to individual collaborators via repeatable --grant <email>:<rules>:
+#   - bob gets all branches + resolve-any comments
+#   - carol stays on main + alt-draft only, with history hidden and own-only comments
+#   - dave (viewer) is opted into history on main while remaining strictly read-only
+prozen publish paper.qmd \
+  --editors alice@uni.edu \
+  --commenters bob@uni.edu,carol@uni.edu \
+  --viewers dave@uni.edu \
+  --grant bob@uni.edu:all-branches,resolve \
+  --grant carol@uni.edu:branches=main+alt-draft,no-history,own \
+  --grant dave@uni.edu:history
+
+# Inspect or adjust a live session at any time without re-rendering Quarto:
+prozen access paper.qmd                                                # print live policy & overrides
+prozen access paper.qmd --commenter-all-branches                       # session-wide opt-in for commenters
+prozen access paper.qmd --commenter-branches main                      # restrict commenters back to main
+prozen access paper.qmd --commenter-level resolve                      # change default commenter action level
+prozen access paper.qmd --viewer-history --viewer-all-branches         # opt viewers into history & branches
+prozen access paper.qmd --add-commenter erin@uni.edu --grant erin@uni.edu:branches=main+draft-2,moderate
+prozen access paper.qmd --reset-grant bob@uni.edu                      # revert bob back to role default
+prozen access paper.qmd --remove dave@uni.edu                          # remove collaborator & overrides
+```
+
+> **Note:** In `--grant <email>:<rules>`, separate multiple rules with `,` and separate multiple named branches with `+` (e.g. `branches=main+draft-2`) so no shell quoting is required.
+
+---
+
 ## Hosting Multiple Documents & Collaborator Groups Simultaneously
 
 You do **not** need to deploy a separate Cloudflare Worker per paper.
@@ -331,7 +393,7 @@ prozen publish paper-a.qmd --new --editors external-reviewer@other.edu
 prozen ls
 ```
 
-> **Multiple instances of the same file:** Commands like `prozen revoke`, `prozen restore`, `prozen pull`, and `prozen log` accept a filename (`paper.qmd`) only when there is **one** session for that file. If multiple sessions exist for the same file, `prozen` refuses to guess and prompts you to run `prozen ls` and pass the exact session ID (e.g. `prozen revoke paper-0cfb551b` or `prozen restore paper-0cfb551b`).
+> **Multiple instances of the same file:** Commands like `prozen access`, `prozen revoke`, `prozen restore`, `prozen pull`, and `prozen log` accept a filename (`paper.qmd`) only when there is **one** session for that file. If multiple sessions exist for the same file, `prozen` refuses to guess and prompts you to run `prozen ls` and pass the exact session ID (e.g. `prozen access paper-0cfb551b` or `prozen revoke paper-0cfb551b`).
 
 *(You only ever need a second Cloudflare Worker deployment—via `prozen relay deploy cloudflare --name other-relay --bucket other-assets --domain ...`—if you want a completely separate hostname or separate Zero Trust Access organization.)*
 
@@ -393,7 +455,7 @@ prozen relay secrets init age \
 
 #### Option 3: Proton Pass CLI (`pass-cli run`) or 1Password (`op run`) injection
 
-Stores **zero plaintext secrets on disk**—only a safe `~/.config/prozen/secrets.env` template with `pass://` URIs. Whenever you run `prozen publish`, `pull`, `log`, `ls`, `revoke`, `restore`, `relay status`, or `relay reset`, `prozen` automatically executes itself through `pass-cli run --env-file ~/.config/prozen/secrets.env --` (preserving `pass-cli`'s stdout secret masking):
+Stores **zero plaintext secrets on disk**—only a safe `~/.config/prozen/secrets.env` template with `pass://` URIs. Whenever you run `prozen publish`, `pull`, `log`, `ls`, `access`, `revoke`, `restore`, `relay status`, or `relay reset`, `prozen` automatically executes itself through `pass-cli run --env-file ~/.config/prozen/secrets.env --` (preserving `pass-cli`'s stdout secret masking):
 
 ```bash
 # Step A (migrating an existing relay): generates ~/.config/prozen/secrets.env with pass:// URIs
