@@ -250,7 +250,7 @@ prozen publish paper.qmd \
   Session URL: https://prozen.yourdomain.com/s/paper-xxxxxxxx
 ```
 
-*(Your `--host-email` is automatically granted the `host` role—you don't need to repeat it in `--editors`. To require **both** Zero Trust login and a secret link token, add `--with-tokens --require-token`.)*
+*(Your `--host-email` is automatically granted the `host` role—you don't need to repeat it in `--editors`. By default, `--commenters` see `main` + `main`'s history with own-comment actions and `--viewers` see `main` only with no history; see [Collaborator Roles, Viewing Privileges & `prozen access`](#collaborator-roles-viewing-privileges--prozen-access) below to open all branches or assign per-user rules. To require **both** Zero Trust login and a secret link token, add `--with-tokens --require-token`.)*
 
 #### 5. Test browser authentication & verified identity
 
@@ -369,6 +369,23 @@ prozen access paper.qmd --remove dave@uni.edu                          # remove 
 ```
 
 > **Note:** In `--grant <email>:<rules>`, separate multiple rules with `,` and separate multiple named branches with `+` (e.g. `branches=main+draft-2`) so no shell quoting is required.
+
+### `--grant <email>:<rules>` rule reference
+
+| Category | Supported tokens | Effect |
+| --- | --- | --- |
+| **Role** *(optional)* | `editor`, `commenter`, `viewer` | Assigns (or moves) the email to that role automatically—no need to repeat it in `--editors`/`--commenters`/`--viewers` |
+| **Branches** | `main-only`, `all-branches`, `branches=main`, `branches=all`, `branches=<b1+b2>` | Controls which branches the collaborator can see, open, and receive live presence/history for |
+| **History** | `history`, `no-history`, `history=true\|false` | Shows or hides the History button, `/__prozen/history`, and revision diffs |
+| **Comment level** | `none` (`no-comments`), `own`, `resolve`, `moderate`, `comments=<level>` | Overrides comment action permissions (ignored for `viewer`, which is always read-only) |
+
+### Live updates, partial `--update`, and branch landing behavior
+
+- **Live updates without re-rendering (`prozen access`):** Changes take effect immediately on the relay. Connected collaborators whose role, branch scope, history access, or comment level changed are automatically reconnected so their browser UI reflects the new permissions right away; unaffected collaborators (such as editors actively typing) remain connected without interruption.
+- **Merging & resetting overrides:** Running `prozen access paper.qmd --grant bob@uni.edu:resolve` merges into Bob's existing override rather than erasing his previously granted `branches=all`. Run `prozen access paper.qmd --reset-grant bob@uni.edu` (or `--reset-grant all`) to clear overrides back to session role defaults.
+- **Preserving allowlists on `prozen publish --update`:** Passing a partial access flag during a Pass-1 refresh (e.g. `prozen publish paper.qmd --update --commenter-all-branches`) updates only the specified field(s) without wiping existing `--editors`, `--commenters`, `--viewers`, or per-user overrides.
+- **Non-`main` branch allowlists:** If a collaborator is granted only specific non-`main` branch(es) (e.g. `--grant carol@uni.edu:commenter,branches=reviewer-pass`), opening the bare session URL `/s/<session-id>` automatically lands them on their first permitted branch (`reviewer-pass`), while requests to `main` or any other branch return `403`.
+- **Inspecting or scripting policies:** Run `prozen access paper.qmd` for a formatted summary (including active role defaults and every per-collaborator override), or `prozen access paper.qmd --json` for machine-readable output.
 
 ---
 

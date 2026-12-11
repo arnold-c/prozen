@@ -98,27 +98,44 @@ prozen relay config --url https://prozen.yourdomain.com --token "<your-host-secr
 prozen relay status
 
 # 1. Render locally and publish Pass-1 HTML + allowlisted assets + prose
+#    Defaults: viewers see `main` only (no history); commenters see `main` + `main`'s history
+#    with own-only comment actions. Use flags or per-user `--grant` rules to customize:
 prozen publish paper.qmd \
   --editors alice@uni.edu,bob@uni.edu \
-  --commenters reviewer@uni.edu \
+  --commenters reviewer@uni.edu,lead-rev@uni.edu \
+  --viewers reader@uni.edu \
+  --grant lead-rev@uni.edu:all-branches,resolve \
   --expires 7d
 
-# 2. Re-render computations/plots locally and refresh Pass-1 HTML for all branches
+# 2. Inspect or update collaborator roles, branch scopes, history & comment levels live
+#    (takes effect immediately without re-rendering Quarto)
+prozen access paper.qmd
+prozen access paper.qmd --commenter-all-branches
+prozen access paper.qmd --grant reader@uni.edu:history
+
+# 3. Re-render computations/plots locally and refresh Pass-1 HTML for all branches
 #    while preserving collaborator prose edits and comments
 prozen publish paper.qmd --update --render -m "Updated model figures"
 
-# 3. Inspect revision tree, branches, authors, and diff stats
+# 4. Inspect revision tree, branches, authors, and diff stats
 prozen log paper.qmd
 
-# 4. Preview diffs and pull verified prose-only edits with 3-way merge (optional --jj)
+# 5. Preview diffs and pull verified prose-only edits with 3-way merge (--jj, --git, or --all-branches)
 prozen pull paper.qmd --dry-run
-prozen pull paper.qmd --jj
+prozen pull paper.qmd --jj              # or --git, or --all-branches
 
-# 5. Revoke remote session when finished
+# 6. Revoke (or later restore) remote session access
 prozen revoke paper.qmd
+prozen restore paper.qmd
 ```
 
-See [relay/README.md](relay/README.md) for the full Cloudflare Workers + Zero Trust Access and self-hosted Docker/S3 setup guide.
+**Collaborator access defaults & overrides:**
+- **`host` / `editor`**: All branches, full revision history, full comment moderation (`moderate`), and prose editing/branching.
+- **`commenter`**: `main` branch only + `main`'s history, and `own` comment actions (create, reply to any thread, resolve/delete own only) by default. Opt into all branches with `--commenter-all-branches`, adjust default comment level with `--commenter-level <none|own|resolve|moderate>`, or hide history with `--no-commenter-history`.
+- **`viewer`**: `main` branch only, no revision history, and read-only comments by default. Opt in explicitly with `--viewer-history` and/or `--viewer-all-branches`.
+- **Per-collaborator rules (`--grant <email>:<rules>`)**: Assign different branch scopes (`main-only`, `all-branches`, `branches=main+draft-1`), history visibility (`history`, `no-history`), and comment levels (`none`, `own`, `resolve`, `moderate`) per email on `prozen publish` or live via `prozen access`.
+
+See [relay/README.md](relay/README.md) for the full Cloudflare Workers + Zero Trust Access, collaborator privilege reference, secrets management, and self-hosted Docker/S3 setup guide.
 
 ## Development & Tests
 
