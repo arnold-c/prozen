@@ -1,0 +1,79 @@
+---
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+
+interface Props {
+  /** Base filename inside `site/public/videos/` without extension, e.g. `hero-demo` */
+  name: string;
+  label: string;
+  title: string;
+  caption: string;
+  duration: string;
+  storyboard: string[];
+  autoplayLoop?: boolean;
+}
+
+const {
+  name,
+  label,
+  title,
+  caption,
+  duration,
+  storyboard,
+  autoplayLoop = false,
+} = Astro.props;
+
+const videosDir = resolve(process.cwd(), "public", "videos");
+const hasMp4 = existsSync(resolve(videosDir, `${name}.mp4`));
+const hasWebm = existsSync(resolve(videosDir, `${name}.webm`));
+const hasPoster = existsSync(resolve(videosDir, `${name}-poster.jpg`));
+const hasVideo = hasMp4 || hasWebm;
+---
+
+<figure class="video-frame" style="margin: 0;">
+  <div class="video-chrome">
+    <span class="chrome-dots" aria-hidden="true">
+      <span></span>
+      <span></span>
+      <span></span>
+    </span>
+    <span>{label}</span>
+    <span>{duration}</span>
+  </div>
+
+  {hasVideo ? (
+    <video
+      class="video-player"
+      autoplay={autoplayLoop}
+      loop={autoplayLoop}
+      muted={autoplayLoop}
+      playsinline
+      controls={!autoplayLoop}
+      preload={autoplayLoop ? "auto" : "metadata"}
+      poster={hasPoster ? `/videos/${name}-poster.jpg` : undefined}
+    >
+      {hasWebm && <source src={`/videos/${name}.webm`} type="video/webm" />}
+      {hasMp4 && <source src={`/videos/${name}.mp4`} type="video/mp4" />}
+      Your browser does not support HTML5 video.
+    </video>
+  ) : (
+    <div class="video-placeholder">
+      <div>
+        <div class="video-placeholder-top">
+          <span>VIDEO SLOT READY</span>
+          <span>{autoplayLoop ? "Muted autoplay loop" : "Narrated / captioned clip"}</span>
+        </div>
+        <h3>{title}</h3>
+        <p>{caption}</p>
+        <ol class="storyboard-list">
+          {storyboard.map((beat) => (
+            <li>{beat}</li>
+          ))}
+        </ol>
+      </div>
+      <div class="video-drop-hint">
+        Drop <code>site/public/videos/{name}.mp4</code> (optional <code>.webm</code> &amp; <code>{name}-poster.jpg</code>) to activate automatically.
+      </div>
+    </div>
+  )}
+</figure>

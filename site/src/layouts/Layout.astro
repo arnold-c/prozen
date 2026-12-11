@@ -1,0 +1,115 @@
+---
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  description?: string;
+}
+
+const {
+  title,
+  description = "Fast keystroke-level live prose previewer and air-gapped collaborator for Quarto HTML documents — with zero code-engine re-execution.",
+} = Astro.props;
+
+const pathname = Astro.url.pathname;
+const repoUrl = "https://github.com/arnold-c/prozen";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>{title}</title>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container site-header-inner">
+        <a class="brand" href="/">
+          <img src="/favicon.svg" alt="" width="24" height="24" />
+          <span>Prozen</span>
+        </a>
+        <nav class="nav-links" aria-label="Main navigation">
+          <a href="/#walkthrough" class="hide-mobile">Walkthrough</a>
+          <a href="/relay/" aria-current={pathname.startsWith("/relay") ? "page" : undefined}>
+            Remote Relay
+          </a>
+          <a href="/install/" aria-current={pathname.startsWith("/install") ? "page" : undefined}>
+            Install
+          </a>
+          <a class="nav-cta" href={repoUrl} target="_blank" rel="noreferrer">
+            GitHub
+          </a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <slot />
+    </main>
+
+    <footer class="site-footer">
+      <div class="container site-footer-inner">
+        <span>Prozen — Fast live prose preview &amp; air-gapped collaboration for Quarto.</span>
+        <div class="footer-links">
+          <a href="/install/">Install</a>
+          <a href="/relay/">Remote Relay</a>
+          <a href={`${repoUrl}/releases`} target="_blank" rel="noreferrer">Releases</a>
+          <a href={repoUrl} target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      document.addEventListener("click", async (event) => {
+        const target = event.target as HTMLElement | null;
+        if (!target) return;
+
+        const copyBtn = target.closest<HTMLButtonElement>("[data-copy-target]");
+        if (copyBtn) {
+          const id = copyBtn.getAttribute("data-copy-target");
+          const el = id ? document.getElementById(id) : null;
+          const text = el?.textContent?.trim();
+          if (text) {
+            try {
+              await navigator.clipboard.writeText(text);
+              const original = copyBtn.textContent;
+              copyBtn.textContent = "Copied";
+              setTimeout(() => {
+                copyBtn.textContent = original || "Copy";
+              }, 1400);
+            } catch {
+              // Ignore clipboard permission errors
+            }
+          }
+        }
+
+        const tabBtn = target.closest<HTMLButtonElement>("[data-tab-group]");
+        if (tabBtn) {
+          const group = tabBtn.getAttribute("data-tab-group");
+          const tabId = tabBtn.getAttribute("data-tab-id");
+          if (!group || !tabId) return;
+
+          document
+            .querySelectorAll<HTMLButtonElement>(`[data-tab-group="${group}"]`)
+            .forEach((btn) => btn.classList.toggle("active", btn === tabBtn));
+
+          document
+            .querySelectorAll<HTMLElement>(`[data-tab-panel-group="${group}"]`)
+            .forEach((panel) => {
+              panel.hidden = panel.getAttribute("data-tab-panel-id") !== tabId;
+            });
+
+          const copyForGroup = document.querySelector<HTMLButtonElement>(
+            `[data-copy-group="${group}"]`,
+          );
+          if (copyForGroup) {
+            copyForGroup.setAttribute("data-copy-target", tabId);
+          }
+        }
+      });
+    </script>
+  </body>
+</html>

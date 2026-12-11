@@ -1,0 +1,139 @@
+---
+import Layout from "../layouts/Layout.astro";
+import CopyCommand from "../components/CopyCommand.astro";
+---
+
+<Layout
+  title="Remote Collaboration Relay — Prozen"
+  description="Deploy an air-gapped Prozen collaboration relay on Cloudflare Workers or your own Linux/Docker server, with Zero Trust Access and fine-grained collaborator roles."
+>
+  <section class="hero" style="padding-bottom: 2rem;">
+    <div class="container">
+      <span class="eyebrow">Air-Gapped Remote Collaboration</span>
+      <h1>Collaborate over HTTPS without exposing Quarto or code execution</h1>
+      <p class="lead">
+        Deploy your own relay once—either serverless on Cloudflare Workers ($0 free tier) or
+        self-hosted via Docker/S3—then publish any Quarto manuscript with per-collaborator roles
+        and pull verified prose edits back locally.
+      </p>
+    </div>
+  </section>
+
+  <section class="section" style="padding-top: 1rem;">
+    <div class="container">
+      <div class="grid-2">
+        <article class="card">
+          <span class="step-badge">Option A · Serverless ($0 Free Tier)</span>
+          <h3>Cloudflare Workers + R2 + Zero Trust Access</h3>
+          <p style="margin-bottom: 1rem;">
+            One-time deploy from the standalone <code>prozen</code> binary using Cloudflare's{" "}
+            <code>wrangler</code> CLI (<code>brew install cloudflare-wrangler</code> or{" "}
+            <code>npm i -g wrangler</code>). Zero git repo needed.
+          </p>
+          <CopyCommand
+            id="cf-deploy"
+            label="One-time Cloudflare setup"
+            code={`wrangler login\n\nprozen relay deploy cloudflare \\\n  --domain prozen.yourdomain.com \\\n  --host-email you@yourdomain.com\n\nprozen relay status`}
+          />
+        </article>
+
+        <article class="card">
+          <span class="step-badge">Option B · Self-Hosted</span>
+          <h3>Any Linux VPS, Lab Server, or Docker + S3</h3>
+          <p style="margin-bottom: 1rem;">
+            Run directly on your own hardware with SQLite + local disk or any S3-compatible bucket
+            (AWS S3, Backblaze B2, Tigris, MinIO, R2), or export a ready-to-run Docker + Caddy
+            stack.
+          </p>
+          <CopyCommand
+            id="self-hosted"
+            label="Self-hosted relay"
+            code={`prozen relay serve \\\n  --port 8787 \\\n  --data-dir ./prozen-data \\\n  --token "<strong-secret>"\n\n# Or generate a Docker + Caddy bundle:\nprozen relay export docker --domain prozen.yourdomain.com`}
+          />
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-bordered">
+    <div class="container">
+      <span class="eyebrow">Everyday Workflow</span>
+      <h2>Publish, update figures, adjust access, and pull back locally</h2>
+
+      <div style="margin-top: 1.5rem;">
+        <CopyCommand
+          id="daily-collab"
+          label="Per-document commands"
+          code={`# 1. Publish rendered HTML + allowlisted assets + prose
+prozen publish paper.qmd \\
+  --editors alice@uni.edu,bob@uni.edu \\
+  --commenters reviewer@uni.edu \\
+  --viewers reader@uni.edu \\
+  --expires 7d
+
+# 2. Update roles or per-user branch/history/comment grants live (no re-render)
+prozen access paper.qmd --grant reviewer@uni.edu:all-branches,resolve
+
+# 3. Re-render local computations/figures while preserving collaborator prose
+prozen publish paper.qmd --update --render -m "Updated model figures"
+
+# 4. Inspect revision tree and pull verified prose-only diffs locally
+prozen log paper.qmd
+prozen pull paper.qmd --dry-run
+prozen pull paper.qmd --git    # or --jj, or --all-branches
+
+# 5. Revoke (or later restore) remote access
+prozen revoke paper.qmd`}
+        />
+      </div>
+    </div>
+  </section>
+
+  <section class="section section-bordered">
+    <div class="container">
+      <span class="eyebrow">Access Control</span>
+      <h2>Default collaborator privileges</h2>
+      <p class="muted" style="margin-bottom: 1.25rem;">
+        Defaults keep external reviewers scoped safely while letting you grant extra capabilities
+        per email with <code>--grant &lt;email&gt;:&lt;rules&gt;</code>.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Role</th>
+              <th>Branches</th>
+              <th>Revision History</th>
+              <th>Comments</th>
+              <th>Prose Editing</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>host</code> / <code>editor</code></td>
+              <td>All branches + create/branch</td>
+              <td>Full history</td>
+              <td><code>moderate</code></td>
+              <td>Yes</td>
+            </tr>
+            <tr>
+              <td><code>commenter</code></td>
+              <td><code>main</code> only (opt-in <code>--commenter-all-branches</code>)</td>
+              <td><code>main</code> history</td>
+              <td><code>own</code> (create, reply, resolve/delete own)</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <td><code>viewer</code></td>
+              <td><code>main</code> only (opt-in <code>--viewer-all-branches</code>)</td>
+              <td>Hidden (opt-in <code>--viewer-history</code>)</td>
+              <td>Read-only</td>
+              <td>No</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</Layout>

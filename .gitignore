@@ -11,3 +11,5 @@ sandbox/
 *.log
 .DS_Store
 fixtures/basic-paper/paper_files/
+.astro/
+.wrangler/

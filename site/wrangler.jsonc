@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "prozen-site",
+  "compatibility_date": "2026-04-01",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "404-page"
+  }
+  // Uncomment to attach a custom domain on Cloudflare DNS:
+  // "routes": [
+  //   { "pattern": "prozen.yourdomain.com", "custom_domain": true }
+  // ]
+}

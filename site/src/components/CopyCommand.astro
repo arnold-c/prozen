@@ -1,0 +1,19 @@
+---
+interface Props {
+  id: string;
+  label?: string;
+  code: string;
+}
+
+const { id, label = "Terminal", code } = Astro.props;
+---
+
+<div class="code-block">
+  <div class="code-block-header">
+    <span>{label}</span>
+    <button type="button" class="copy-btn" data-copy-target={id}>Copy</button>
+  </div>
+  <div class="code-block-body">
+    <pre><code id={id}>{code}</code></pre>
+  </div>
+</div>
