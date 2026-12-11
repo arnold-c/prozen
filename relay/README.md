@@ -1,33 +1,174 @@
-# Prozen Remote Relay — Setup Guide (Cloudflare Workers or Self-Hosted)
+# Prozen Remote Relay — Setup Guide
 
-Air-gapped collaborative editing host for Prozen. Collaborators edit prose, add anchored comments, view tree-structured change history, roll back non-destructively, and branch drafts—**without VPNs, without touching your local filesystem, and without any access to Quarto, Julia, R, or Python**.
+Air-gapped collaborative editing host for Prozen. Collaborators edit prose, add anchored comments, inspect tree-structured change history, roll back non-destructively, and branch drafts—**without VPNs, without exposing your local filesystem, and without any access to Quarto, Julia, R, or Python**.
 
-You can host the relay in two ways from the **single `prozen` binary** (no cloned git repo required):
-1. **Cloudflare Workers + SQLite Durable Objects + R2** (serverless, $0 free tier): run `prozen relay deploy cloudflare` (uses `wrangler`/`cf` under the hood and automatically saves `~/.config/prozen/relay.json`).
-2. **Self-hosted on any Linux server, VPS, university machine, or Docker** (no Cloudflare lock-in): run `prozen relay serve` directly with persistent SQLite + either local disk storage or **any S3-compatible bucket** (AWS S3, Backblaze B2, Tigris, DigitalOcean Spaces, MinIO, Cloudflare R2), or export a ready-to-run Docker + Caddy bundle with `prozen relay export docker --out-dir ./relay-docker --domain prozen.yourdomain.com`.
+Everything runs from the **single `prozen` binary** (no cloned git repo required):
+1. **Cloudflare Workers + SQLite Durable Objects + R2 + Zero Trust Access** *(recommended serverless setup, $0 free tier)*: `prozen relay deploy cloudflare` provisions the Worker, Durable Object, private R2 bucket, and encrypted host secret, and saves `~/.config/prozen/relay.json` automatically.
+2. **Self-hosted on any Linux server, VPS, university machine, or Docker** *(zero Cloudflare lock-in)*: `prozen relay serve` runs directly with persistent SQLite + local disk or **any S3-compatible bucket** (AWS S3, Backblaze B2, Tigris, DigitalOcean Spaces, MinIO, R2), or generate a ready-to-run Docker + Caddy bundle with `prozen relay export docker`.
 
 ---
 
-## Fast Path (From the Standalone `prozen` Binary — No Repo Needed)
+## Security Models
+
+| Mode | How collaborators authenticate | Best for |
+| --- | --- | --- |
+| **Cloudflare Zero Trust Access** *(recommended)* | Email One-Time PIN, GitHub OAuth, or Google OAuth (with 2FA/passkeys). Edge blocks unauthenticated traffic **and** the Worker cryptographically verifies the RS256 Cloudflare Access JWT + per-paper `--editors` / `--commenters` / `--viewers` allowlist. Author names/emails are locked to verified identities. | Sharing manuscripts securely with collaborators. |
+| **Zero Trust Access + Invite Token** (`--editors ... --with-tokens --require-token`) | Requires **both** a verified OAuth/OTP login on the allowlist **and** the per-session capability token. | Extra defense-in-depth for sensitive drafts. |
+| **Token-Only Mode** (`--with-tokens`, no Zero Trust) | Unlisted secret URL (`?token=...`). **Not** tied to any Cloudflare login—anyone who has the link can open it and pick a display name per tab. | Quick smoke tests before setting up Zero Trust. |
+| **Self-Hosted OIDC / Proxy Auth** (`prozen relay serve`) | Generic OIDC RS256 JWKS (Auth0, Keycloak, Authentik, Okta) or trusted reverse-proxy headers (Authelia, OAuth2-Proxy, Tailscale). | Teams running their own infrastructure. |
+
+---
+
+## Before You Start
+
+### Do I Use a Cloudflare Template or Connect a Git Repo?
+
+**Neither is required.**
+
+In the Cloudflare Dashboard under **Workers & Pages**, you do **not** need to click *"Start with a template"* or *"Import a repository"*. Running `prozen relay deploy cloudflare` invokes `wrangler` under the hood and automatically creates the Worker (`prozen-relay`), provisions the SQLite Durable Object (`ProzenSessionDO`), and binds the private R2 bucket (`prozen-relay-assets`).
+
+> **Common pitfall:** Never run `wrangler deploy paper.html` or `wrangler deploy paper.qmd`. You deploy the **relay Worker** once with `prozen relay deploy cloudflare`, then publish individual Quarto documents with `prozen publish paper.qmd`.
+
+### Cost (Cloudflare Free Tier)
+
+Typical academic and small-team usage fits inside Cloudflare's **$0 Free tier**:
+- **Workers + SQLite Durable Objects (Free plan):** 100,000 requests/day and 13,000 GB-s/day.
+- **R2 Object Storage (Free tier):** 10 GB storage, 1M writes/month, 10M reads/month, **$0 egress fees**. *(Cloudflare requires a payment method on file to activate R2 even when staying inside the $0 free tier.)*
+- **Cloudflare Zero Trust Access (Free plan):** up to 50 users with Email One-Time PIN + GitHub/Google OAuth + 2FA.
+
+### Prerequisites
+
+- The `prozen` binary installed (`prozen --version`). *(If building from this repository, run `bun run install:bin` first.)*
+- `bunx` ([Bun](https://bun.sh/) ≥ 1.2) or `npx` (Node.js) on your `PATH` so `prozen` can run `wrangler` (no global install required).
+- A Cloudflare account and a domain managed on Cloudflare DNS (for example `yourdomain.com`, so you can host the relay at `prozen.yourdomain.com`).
+  - *(No custom domain? You can still follow this guide using `prozen-relay.<your-subdomain>.workers.dev` — see the callouts in Steps 3–5.)*
+
+---
+
+## From-Scratch Setup: Cloudflare Workers + R2 + Zero Trust Access
+
+### Step 1: Authenticate Wrangler Once
+
+From any directory in your terminal:
 
 ```bash
-# 1. Authenticate Wrangler once
 bunx wrangler login
-
-# 2. Activate R2 once in the Cloudflare Dashboard (Storage & Databases -> R2 Object Storage)
-# 3. Deploy the relay Worker, create the private R2 bucket, upload PROZEN_HOST_SECRET,
-#    and save ~/.config/prozen/relay.json automatically:
-prozen relay deploy cloudflare --host-email you@yourdomain.com
-
-# 4. Verify & publish any Quarto document from any folder!
-prozen relay status
-prozen publish paper.qmd --with-tokens
 ```
 
-Once you set up a custom domain + Cloudflare Zero Trust Access (Steps 5–6 below), re-run with your domain and Access tags to lock down `workers.dev` and enable OAuth/2FA verification:
+Approve the authorization prompt in your browser, then verify:
+
+```bash
+bunx wrangler whoami
+```
+
+> **Note:** `wrangler login` only authorizes your local machine to deploy Cloudflare resources. It does **not** authenticate browser visitors—Zero Trust Access (Step 4) handles collaborator login.
+
+---
+
+### Step 2: Activate R2 Once in the Cloudflare Dashboard
+
+1. Open the [Cloudflare Dashboard](https://dash.cloudflare.com/).
+2. Go to **Storage & Databases → R2 Object Storage** and click **Purchase R2 Plan** (the free tier is $0/month up to 10 GB; Cloudflare just requires a billing method on file).
+3. Stop there—you do **not** need to create the bucket manually in the Dashboard; Step 3 creates it automatically.
+
+> **Security note:** Leave your R2 bucket **100% private**. Do **not** enable public `r2.dev` access, do **not** attach a public custom domain to the R2 bucket, and do **not** create R2 S3 API keys. The Worker reads and writes assets privately via Cloudflare's native R2 Binding (`ASSETS_BUCKET`), enforcing per-user authentication and instant revocation on every request.
+
+---
+
+### Step 3: Deploy the Relay Worker & Custom Domain
+
+Run this command from any directory, replacing `prozen.yourdomain.com` with your desired subdomain and `you@yourdomain.com` with the email you want to sign in with:
 
 ```bash
 prozen relay deploy cloudflare \
+  --domain prozen.yourdomain.com \
+  --host-email you@yourdomain.com
+```
+
+- **`--host-email`** is the email you will use when signing into the browser UI and that appears next to your edits/comments in revision history. It does **not** need to match your Cloudflare account billing email.
+- **What this command does automatically:**
+  1. Creates the private R2 bucket `prozen-relay-assets` (idempotent).
+  2. Deploys the Worker `prozen-relay` and initializes the SQLite Durable Object (`ProzenSessionDO`).
+  3. Attaches the Custom Domain `prozen.yourdomain.com` (Cloudflare automatically creates the DNS record and TLS certificate—usually ready in 15–30 seconds).
+  4. Generates a strong 64-character random `PROZEN_HOST_SECRET` and uploads it as an encrypted Cloudflare Worker secret.
+  5. Saves your relay URL, host secret, host email, and deploy settings in `~/.config/prozen/relay.json` (`0600` permissions)—no manual shell `export`s needed.
+
+Verify the relay and custom domain are live before adding Zero Trust Access:
+
+```bash
+prozen relay status
+# Expected:
+#   Relay URL:     https://prozen.yourdomain.com
+#   Health:        OK (prozen-relay)
+#   Host Token:    configured
+```
+
+> **No custom domain on Cloudflare DNS?** Omit `--domain`:
+> ```bash
+> prozen relay deploy cloudflare --host-email you@yourdomain.com
+> ```
+> This deploys to `https://prozen-relay.<your-subdomain>.workers.dev`. You can quick-test with `prozen publish paper.qmd --with-tokens`, or protect the `workers.dev` route with Zero Trust Access in Step 4.
+
+---
+
+### Step 4: Configure Cloudflare Zero Trust Access (OAuth + 2FA + Email OTP)
+
+Zero Trust Access sits at Cloudflare's edge in front of `prozen.yourdomain.com` so unauthenticated visitors never even reach your Worker. Inside the Worker, Prozen **also** cryptographically verifies the signed RS256 Access JWT on every HTTP and WebSocket request (defense-in-depth).
+
+#### 4a. One-Time Zero Trust Onboarding
+
+1. In the left sidebar of the Cloudflare Dashboard, click **Zero Trust** (opens `one.dash.cloudflare.com`).
+2. If this is your first time:
+   - Choose a team name (for example `myresearchlab`) → your team domain becomes **`myresearchlab.cloudflareaccess.com`**.
+   - Select the **Zero Trust Free** plan ($0/month, up to 50 users).
+
+#### 4b. Configure Login Methods (Identity Providers)
+
+Open **Settings → Authentication → Login methods** *(or **Integrations → Identity providers** in newer dashboard layouts)*:
+- **One-time PIN** is enabled by default—collaborators enter their email and receive a 6-digit login code. This works for any university or company email with zero extra configuration.
+- *(Recommended)* Click **Add new** to also enable **GitHub** and/or **Google** OAuth so collaborators can sign in with their existing accounts (automatically inheriting their GitHub/Google 2FA and passkeys).
+
+#### 4c. Create a Service Token for Your Local `prozen` CLI
+
+Because Zero Trust puts a login gate in front of `prozen.yourdomain.com`, your local `prozen` CLI (`publish`, `pull`, `log`, `revoke`, `relay status`) needs a machine-to-machine **Service Token** to pass through the edge cleanly:
+
+1. In the Zero Trust Dashboard, go to **Access controls → Service credentials → Service Tokens** *(older UI: **Access → Service Auth → Service Tokens**)*.
+2. Click **Create Service Token**, name it `prozen-host-cli`, choose a duration (e.g. `1 year`), and click **Generate token**.
+3. Copy **both** values immediately into your password manager (the secret is only shown once; newer secrets may start with `cfast_`):
+   - **Client ID** (`CF-Access-Client-Id`)
+   - **Client Secret** (`CF-Access-Client-Secret`)
+
+#### 4d. Create the Self-Hosted Application & Two Policies
+
+1. Go to **Access controls → Applications → Add an application → Self-hosted** *(older UI: **Access → Applications**)*.
+2. **Application configuration:**
+   - **Application name:** `Prozen Relay`
+   - **Session Duration:** `24 hours` (or `7 days`)
+   - **Public hostname:** Subdomain `prozen`, Domain `yourdomain.com`. Leave **Path** blank so Access protects the entire relay (`/s/*`, `/admin/*`, and `/health`).
+   - *(Using `*.workers.dev` without a custom domain? Skip creating a Self-hosted app here; instead open **Workers & Pages → `prozen-relay` → Settings → Domains & Routes**, click **Enable Cloudflare Access** on your `workers.dev` route, then open the auto-created application under **Zero Trust → Access controls → Applications** to add the two policies below and copy its AUD tag.)*
+3. **Policies — attach TWO policies** (inline or Reusable Policies):
+   - **Policy 1 — Interactive browser login (you + collaborators):**
+     - **Policy name:** `Collaborators`
+     - **Action:** `Allow`
+     - **Include rule:** **Emails** (include your `--host-email` plus your collaborators' emails) and/or **Emails ending in** (e.g. `@university.edu`) or **GitHub Organizations**.
+     - *Tip:* Allowing a broader domain like `@university.edu` at the Access layer is safe—each published Prozen session still enforces its own exact per-document `--editors` / `--commenters` / `--viewers` allowlist inside the Worker.
+   - **Policy 2 — Local `prozen` CLI access (Service Token):**
+     - **Policy name:** `Host CLI Service Auth`
+     - **Action:** **`Service Auth`** *(important: choose **`Service Auth`**, NOT **`Allow`**, otherwise CLI requests get redirected to the HTML login page!)*
+     - **Include rule:** **Service Token** → select `prozen-host-cli`.
+4. **Login methods:** Confirm **One-time PIN** (and GitHub/Google if configured) are enabled for this application.
+5. Save the application.
+6. Open the **Prozen Relay** application overview (or **Basic information**) and copy its **Application Audience (AUD) Tag** (a 64-character hex string).
+
+---
+
+### Step 5: Enable Zero Trust Verification on the Worker & Disable `*.workers.dev`
+
+Re-deploy once to wire `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` into the Worker, shut off the unprotected `*.workers.dev` route, and save your Service Token headers into `~/.config/prozen/relay.json` (mode `0600`):
+
+```bash
+prozen relay deploy cloudflare \
+  --skip-bucket --skip-secret \
   --domain prozen.yourdomain.com \
   --no-workers-dev \
   --host-email you@yourdomain.com \
@@ -37,273 +178,208 @@ prozen relay deploy cloudflare \
   --cf-client-secret <service-token-client-secret>
 ```
 
-*(Prefer to inspect or customize the generated `wrangler.toml` before deploying? Run `prozen relay export cloudflare --out-dir ./my-relay` instead.)*
+*(If you are protecting `*.workers.dev` without a custom domain, omit `--domain` and `--no-workers-dev`.)*
+
+All of these deploy settings (`customDomain`, `workersDev`, `cfAccessTeamDomain`, `cfAccessAud`, `hostEmail`, and Service Token headers) are now saved in `~/.config/prozen/relay.json`, so you will not need to re-type them on future upgrades.
 
 ---
 
-## Detailed Manual Walkthrough (Cloudflare Workers from Scratch)
+### Step 6: Verify Zero Trust Access End-to-End
 
-### Before You Start: Do I Use a Template or Connect a Git Repo?
+Run through this checklist to confirm every security layer is active:
 
-**Neither is required.**
-
-When you open the Cloudflare Dashboard under **Workers & Pages**, Cloudflare offers *"Start with a template"* or *"Import a repository (Connect to Git)"*. For Prozen, you do **not** need to click either of those:
-
-- `prozen relay deploy cloudflare` (or running `bunx wrangler deploy` inside `relay/` from a repo checkout — never pass a `.qmd`/`.html` file!) **automatically creates** the Worker (`prozen-relay`), provisions the SQLite Durable Object (`ProzenSessionDO`), and attaches the private R2 bucket (`prozen-relay-assets`).
-- *(Optional)* If you later want Cloudflare to auto-deploy whenever you push to GitHub/GitLab, see [Optional: Connecting a Git Repo Instead of CLI Deploys](#optional-connecting-a-git-repo-instead-of-cli-deploys) at the bottom.
-
-### Cost & Prerequisites
-
-Everything in this stack runs on **Cloudflare's Free tier** for typical academic / small-team usage:
-- **Workers + SQLite Durable Objects (Free plan):** 100,000 requests/day and 13,000 GB-s/day.
-- **R2 Object Storage (Free tier):** 10 GB/month storage, 1M writes/month, 10M reads/month, **$0 egress fees**. *(Cloudflare requires a payment method on file to activate R2 even when staying inside the $0 free tier.)*
-- **Cloudflare Zero Trust Access (Free plan):** up to 50 users with GitHub/Google OAuth + 2FA + Email One-Time PIN.
-- **Prerequisites on your machine:**
-  - [Bun](https://bun.sh/) ≥ 1.2 (`bun --version`)
-  - A Cloudflare account (and ideally a domain on Cloudflare DNS so you can host at e.g. `prozen.yourdomain.com` behind Zero Trust Access).
-  - You do **not** need to install `wrangler` globally — we run it via `bunx wrangler` (or `npx wrangler`).
-
----
-
-## Step 1: Authenticate Wrangler with Your Cloudflare Account
-
-From anywhere in your terminal:
+#### 1. Confirm unauthenticated requests are blocked at Cloudflare's edge
 
 ```bash
-bunx wrangler login
+curl -i https://prozen.yourdomain.com/health
 ```
 
-This opens a browser tab asking you to authorize Wrangler with your Cloudflare account. Click **Allow**, then confirm your login in the terminal:
+**Expected:** `HTTP/2 302` redirecting (`location:`) to `https://<team>.cloudflareaccess.com/cdn-cgi/access/login/...`. That proves unauthenticated traffic never even reaches your Worker.
+
+#### 2. Confirm your local `prozen` CLI authenticates via Service Token
 
 ```bash
-bunx wrangler whoami
+prozen relay status
 ```
 
----
+**Expected:**
+```text
+Relay URL:     https://prozen.yourdomain.com
+Health:        OK (prozen-relay)
+Host Token:    configured
+Provider:      cloudflare
+Host Email:    you@yourdomain.com
+Auth Headers:  CF-Access-Client-Id, CF-Access-Client-Secret
+```
 
-## Step 2: Activate R2 and Create the Private Asset Bucket
-
-1. **One-time Dashboard activation:** In the [Cloudflare Dashboard](https://dash.cloudflare.com/), go to **Storage & Databases → R2 Object Storage** and click **Purchase R2 Plan** (the free tier is $0/month up to 10 GB; Cloudflare just asks for a billing method on file).
-2. **Create the bucket from your terminal** (matching `bucket_name = "prozen-relay-assets"` in `relay/wrangler.toml`):
+#### 3. Confirm the old `*.workers.dev` bypass is disabled
 
 ```bash
-cd relay
-bunx wrangler r2 bucket create prozen-relay-assets
+curl -i https://prozen-relay.<your-subdomain>.workers.dev/health
 ```
 
-> **Security note:** Leave this bucket **100% private**. Do **not** enable public `r2.dev` access, do **not** attach a public custom domain to the R2 bucket, and do **not** create R2 S3 API keys. The Worker accesses the bucket privately via Cloudflare's native R2 Binding (`env.ASSETS_BUCKET`), enforcing per-user auth and instant revocation on every asset request.
+**Expected:** `404` or connection error (nobody can bypass Zero Trust Access via `workers.dev`).
 
----
+#### 4. Publish a Quarto document with email allowlists (no `--with-tokens` needed)
 
-## Step 3: Build the Browser Client & Deploy the Worker
-
-From the **repository root**, build the browser runtime bundle (this generates `client/dist/worker-assets.ts`, which Wrangler bundles directly into the Worker):
+> **Migrating an already-published test document?** If you previously published the same `.qmd` with `--with-tokens` during earlier testing, revoke that old test session first (`prozen revoke paper.qmd`, or pass `--relay https://prozen-relay.<subdomain>.workers.dev` if it was on `workers.dev`) so your new Zero Trust session starts cleanly with no leftover capability tokens.
 
 ```bash
-bun install
-bun run build:client
-```
-
-Now deploy the Worker + SQLite Durable Object from the `relay/` directory:
-
-```bash
-cd relay
-bunx wrangler deploy
-```
-
-What `wrangler deploy` does automatically on this first run:
-- Creates the Worker named `prozen-relay` in your Cloudflare account.
-- Runs Durable Object migration `v1` (`new_sqlite_classes = ["ProzenSessionDO"]`), provisioning SQLite storage for each published document session.
-- Binds your private R2 bucket (`prozen-relay-assets`) as `ASSETS_BUCKET`.
-- Prints your Worker URL, e.g. `https://prozen-relay.<your-subdomain>.workers.dev`.
-
-Verify that the Worker is live:
-
-```bash
-curl https://prozen-relay.<your-subdomain>.workers.dev/health
-# Expected output:
-# {"status":"ok","mode":"prozen-relay"}
-```
-
----
-
-## Step 4: Generate and Store Your Host Admin Secret
-
-Your local `prozen publish` / `pull` / `log` / `revoke` commands authenticate against `/admin/*` using a dedicated host-only secret (`PROZEN_HOST_SECRET`, minimum 16 characters). Collaborator logins can **never** call `/admin/*`.
-
-Generate a strong random secret, save it in your password manager (and shell environment as `PROZEN_RELAY_TOKEN`), and upload it to Cloudflare as an encrypted Worker secret:
-
-```bash
-# Generate a 64-character hex secret and print it so you can save it safely
-PROZEN_RELAY_TOKEN="$(openssl rand -hex 32)"
-echo "Save this as PROZEN_RELAY_TOKEN: $PROZEN_RELAY_TOKEN"
-
-# Upload it to the Cloudflare Worker (must be run inside relay/)
-cd relay
-printf '%s' "$PROZEN_RELAY_TOKEN" | bunx wrangler secret put PROZEN_HOST_SECRET
-```
-
-*(Note: `wrangler secret put` encrypts the secret on Cloudflare; you never put `PROZEN_HOST_SECRET` in `wrangler.toml` or Git.)*
-
----
-
-## Step 5: Attach a Custom Domain & Lock Down `*.workers.dev`
-
-Using a subdomain on a domain you already manage in Cloudflare (for example, `prozen.yourdomain.com`) lets you put Cloudflare Zero Trust Access cleanly in front of the relay.
-
-1. In the Cloudflare Dashboard, go to **Compute (Workers) → Workers & Pages → `prozen-relay`**.
-2. Open **Settings → Domains & Routes**.
-3. Click **Add → Custom Domain**, type `prozen.yourdomain.com`, and click **Add domain**.
-   - Cloudflare automatically creates the DNS record and provisions an HTTPS certificate (usually takes 10–30 seconds).
-   - *(Alternatively, you can add `routes = [{ pattern = "prozen.yourdomain.com", custom_domain = true }]` to `relay/wrangler.toml` and re-run `bunx wrangler deploy`.)*
-4. Test the custom domain:
-   ```bash
-   curl https://prozen.yourdomain.com/health
-   ```
-5. **Important once Step 6 (Zero Trust Access) is active:** Back in **Settings → Domains & Routes**, click the `...` menu next to `prozen-relay.<your-subdomain>.workers.dev` and **Disable** the `workers.dev` route (or set `workers_dev = false` in `relay/wrangler.toml`). That ensures all traffic must pass through `prozen.yourdomain.com` and Cloudflare Zero Trust Access!
-
-> **Want to quick-test without a custom domain or Zero Trust first?**
-> You can skip Step 6 temporarily and publish directly to `https://prozen-relay.<your-subdomain>.workers.dev` using capability links (`prozen publish paper.qmd --with-tokens`). Come back to Step 6 before sharing sensitive manuscripts so collaborators authenticate with OAuth / 2FA.
-
----
-
-## Step 6: Put Cloudflare Zero Trust Access in Front (OAuth + 2FA + Email OTP)
-
-Zero Trust Access sits at Cloudflare's edge in front of `prozen.yourdomain.com` so unauthenticated visitors never even reach your Worker. Inside the Worker, Prozen **also** cryptographically verifies the signed RS256 Cloudflare Access JWT on every request (defense-in-depth).
-
-### 6a. One-Time Zero Trust Onboarding
-
-1. In the left sidebar of the Cloudflare Dashboard, click **Zero Trust** (which opens `one.dash.cloudflare.com`).
-2. If it's your first time:
-   - Choose a team name (e.g. `myresearchlab`) → your team domain becomes **`myresearchlab.cloudflareaccess.com`**.
-   - Select the **Zero Trust Free** plan (up to 50 users, $0/month).
-
-### 6b. Configure Login Methods (Identity Providers)
-
-Go to **Settings → Authentication → Login methods**:
-
-- **One-time PIN** is enabled by default — collaborators enter their email address and receive a 6-digit login code. This works for any university or company email with zero extra setup.
-- *(Recommended)* Click **Add new** to also enable **GitHub** and/or **Google** OAuth so collaborators sign in using their existing accounts (automatically inheriting their GitHub/Google 2FA and passkeys). Cloudflare shows step-by-step instructions for creating the OAuth app in GitHub/Google.
-
-### 6c. Create a Service Token for Your Local `prozen` CLI
-
-Because Zero Trust Access puts a login screen in front of `prozen.yourdomain.com`, your terminal CLI (`prozen publish`, `pull`, `log`, `revoke`) needs a machine-to-machine **Service Token** to pass through Access cleanly:
-
-1. In Zero Trust Dashboard, go to **Access → Service Auth → Service Tokens**.
-2. Click **Create Service Token**, name it `prozen-host-cli`, pick a duration (e.g. 1 year), and click **Generate token**.
-3. Copy **both** values immediately (the secret is only shown once!) into your password manager:
-   - **Client ID** → `CF_ACCESS_CLIENT_ID`
-   - **Client Secret** → `CF_ACCESS_CLIENT_SECRET`
-
-### 6d. Create the Self-Hosted Access Application & Policies
-
-1. Go to **Access → Applications → Add an application → Self-hosted**.
-2. **Application Configuration:**
-   - **Application name:** `Prozen Relay`
-   - **Session Duration:** `24 hours` (or `7 days`)
-   - **Public hostname:** Subdomain `prozen`, Domain `yourdomain.com` (leave **Path** blank so Access protects the entire relay, including `/s/*` and `/admin/*`).
-3. **Policies — add TWO policies:**
-   - **Policy 1 (Interactive browser login for you + collaborators):**
-     - **Policy name:** `Collaborators`
-     - **Action:** `Allow`
-     - **Include rule:** Choose **Emails** (list your email and collaborator emails) and/or **Emails ending in** (e.g. `@university.edu`) or **GitHub Organizations**.
-     - *(Tip: Even if you allow a broader domain like `@university.edu` at the Access layer, each published Prozen session still enforces its own exact per-paper `--editors` / `--commenters` / `--viewers` email allowlist inside the Worker!)*
-   - **Policy 2 (Host CLI access via Service Token):**
-     - **Policy name:** `Host CLI Service Auth`
-     - **Action:** **`Service Auth`** *(important: choose **Service Auth**, NOT **Allow**, so CLI requests bypass the interactive login screen!)*
-     - **Include rule:** Choose **Service Token** → select `prozen-host-cli`.
-4. **Authentication / Login Methods:** Ensure **One-time PIN** (and GitHub/Google if configured) are enabled.
-5. Save the application.
-6. Open the newly created **Prozen Relay** application overview and copy its **Application Audience (AUD) Tag** (a long hex string).
-
-### 6e. Wire Zero Trust Verification into `relay/wrangler.toml` & Re-deploy
-
-Open `relay/wrangler.toml` and uncomment/fill in `[vars]` at the bottom:
-
-```toml
-# Optional: disable *.workers.dev once custom domain + Access are live
-workers_dev = false
-
-[vars]
-PROZEN_HOST_EMAIL = "you@yourdomain.com"
-CF_ACCESS_TEAM_DOMAIN = "myresearchlab.cloudflareaccess.com"
-CF_ACCESS_AUD = "paste-your-application-audience-aud-tag-here"
-```
-
-Re-deploy so the Worker picks up those environment variables:
-
-```bash
-cd relay
-bunx wrangler deploy
-```
-
-> **Note:** `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, and `PROZEN_HOST_EMAIL` are non-secret configuration values, while `PROZEN_HOST_SECRET` stays encrypted on Cloudflare via `wrangler secret put`. If you keep this repo public, avoid committing your personal `[vars]` (or deploy from a private fork / keep them in a local uncommitted override).
-
----
-
-## Step 7: Configure Your Local Shell & Run Publish → Collaborate → Pull
-
-Add these to your shell profile (`~/.zshrc` / `~/.bashrc`) or a local `.env` loader (never commit them to a repo!):
-
-```bash
-export PROZEN_RELAY_URL="https://prozen.yourdomain.com"
-export PROZEN_RELAY_TOKEN="<same secret you uploaded as PROZEN_HOST_SECRET>"
-export PROZEN_HOST_EMAIL="you@yourdomain.com"
-
-# Required when Cloudflare Zero Trust Access is enabled:
-export CF_ACCESS_CLIENT_ID="<service-token-client-id>"
-export CF_ACCESS_CLIENT_SECRET="<service-token-client-secret>"
-```
-
-Now test the complete air-gapped workflow on any Quarto document:
-
-```bash
-# 1. Render Pass-1 locally and publish HTML + allowlisted figures + .qmd prose
 prozen publish paper.qmd \
   --editors alice@uni.edu,bob@uni.edu \
   --commenters reviewer@uni.edu \
   --expires 7d
-# -> Prints a shareable URL: https://prozen.yourdomain.com/s/<session-id>
-#    Send that URL to Alice, Bob, and Reviewer!
+```
 
-# 2. Re-render computations/plots locally and refresh Pass-1 HTML on all branches
-#    (preserves all collaborator prose edits, branches, and comments!)
+**Expected:** Prints a clean session URL with **no** `?token=...` query string:
+```text
+  Session URL: https://prozen.yourdomain.com/s/paper-xxxxxxxx
+```
+
+*(Your `--host-email` is automatically granted the `host` role—you don't need to repeat it in `--editors`. To require **both** Zero Trust login and a secret link token, add `--with-tokens --require-token`.)*
+
+#### 5. Test browser authentication & verified identity
+
+1. Open `https://prozen.yourdomain.com/s/paper-xxxxxxxx` in a **Private / Incognito** browser window.
+2. You should be redirected to Cloudflare Access (One-Time PIN / GitHub / Google). Sign in with your `--host-email` or an email from `--editors`.
+3. Open the **History** drawer in Prozen: the top identity badge should display **`Signed in as <Your Name> (<your-email>)`** (locked to your verified Access identity—not an editable "Collaborator" field).
+4. Make a prose edit or add a comment (select text → **Comment**, or open **Comments**). Your verified name/email should appear on the revision, comment, and live branch presence pill.
+5. *(Optional negative test)* Sign in using another private window with an email that passes your Cloudflare Access policy (e.g. another `@university.edu` address) but is **not** in `--editors`/`--commenters`/`--viewers`/`--host-email`. The Worker should block it with `403 Account <email> is not authorized for this Prozen session`.
+
+#### 6. Test the full Publish → Refresh → Log → Pull → Revoke cycle
+
+```bash
+# Re-render local computations/figures and refresh Pass-1 HTML on all branches
+# (preserves all collaborator prose edits, branches, and comments!)
 prozen publish paper.qmd --update --render -m "Updated model figures"
+# (Tip: pass --reuse-html instead of --render if you already rendered paper.html.)
 
-# 3. Inspect remote revision tree, branches, verified authors, and diff stats
+# Update a live session's allowlist later (pass the full desired lists):
+prozen publish paper.qmd --update --editors alice@uni.edu,bob@uni.edu,carol@uni.edu
+
+# Inspect the remote revision tree, branches, verified authors, and diff stats:
 prozen log paper.qmd
 
-# 4. Preview diffs safely before modifying local files
+# Preview diffs safely before modifying any local files:
 prozen pull paper.qmd --dry-run
 
-# 5. Pull verified prose-only edits with 3-way merge into a fresh jj change
+# Pull verified prose-only edits with 3-way merge into a fresh jj change:
 prozen pull paper.qmd --jj
 
-#    Or pull a specific branch or historical revision:
+# Or pull a specific branch or historical revision:
 prozen pull paper.qmd --branch alt-draft --dry-run
 prozen pull paper.qmd --rev rev_a1b2c3d4 --dry-run
 
-# 6. Revoke the session immediately when collaboration is done (all links return 410 Gone)
+# Revoke the session immediately when collaboration is finished (all links return 410 Gone):
 prozen revoke paper.qmd
 ```
 
 ---
 
-## Optional: Connecting a Git Repo Instead of CLI Deploys
+## Managing Saved Config & Upgrading Your Relay
 
-If you prefer Cloudflare's Git-integrated **Workers Builds** (auto-deploying on `git push`):
+### Inspecting or Changing `~/.config/prozen/relay.json`
 
-1. Fork or push this repo to your GitHub/GitLab account.
-2. In Cloudflare Dashboard → **Compute (Workers) → Workers & Pages → Create → Workers → Import a repository** and select your repo.
-3. Configure the build settings:
-   - **Project name:** `prozen-relay`
-   - **Build command:** `bun install && bun run build:client`
-   - **Deploy command:** `npx wrangler deploy`
-   - **Root directory (path):** `relay` *(or leave root directory blank and set Deploy command to `npx wrangler deploy -c relay/wrangler.toml`)*
-4. In **Settings → Variables and Secrets**, add:
-   - Secret: `PROZEN_HOST_SECRET`
-   - Plaintext vars: `PROZEN_HOST_EMAIL`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`
-5. Ensure the R2 bucket `prozen-relay-assets` exists (Step 2).
+`prozen` resolves relay settings in this order: **explicit CLI flags > environment variables (`PROZEN_RELAY_URL`, `PROZEN_RELAY_TOKEN`, `PROZEN_HOST_EMAIL`, `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`) > `~/.config/prozen/relay.json`**.
+
+```bash
+# View your saved profile (host secret is masked)
+prozen relay config
+
+# Update saved URL, host email, or custom headers
+prozen relay config --host-email new@yourdomain.com
+prozen relay config --cf-client-id <new-id> --cf-client-secret <new-secret>
+
+# Clear the saved profile
+prozen relay config --clear
+```
+
+### Upgrading the Worker After Updating `prozen`
+
+When you install a newer `prozen` binary, re-deploy your Worker with:
+
+```bash
+prozen relay deploy cloudflare --skip-bucket --skip-secret
+```
+
+Because your custom domain, `--no-workers-dev`, Zero Trust `[vars]`, and Service Token headers are persisted in `~/.config/prozen/relay.json`, they are automatically preserved. Existing published sessions stay intact in SQLite Durable Objects and R2 (no need to re-publish), and Prozen's content-hashed asset URLs (`?v=<hash>`) bust browser caches automatically.
+
+---
+
+## Alternative Hosting & Deployment Options
+
+### Option A: Self-Hosted Binary (`prozen relay serve`) — Zero Cloudflare Lock-In
+
+Run the relay directly on any Linux VPS, university server, Fly.io, or Railway using persistent SQLite on disk plus either local disk assets or **any S3-compatible bucket** (AWS S3, Backblaze B2, Tigris, DigitalOcean Spaces, MinIO, Cloudflare R2):
+
+```bash
+# Local disk storage + generic OIDC RS256 JWKS auth (Auth0, Keycloak, Authentik, Okta)
+prozen relay serve \
+  --port 8787 \
+  --data-dir /var/lib/prozen-relay \
+  --token "<strong-random-host-secret>" \
+  --host-email you@yourdomain.com \
+  --oidc-issuer https://auth.yourdomain.com \
+  --oidc-jwks-uri https://auth.yourdomain.com/.well-known/jwks.json \
+  --oidc-aud prozen-relay
+
+# Add any S3-compatible bucket instead of local disk for Pass-1 assets:
+#   --s3-endpoint https://s3.us-west-004.backblazeb2.com \
+#   --s3-bucket prozen-relay-assets \
+#   --s3-region us-west-004 \
+#   --s3-access-key <key-id> \
+#   --s3-secret-key <secret-key>
+
+# Or behind a locked-down reverse proxy (Authelia, OAuth2-Proxy, Tailscale):
+#   --trusted-email-header Remote-Email --trusted-name-header Remote-Name
+```
+
+Point your local `prozen` CLI at your self-hosted relay:
+
+```bash
+prozen relay config \
+  --url https://prozen.yourdomain.com \
+  --token "<same PROZEN_HOST_SECRET>" \
+  --host-email you@yourdomain.com \
+  --provider self-hosted
+prozen relay status
+```
+
+### Option B: Self-Hosted Docker + Caddy Bundle
+
+Generate a ready-to-run `Dockerfile`, `docker-compose.yml`, `Caddyfile` (automatic HTTPS), and `.env.example`:
+
+```bash
+prozen relay export docker \
+  --out-dir ./prozen-relay-docker \
+  --domain prozen.yourdomain.com
+```
+
+Follow the generated `./prozen-relay-docker/README.md` to copy your Linux `prozen` binary, fill `.env`, and run `docker compose up -d --build`.
+
+### Option C: Ejected Cloudflare Bundle or Git-Connected Workers Builds
+
+- **Inspect or customize `wrangler.toml` before deploying:**
+  ```bash
+  prozen relay export cloudflare \
+    --out-dir ./my-relay \
+    --domain prozen.yourdomain.com \
+    --no-workers-dev \
+    --host-email you@yourdomain.com \
+    --cf-team-domain myresearchlab.cloudflareaccess.com \
+    --cf-aud <your-application-aud-tag>
+  cd ./my-relay && bunx wrangler deploy
+  ```
+- **Deploy directly from a checkout of this repository:**
+  ```bash
+  bun install && bun run build:client
+  cd relay && bunx wrangler deploy
+  ```
+- **Cloudflare Workers Builds (auto-deploy on `git push`):**
+  1. In Cloudflare Dashboard → **Compute (Workers) → Workers & Pages → Create → Workers → Import a repository**.
+  2. Set **Build command:** `bun install && bun run build:client` and **Deploy command:** `npx wrangler deploy -c relay/wrangler.toml`.
+  3. Under **Settings → Variables and Secrets**, add secret `PROZEN_HOST_SECRET` and plaintext vars `PROZEN_HOST_EMAIL`, `CF_ACCESS_TEAM_DOMAIN`, and `CF_ACCESS_AUD`.
+  4. Ensure R2 is activated (Step 2) and bucket `prozen-relay-assets` exists.
 
 ---
 
@@ -311,9 +387,12 @@ If you prefer Cloudflare's Git-integrated **Workers Builds** (auto-deploying on 
 
 | Symptom | Cause & Fix |
 | --- | --- |
-| `Could not resolve "../../client/dist/worker-assets.ts"` during `wrangler deploy` | Run `bun run build:client` from the repo root first so `client/dist/worker-assets.ts` is generated. |
-| `prozen publish` gets redirected to a Cloudflare Access HTML login page (`302` or `403`) | Check that your Access application has a **`Service Auth`** policy (not `Allow`) including your `prozen-host-cli` Service Token, and that `CF_ACCESS_CLIENT_ID` & `CF_ACCESS_CLIENT_SECRET` are exported in your shell. |
-| `401 Missing Cloudflare Access JWT` when opening `/s/<id>` in browser | You either accessed the unprotected `*.workers.dev` URL instead of `https://prozen.yourdomain.com`, or your Access application hostname doesn't match the URL you opened. Disable `*.workers.dev` and open the custom domain. |
-| `403 Email ... is not authorized for this session` after passing Zero Trust login | Zero Trust let the user authenticate, but their email wasn't passed to `prozen publish --editors` / `--commenters` / `--viewers`. Re-run `prozen publish paper.qmd --update --editors ...` to update the session's allowlist. |
-| `R2 bucket "prozen-relay-assets" not found` during `wrangler deploy` | Activate R2 in the Cloudflare Dashboard (Step 2) and run `bunx wrangler r2 bucket create prozen-relay-assets`. |
-| Changes to `[vars]` in `relay/wrangler.toml` didn't take effect | Re-run `cd relay && bunx wrangler deploy` after editing `wrangler.toml`. |
+| Opening `https://prozen.yourdomain.com/` returns `404 {"error":"Not found"}` | Expected—the relay has no index page at `/`. Health lives at `/health` and published documents live at `/s/<session-id>` (printed by `prozen publish`). |
+| `prozen relay status` or `prozen publish` fails with `302` or unexpected HTML | Check that Policy 2 in Cloudflare Zero Trust Access uses Action **`Service Auth`** (not `Allow`) and includes your `prozen-host-cli` Service Token, and run `prozen relay config` to verify `CF-Access-Client-Id, CF-Access-Client-Secret` are saved. |
+| `401 Cloudflare Access login required` when opening `/s/<id>` in a browser | You opened the unprotected `*.workers.dev` URL or a hostname not matched by your Access application. Re-run Step 5 with `--domain prozen.yourdomain.com --no-workers-dev` and open `https://prozen.yourdomain.com/s/<id>`. |
+| `401 Cloudflare Access JWT audience mismatch` or `Unexpected JWT issuer` | Double-check `--cf-aud` (must be the Application's **AUD Tag**, not the Service Token Client ID) and `--cf-team-domain` (`<team>.cloudflareaccess.com`), then re-run Step 5. |
+| `403 Account <email> is not authorized for this Prozen session` after Zero Trust login | The user authenticated via Cloudflare Access, but their email isn't in `--editors` / `--commenters` / `--viewers` or `--host-email`. Run `prozen publish paper.qmd --update --editors ...` with the full allowlist. |
+| `prozen pull` / `log` / `revoke` still hits an old `*.workers.dev` URL after switching to a custom domain | `~/.config/prozen/published.json` stored the previous URL for that file. Re-publish with `prozen publish paper.qmd --update --editors ...` to update it, or revoke the old session via `prozen revoke --relay https://prozen-relay.<subdomain>.workers.dev paper.qmd` and publish fresh. |
+| `No loader is configured for ".html" files: paper.html` | You ran `wrangler deploy paper.html`. `wrangler` deploys the relay Worker, not Quarto output—use `prozen relay deploy cloudflare` once, then `prozen publish paper.qmd`. |
+| `Failed to create R2 bucket "prozen-relay-assets"` | Activate R2 once in Cloudflare Dashboard (**Storage & Databases → R2 Object Storage**, Step 2), then re-run `prozen relay deploy cloudflare`. |
+| `prozen relay deploy cloudflare` didn't preserve earlier domain/Access flags | Rebuild your local binary (`bun run install:bin` if developing from source) so it includes saved `deployConfig` support, then re-run Step 5 once. |
