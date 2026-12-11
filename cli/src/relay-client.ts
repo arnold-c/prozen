@@ -341,6 +341,23 @@ export function removePublishedSession(sessionIdOrDocPath: string, configDir?: s
   return removed;
 }
 
+export function removePublishedSessionsByRelayUrl(relayUrl: string, configDir?: string): number {
+  const target = normalizeRelayUrl(relayUrl);
+  if (!target) return 0;
+  const reg = readPublishedRegistry(configDir);
+  let removedCount = 0;
+  for (const [k, rec] of Object.entries(reg.sessions)) {
+    if (normalizeRelayUrl(rec.relayUrl) === target) {
+      delete reg.sessions[k];
+      removedCount++;
+    }
+  }
+  if (removedCount > 0) {
+    writePublishedRegistry(reg, configDir);
+  }
+  return removedCount;
+}
+
 export function findPublishedSession(
   sessionIdOrDocPath: string,
   configDir?: string,

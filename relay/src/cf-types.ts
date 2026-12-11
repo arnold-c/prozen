@@ -51,6 +51,12 @@ export interface CfR2ObjectBody {
   httpMetadata?: { contentType?: string };
 }
 
+export interface CfR2ObjectsList {
+  objects: Array<{ key: string }>;
+  truncated: boolean;
+  cursor?: string;
+}
+
 export interface CfR2Bucket {
   head(key: string): Promise<{ key: string } | null>;
   get(key: string): Promise<CfR2ObjectBody | null>;
@@ -59,7 +65,8 @@ export interface CfR2Bucket {
     value: ArrayBuffer | Uint8Array | ReadableStream<Uint8Array> | string,
     options?: { httpMetadata?: { contentType?: string } },
   ): Promise<unknown>;
-  delete(key: string): Promise<void>;
+  delete(key: string | string[]): Promise<void>;
+  list?(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<CfR2ObjectsList>;
 }
 
 export interface CfWebSocketPair {

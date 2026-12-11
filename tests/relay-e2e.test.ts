@@ -782,7 +782,9 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
         };
       },
       async delete(key) {
-        stored.delete(key);
+        for (const k of Array.isArray(key) ? key : [key]) {
+          stored.delete(k);
+        }
       },
     };
 

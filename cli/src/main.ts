@@ -36,6 +36,7 @@ import {
 } from "./relay-config.ts";
 import {
   deployCloudflareRelay,
+  destroyCloudflareRelay,
   exportDockerRelay,
   materializeCloudflareDeployDir,
 } from "./relay-deploy.ts";
@@ -69,7 +70,7 @@ Usage:
   prozen pull <document.qmd|sessionId> [pull options]
   prozen log <document.qmd|sessionId> [log options]
   prozen revoke <document.qmd|sessionId> [revoke options]
-  prozen relay <config|status|serve|deploy|export> [relay options]
+  prozen relay <config|status|serve|deploy|destroy|export> [relay options]
 
 Preview Options:
   -p, --port <port>          Port to bind on (default: ${DEFAULT_PORT}, falling back to a free port if busy)
@@ -107,11 +108,13 @@ Remote Collaboration Commands (air-gapped Publish -> Collaborate -> Pull):
                                   [--oidc-issuer <url> --oidc-jwks-uri <url> --oidc-aud <aud>]
                                   [--cf-team-domain <domain> --cf-aud <aud>]
                                   [--trusted-email-header <Header-Name>]
-              prozen relay deploy [cloudflare] [--name <prozen-relay>] [--bucket <prozen-relay-assets>]
-                                  [--domain <prozen.yourdomain.com>] [--no-workers-dev]
-                                  [--cf-team-domain <domain> --cf-aud <aud>] [--host-email <email>]
-                                  [--cli <wrangler|cf>] [--out-dir <dir>]
-              prozen relay export <cloudflare|docker> --out-dir <dir> [provider options]
+              prozen relay deploy  [cloudflare] [--name <prozen-relay>] [--bucket <prozen-relay-assets>]
+                                   [--domain <prozen.yourdomain.com>] [--no-workers-dev]
+                                   [--cf-team-domain <domain> --cf-aud <aud>] [--host-email <email>]
+                                   [--cli <wrangler|cf>] [--out-dir <dir>]
+              prozen relay destroy [cloudflare] [--yes] [--name <prozen-relay>] [--bucket <prozen-relay-assets>]
+                                   [--keep-bucket] [--keep-config] [--cli <wrangler|cf>]
+              prozen relay export  <cloudflare|docker> --out-dir <dir> [provider options]
 `);
 }
 
@@ -998,7 +1001,133 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
     );
   }
 
-  throw new Error(`Unknown relay subcommand: "${action}" (expected: config, status, serve, deploy, export)`);
+  if (action === "destroy") {
+    let provider: string | undefined;
+    let workerName: string | undefined;
+    let bucketName: string | undefined;
+    let yes = false;
+    let keepBucket = false;
+    let keepConfig = false;
+    let relayUrl: string | undefined;
+    let hostToken: string | undefined;
+    const headers: Record<string, string> = {};
+    let cfClientId: string | undefined;
+    let cfClientSecret: string | undefined;
+    let cliCmd: string[] | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!;
+      const nextVal = (flag: string) => {
+        const v = rest[++i];
+        if (!v) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (arg === "--provider") provider = nextVal(arg);
+      else if (arg === "--name" || arg === "--worker-name") workerName = nextVal(arg);
+      else if (arg === "--bucket") bucketName = nextVal(arg);
+      else if (arg === "--yes" || arg === "-y") yes = true;
+      else if (arg === "--keep-bucket") keepBucket = true;
+      else if (arg === "--keep-config") keepConfig = true;
+      else if (arg === "--relay" || arg === "--url") relayUrl = nextVal(arg);
+      else if (arg === "--token") hostToken = nextVal(arg);
+      else if (arg === "-H" || arg === "--header") {
+        const [k, v] = parseHeaderSpec(nextVal(arg));
+        headers[k] = v;
+      } else if (arg === "--cf-client-id") cfClientId = nextVal(arg);
+      else if (arg === "--cf-client-secret") cfClientSecret = nextVal(arg);
+      else if (arg === "--cli") cliCmd = nextVal(arg).split(/\s+/).filter(Boolean);
+      else if (arg === "-h" || arg === "--help") {
+        printHelp();
+        return;
+      } else if (!arg.startsWith("-") && !provider) {
+        provider = arg;
+      } else {
+        throw new Error(`Unknown option for "relay destroy": ${arg}`);
+      }
+    }
+
+    const chosen = (provider || "cloudflare").toLowerCase();
+    if (chosen !== "cloudflare") {
+      throw new Error(
+        `Unsupported destroy provider "${chosen}". Supported: cloudflare (for self-hosted relays, stop 'prozen relay serve' with Ctrl+C or run 'docker compose down').`,
+      );
+    }
+
+    const res = await destroyCloudflareRelay({
+      workerName,
+      bucketName,
+      yes,
+      keepBucket,
+      keepConfig,
+      relay: {
+        relayUrl,
+        hostToken,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        cfAccessClientId: cfClientId,
+        cfAccessClientSecret: cfClientSecret,
+      },
+      cliCmd,
+      onLog: (line) => console.error(`[prozen-relay] ${line}`),
+    });
+
+    if (res.dryRun) {
+      console.log("[prozen-relay] Dry run — no Cloudflare resources were deleted. Planned teardown:");
+      console.log(`  • Delete Worker + SQLite Durable Objects: ${res.workerName}`);
+      if (!keepBucket) {
+        console.log(`  • Purge objects & delete private R2 bucket: ${res.bucketName}`);
+      } else {
+        console.log(`  • Keep R2 bucket: ${res.bucketName} (--keep-bucket)`);
+      }
+      if (!keepConfig) {
+        console.log(`  • Clear local relay profile (${getRelayConfigPath()}) and matching published.json entries`);
+      } else {
+        console.log(`  • Keep local relay config (--keep-config)`);
+      }
+      console.log("\nRe-run with --yes to confirm and execute teardown:");
+      const extraFlags = [
+        workerName ? `--name ${workerName}` : "",
+        bucketName ? `--bucket ${bucketName}` : "",
+        keepBucket ? "--keep-bucket" : "",
+        keepConfig ? "--keep-config" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      console.log(`  prozen relay destroy cloudflare --yes${extraFlags ? ` ${extraFlags}` : ""}`);
+      return;
+    }
+
+    console.log(
+      `[prozen-relay] Worker "${res.workerName}": ${res.workerAlreadyMissing ? "already absent" : "deleted (stopped serving)"}`,
+    );
+    if (!keepBucket) {
+      if (res.purgedObjects > 0) {
+        console.log(`  Purged R2 objects: ${res.purgedObjects}`);
+      }
+      if (res.bucketDeleted) {
+        console.log(
+          `  R2 bucket "${res.bucketName}": ${res.bucketAlreadyMissing ? "already absent" : "deleted"}`,
+        );
+      } else if (res.bucketWarning) {
+        console.warn(`  WARNING: ${res.bucketWarning}`);
+      }
+    }
+    if (!keepConfig) {
+      console.log(
+        `  Local config: ${res.configCleared ? `cleared ${getRelayConfigPath()}` : "no saved relay.json found"}` +
+          (res.removedPublishedSessions > 0
+            ? ` (removed ${res.removedPublishedSessions} published session record(s))`
+            : ""),
+      );
+    }
+    console.log(
+      "\nNote: If you created a Cloudflare Zero Trust Access Application or Service Token in the Dashboard, delete those separately under Zero Trust -> Access controls.",
+    );
+    return;
+  }
+
+  throw new Error(
+    `Unknown relay subcommand: "${action}" (expected: config, status, serve, deploy, destroy, export)`,
+  );
 }
 
 async function main(): Promise<void> {

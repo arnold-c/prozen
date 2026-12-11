@@ -46,6 +46,46 @@ export default {
       return Response.json({ status: "ok", mode: "prozen-relay" });
     }
 
+    // Host-admin R2 bucket purge (`DELETE /admin/assets`) used by `prozen relay destroy cloudflare`
+    if (pathname === "/admin/assets") {
+      const admin = verifyHostAdminRequest(req, {
+        hostSecret: env.PROZEN_HOST_SECRET,
+        hostEmail: env.PROZEN_HOST_EMAIL,
+      });
+      if (!admin.ok) {
+        return Response.json({ error: admin.error }, { status: admin.status });
+      }
+      if (req.method !== "DELETE") {
+        return Response.json({ error: "Method not allowed" }, { status: 405 });
+      }
+      if (!env.ASSETS_BUCKET.list) {
+        return Response.json({ error: "R2 bucket listing unavailable" }, { status: 501 });
+      }
+      const prefix = url.searchParams.get("prefix") ?? undefined;
+      let cursor: string | undefined;
+      let deleted = 0;
+      let truncated = false;
+      for (let page = 0; page < 50; page++) {
+        const listed = await env.ASSETS_BUCKET.list({
+          prefix,
+          cursor,
+          limit: 1000,
+        });
+        const keys = listed.objects.map((o) => o.key);
+        if (keys.length > 0) {
+          await env.ASSETS_BUCKET.delete(keys);
+          deleted += keys.length;
+        }
+        truncated = Boolean(listed.truncated);
+        if (!truncated || !listed.cursor) {
+          truncated = false;
+          break;
+        }
+        cursor = listed.cursor;
+      }
+      return Response.json({ ok: true, deleted, truncated });
+    }
+
     // Content-addressed asset upload/check for Host CLI (`HEAD`/`PUT /admin/assets/:sha256`)
     const assetMatch = pathname.match(/^\/admin\/assets\/([a-f0-9]{64})$/i);
     if (assetMatch) {

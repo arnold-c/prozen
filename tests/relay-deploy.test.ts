@@ -3,9 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { readRelayConfig } from "../cli/src/relay-config.ts";
+import { readRelayConfig, saveRelayConfig } from "../cli/src/relay-config.ts";
+import { readPublishedRegistry, savePublishedSession } from "../cli/src/relay-client.ts";
 import {
   deployCloudflareRelay,
+  destroyCloudflareRelay,
   exportDockerRelay,
   extractDeployedUrlFromOutput,
   materializeCloudflareDeployDir,
@@ -74,6 +76,51 @@ describe("Slice 3: Standalone binary relay deploy & export (Cloudflare + Docker)
     const healthRes = await workerMod.default.fetch(new Request("https://prozen.lab.org/health"), {});
     expect(healthRes.status).toBe(200);
     expect(await healthRes.json()).toEqual({ status: "ok", mode: "prozen-relay" });
+
+    // Verify DELETE /admin/assets requires host secret and paginates R2 object deletion
+    const r2Keys = new Set(["blob/aaa", "blob/bbb", "blob/ccc"]);
+    const deletedBatches: Array<string | string[]> = [];
+    const mockEnv = {
+      PROZEN_HOST_SECRET: "super-secret-host-token-123456",
+      ASSETS_BUCKET: {
+        list: async (opts?: { cursor?: string }) => {
+          if (!opts?.cursor) {
+            return {
+              objects: [{ key: "blob/aaa" }, { key: "blob/bbb" }],
+              truncated: true,
+              cursor: "page-2",
+            };
+          }
+          return {
+            objects: [{ key: "blob/ccc" }],
+            truncated: false,
+          };
+        },
+        delete: async (keys: string | string[]) => {
+          deletedBatches.push(keys);
+          for (const k of Array.isArray(keys) ? keys : [keys]) r2Keys.delete(k);
+        },
+      },
+    };
+
+    const unauthPurge = await workerMod.default.fetch(
+      new Request("https://prozen.lab.org/admin/assets", { method: "DELETE" }),
+      mockEnv,
+    );
+    expect(unauthPurge.status).toBe(403);
+    expect(r2Keys.size).toBe(3);
+
+    const authPurge = await workerMod.default.fetch(
+      new Request("https://prozen.lab.org/admin/assets", {
+        method: "DELETE",
+        headers: { Authorization: "Bearer super-secret-host-token-123456" },
+      }),
+      mockEnv,
+    );
+    expect(authPurge.status).toBe(200);
+    expect(await authPurge.json()).toEqual({ ok: true, deleted: 3, truncated: false });
+    expect(r2Keys.size).toBe(0);
+    expect(deletedBatches).toEqual([["blob/aaa", "blob/bbb"], ["blob/ccc"]]);
   });
 
   test("deployCloudflareRelay orchestrates R2 create, deploy, secret put, and saves relay.json (reusing token on re-deploy)", () => {
@@ -191,5 +238,162 @@ describe("Slice 3: Standalone binary relay deploy & export (Cloudflare + Docker)
     expect(envEx).toContain("PROZEN_S3_ENDPOINT");
     expect(envEx).toContain("PROZEN_OIDC_ISSUER");
     expect(envEx).toContain("PROZEN_TRUSTED_EMAIL_HEADER");
+  });
+
+  test("destroyCloudflareRelay supports dry-run, R2 purge + Worker/bucket deletion + local cleanup, and non-empty bucket fallback", async () => {
+    const cfgDir = makeTempDir("prozen-destroy-cfg-");
+    const docDir = makeTempDir("prozen-destroy-doc-");
+
+    saveRelayConfig(
+      {
+        relayUrl: "https://prozen.lab.org",
+        hostToken: "super-secret-host-token-123456",
+        hostEmail: "owner@lab.org",
+        provider: "cloudflare",
+        headers: {
+          "CF-Access-Client-Id": "cf-id",
+          "CF-Access-Client-Secret": "cf-secret",
+        },
+        deployConfig: {
+          workerName: "lab-prozen",
+          bucketName: "lab-prozen-assets",
+          customDomain: "prozen.lab.org",
+          workersDev: false,
+        },
+      },
+      cfgDir,
+    );
+
+    savePublishedSession(
+      {
+        sessionId: "paper-1111",
+        relayUrl: "https://prozen.lab.org",
+        rootFile: join(docDir, "paper1.qmd"),
+        docDir,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+      cfgDir,
+    );
+    savePublishedSession(
+      {
+        sessionId: "paper-other",
+        relayUrl: "https://other-relay.example.com",
+        rootFile: join(docDir, "paper2.qmd"),
+        docDir,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+      cfgDir,
+    );
+
+    const calls: string[][] = [];
+    const fetchCalls: Array<{ url: string; method?: string; headers: Record<string, string> }> = [];
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      fetchCalls.push({ url: String(input), method: init?.method, headers: hdrs });
+      return Response.json({ ok: true, deleted: 7, truncated: false });
+    }) as unknown as typeof fetch;
+
+    const mockRunner = (cmd: string[]) => {
+      calls.push(cmd);
+      return { exitCode: 0, stdout: "Deleted", stderr: "" };
+    };
+
+    // 1. Dry-run without `yes: true` does not call fetch, wrangler, or delete config
+    const dryRes = await destroyCloudflareRelay({
+      cliCmd: ["wrangler"],
+      configDir: cfgDir,
+      runCmd: mockRunner,
+      fetchFn: mockFetch,
+    });
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.workerName).toBe("lab-prozen");
+    expect(dryRes.bucketName).toBe("lab-prozen-assets");
+    expect(calls.length).toBe(0);
+    expect(fetchCalls.length).toBe(0);
+    expect(readRelayConfig(cfgDir)).not.toBeNull();
+
+    // 2. Confirmed teardown purges R2 via DELETE /admin/assets, deletes Worker & R2 bucket, clears config + matching sessions
+    const res = await destroyCloudflareRelay({
+      yes: true,
+      cliCmd: ["wrangler"],
+      configDir: cfgDir,
+      runCmd: mockRunner,
+      fetchFn: mockFetch,
+    });
+    expect(res.dryRun).toBe(false);
+    expect(res.purgedObjects).toBe(7);
+    expect(res.workerDeleted).toBe(true);
+    expect(res.bucketDeleted).toBe(true);
+    expect(res.configCleared).toBe(true);
+    expect(res.removedPublishedSessions).toBe(1);
+
+    expect(fetchCalls.length).toBe(1);
+    expect(fetchCalls[0]!.url).toBe("https://prozen.lab.org/admin/assets");
+    expect(fetchCalls[0]!.method).toBe("DELETE");
+    expect(fetchCalls[0]!.headers["Authorization"]).toBe("Bearer super-secret-host-token-123456");
+    expect(fetchCalls[0]!.headers["CF-Access-Client-Id"]).toBe("cf-id");
+    expect(fetchCalls[0]!.headers["CF-Access-Client-Secret"]).toBe("cf-secret");
+
+    expect(calls).toEqual([
+      ["wrangler", "delete", "--name", "lab-prozen", "--force"],
+      ["wrangler", "r2", "bucket", "delete", "lab-prozen-assets"],
+    ]);
+    expect(readRelayConfig(cfgDir)).toBeNull();
+    // Unrelated relay's published session is preserved
+    const remaining = Object.values(readPublishedRegistry(cfgDir).sessions);
+    expect(remaining.map((s) => s.sessionId)).toEqual(["paper-other"]);
+
+    // 3. Fallback when older Worker lacks /admin/assets and R2 bucket is non-empty
+    const calls2: string[][] = [];
+    const fallbackRes = await destroyCloudflareRelay({
+      yes: true,
+      workerName: "old-worker",
+      bucketName: "old-bucket",
+      relay: { relayUrl: "https://old.workers.dev", hostToken: "super-secret-host-token-123456" },
+      cliCmd: ["wrangler"],
+      configDir: cfgDir,
+      fetchFn: (async () => new Response("Not found", { status: 404 })) as unknown as typeof fetch,
+      runCmd: (cmd) => {
+        calls2.push(cmd);
+        if (cmd.includes("bucket")) {
+          return { exitCode: 1, stdout: "", stderr: "Error: The bucket you tried to delete is not empty (10008)" };
+        }
+        return { exitCode: 0, stdout: "Deleted", stderr: "" };
+      },
+    });
+    expect(fallbackRes.workerDeleted).toBe(true);
+    expect(fallbackRes.bucketDeleted).toBe(false);
+    expect(fallbackRes.bucketWarning).toContain("Empty bucket");
+    expect(calls2).toEqual([
+      ["wrangler", "delete", "--name", "old-worker", "--force"],
+      ["wrangler", "r2", "bucket", "delete", "old-bucket"],
+    ]);
+
+    // 4. --keep-bucket skips purge and bucket delete
+    const calls3: string[][] = [];
+    let fetchCalled3 = false;
+    const keepRes = await destroyCloudflareRelay({
+      yes: true,
+      keepBucket: true,
+      workerName: "lab-prozen",
+      bucketName: "lab-prozen-assets",
+      relay: { relayUrl: "https://prozen.lab.org", hostToken: "super-secret-host-token-123456" },
+      cliCmd: ["wrangler"],
+      configDir: cfgDir,
+      fetchFn: (async () => {
+        fetchCalled3 = true;
+        return Response.json({ ok: true, deleted: 0 });
+      }) as unknown as typeof fetch,
+      runCmd: (cmd) => {
+        calls3.push(cmd);
+        return { exitCode: 0, stdout: "Deleted", stderr: "" };
+      },
+    });
+    expect(fetchCalled3).toBe(false);
+    expect(keepRes.workerDeleted).toBe(true);
+    expect(keepRes.bucketDeleted).toBe(false);
+    expect(calls3).toEqual([["wrangler", "delete", "--name", "lab-prozen", "--force"]]);
   });
 });

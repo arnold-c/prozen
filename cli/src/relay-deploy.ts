@@ -2,7 +2,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { EMBEDDED_WORKER_SOURCE, getBundledAssets, getEmbeddedKatexFontNames } from "./assets.ts";
-import { generateRelayToken, readRelayConfig, saveRelayConfig } from "./relay-config.ts";
+import {
+  clearRelayConfig,
+  generateRelayToken,
+  readRelayConfig,
+  resolveEffectiveRelayConnection,
+  saveRelayConfig,
+  type RelayOverrideInput,
+} from "./relay-config.ts";
+import { removePublishedSessionsByRelayUrl } from "./relay-client.ts";
 import type { BundledAssets } from "./server.ts";
 
 /**
@@ -69,6 +77,42 @@ export interface CloudflareDeployResult {
   hostToken: string;
   generatedNewToken: boolean;
   outDir?: string;
+}
+
+export interface CloudflareDestroyOptions {
+  workerName?: string;
+  bucketName?: string;
+  /** Must be true to execute destructive actions; when false, returns a dry-run plan. */
+  yes?: boolean;
+  /** Delete the Worker (stop serving) without emptying or deleting the R2 bucket. */
+  keepBucket?: boolean;
+  /** Keep local `~/.config/prozen/relay.json` and `published.json` entries intact. */
+  keepConfig?: boolean;
+  /** Optional connection overrides used when purging R2 objects via `DELETE /admin/assets`. */
+  relay?: RelayOverrideInput;
+  /** CLI command prefix override, e.g. `["wrangler"]`, `["cf"]`, `["bunx", "wrangler"]`. */
+  cliCmd?: string[];
+  configDir?: string;
+  onLog?: (line: string) => void;
+  /** Injectable command runner (for deterministic unit tests). */
+  runCmd?: CommandRunner;
+  /** Injectable fetch implementation (for deterministic unit tests). */
+  fetchFn?: typeof fetch;
+}
+
+export interface CloudflareDestroyResult {
+  dryRun: boolean;
+  workerName: string;
+  bucketName: string;
+  relayUrl: string;
+  purgedObjects: number;
+  workerDeleted: boolean;
+  workerAlreadyMissing?: boolean;
+  bucketDeleted: boolean;
+  bucketAlreadyMissing?: boolean;
+  bucketWarning?: string;
+  configCleared: boolean;
+  removedPublishedSessions: number;
 }
 
 export interface DockerExportOptions {
@@ -401,6 +445,166 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
       }
     }
   }
+}
+
+/**
+ * Tear down a Cloudflare Prozen Relay deployed via `prozen relay deploy cloudflare`:
+ *   1. Empties the private R2 bucket through the Worker's host-admin `DELETE /admin/assets`
+ *      endpoint (unless `--keep-bucket`), so no R2 S3 API keys are needed.
+ *   2. Deletes the Worker (immediately stopping all routes & Durable Object SQLite state).
+ *   3. Deletes the R2 bucket via `wrangler r2 bucket delete` (unless `--keep-bucket`).
+ *   4. Clears `~/.config/prozen/relay.json` and removes matching entries from `published.json`
+ *      (unless `--keep-config`).
+ *
+ * Requires `yes: true` (`--yes` / `-y`); otherwise returns a safe dry-run plan.
+ */
+export async function destroyCloudflareRelay(
+  options: CloudflareDestroyOptions = {},
+): Promise<CloudflareDestroyResult> {
+  const existingProfile = readRelayConfig(options.configDir);
+  const resolved = resolveEffectiveRelayConnection(options.relay, options.configDir);
+  const prevDeploy = existingProfile?.deployConfig;
+
+  const workerName = options.workerName?.trim() || prevDeploy?.workerName || "prozen-relay";
+  const bucketName = options.bucketName?.trim() || prevDeploy?.bucketName || "prozen-relay-assets";
+  const relayUrl = resolved.relayUrl;
+
+  if (!options.yes) {
+    return {
+      dryRun: true,
+      workerName,
+      bucketName,
+      relayUrl,
+      purgedObjects: 0,
+      workerDeleted: false,
+      bucketDeleted: false,
+      configCleared: false,
+      removedPublishedSessions: 0,
+    };
+  }
+
+  const cliCmd = options.cliCmd ?? detectCloudflareCli();
+  const run = options.runCmd ?? defaultRunCommand;
+  const doFetch = options.fetchFn ?? fetch;
+
+  let purgedObjects = 0;
+
+  // 1. Empty private R2 bucket via the Worker's host-only DELETE /admin/assets endpoint
+  if (!options.keepBucket && relayUrl && resolved.hostToken) {
+    options.onLog?.(`Purging R2 objects via ${relayUrl}/admin/assets...`);
+    try {
+      for (let page = 0; page < 20; page++) {
+        const res = await doFetch(`${relayUrl}/admin/assets`, {
+          method: "DELETE",
+          headers: {
+            ...resolved.headers,
+            Authorization: `Bearer ${resolved.hostToken}`,
+          },
+          redirect: "manual",
+        });
+        if (!res.ok) {
+          options.onLog?.(
+            `Skipped remote R2 purge (HTTP ${res.status}; Worker may be older or unreachable).`,
+          );
+          break;
+        }
+        const json = (await res.json().catch(() => null)) as
+          | { ok?: boolean; deleted?: number; truncated?: boolean }
+          | null;
+        if (!json || typeof json.deleted !== "number") break;
+        purgedObjects += json.deleted;
+        if (!json.truncated) break;
+      }
+      if (purgedObjects > 0) {
+        options.onLog?.(`Purged ${purgedObjects} object(s) from R2 bucket "${bucketName}".`);
+      }
+    } catch (err) {
+      options.onLog?.(
+        `Skipped remote R2 purge (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  }
+
+  // Run wrangler in an isolated empty temp directory so stray local configs cannot interfere
+  const workDir = mkdtempSync(join(tmpdir(), "prozen-cf-destroy-"));
+  let workerDeleted = false;
+  let workerAlreadyMissing = false;
+  let bucketDeleted = false;
+  let bucketAlreadyMissing = false;
+  let bucketWarning: string | undefined;
+
+  try {
+    // 2. Delete the Cloudflare Worker (stops serving & destroys Durable Object SQLite state)
+    options.onLog?.(`Deleting Cloudflare Worker "${workerName}" via ${cliCmd.join(" ")}...`);
+    const delWorkerRes = run([...cliCmd, "delete", "--name", workerName, "--force"], {
+      cwd: workDir,
+    });
+    const delWorkerCombined = `${delWorkerRes.stdout}\n${delWorkerRes.stderr}`;
+    const workerNotFound = /not found|could not find|does not exist|10007/i.test(delWorkerCombined);
+    if (delWorkerRes.exitCode !== 0 && !workerNotFound) {
+      throw new Error(
+        `Failed to delete Worker "${workerName}" (exit ${delWorkerRes.exitCode}):\n${delWorkerCombined.trim()}`,
+      );
+    }
+    workerDeleted = true;
+    workerAlreadyMissing = workerNotFound;
+
+    // 3. Delete the private R2 bucket (unless --keep-bucket)
+    if (!options.keepBucket) {
+      options.onLog?.(`Deleting R2 bucket "${bucketName}"...`);
+      const delBucketRes = run([...cliCmd, "r2", "bucket", "delete", bucketName], {
+        cwd: workDir,
+      });
+      const delBucketCombined = `${delBucketRes.stdout}\n${delBucketRes.stderr}`;
+      const bucketNotFound = /not found|does not exist|10006/i.test(delBucketCombined);
+      const bucketNotEmpty = /not empty|10008/i.test(delBucketCombined);
+      if (delBucketRes.exitCode === 0 || bucketNotFound) {
+        bucketDeleted = true;
+        bucketAlreadyMissing = bucketNotFound;
+      } else if (bucketNotEmpty) {
+        bucketWarning =
+          `R2 bucket "${bucketName}" is not empty and could not be deleted automatically. ` +
+          `Empty it in Cloudflare Dashboard -> R2 Object Storage -> ${bucketName} -> Settings -> Empty bucket, ` +
+          `then run: ${cliCmd.join(" ")} r2 bucket delete ${bucketName}`;
+      } else {
+        bucketWarning = `Failed to delete R2 bucket "${bucketName}" (exit ${delBucketRes.exitCode}): ${delBucketCombined.trim()}`;
+      }
+    }
+  } finally {
+    try {
+      rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+  }
+
+  // 4. Clear local relay profile and published session registry entries for this relay
+  let configCleared = false;
+  let removedPublishedSessions = 0;
+  if (!options.keepConfig) {
+    const urlsToClear = new Set<string>();
+    if (relayUrl) urlsToClear.add(relayUrl);
+    if (existingProfile?.relayUrl) urlsToClear.add(existingProfile.relayUrl);
+    for (const u of urlsToClear) {
+      removedPublishedSessions += removePublishedSessionsByRelayUrl(u, options.configDir);
+    }
+    configCleared = clearRelayConfig(options.configDir);
+  }
+
+  return {
+    dryRun: false,
+    workerName,
+    bucketName,
+    relayUrl,
+    purgedObjects,
+    workerDeleted,
+    workerAlreadyMissing,
+    bucketDeleted,
+    bucketAlreadyMissing,
+    bucketWarning,
+    configCleared,
+    removedPublishedSessions,
+  };
 }
 
 /**

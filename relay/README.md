@@ -304,6 +304,32 @@ prozen relay deploy cloudflare --skip-bucket --skip-secret
 
 Because your custom domain, `--no-workers-dev`, Zero Trust `[vars]`, and Service Token headers are persisted in `~/.config/prozen/relay.json`, they are automatically preserved. Existing published sessions stay intact in SQLite Durable Objects and R2 (no need to re-publish), and Prozen's content-hashed asset URLs (`?v=<hash>`) bust browser caches automatically.
 
+### Stopping & Tearing Down the Relay
+
+- **Stop serving a single published paper** (keeps the relay ready for future documents):
+  ```bash
+  prozen revoke paper.qmd
+  # (or by session ID: prozen revoke paper-xxxxxxxx)
+  ```
+  This disconnects active collaborators immediately and returns `410 Gone` on all session and asset URLs for that document. Because your R2 bucket is private and only reachable through the Worker, revoking blocks all external access.
+
+- **Tear down the entire Cloudflare Worker + R2 bucket + local config** *(counterpart to `prozen relay deploy cloudflare`)*:
+  ```bash
+  # Preview what will be removed (dry run — deletes nothing)
+  prozen relay destroy cloudflare
+
+  # Execute full teardown (purges R2 objects, deletes Worker + Durable Objects + R2 bucket, clears local config)
+  prozen relay destroy cloudflare --yes
+
+  # Or stop serving the Worker while keeping the R2 bucket intact:
+  prozen relay destroy cloudflare --yes --keep-bucket
+  ```
+  - **What `destroy` does automatically:** purges objects in your private R2 bucket through the Worker's host-only `DELETE /admin/assets` route (zero S3 keys needed), deletes the Worker via `wrangler delete --name <worker> --force` (stopping all routes and removing Durable Object SQLite state), deletes the R2 bucket via `wrangler r2 bucket delete <bucket>`, and clears `~/.config/prozen/relay.json` plus matching entries in `~/.config/prozen/published.json`.
+  - **If tearing down an older Worker deployed before `DELETE /admin/assets` existed:** `destroy` still deletes the Worker and clears local config; if Cloudflare reports that the R2 bucket isn't empty, empty it in **Cloudflare Dashboard → Storage & Databases → R2 Object Storage → `prozen-relay-assets` → Settings → Empty bucket**, then run `bunx wrangler r2 bucket delete prozen-relay-assets`.
+  - **Zero Trust cleanup (optional):** If you created a Cloudflare Zero Trust Access Application (`Prozen Relay`) or Service Token (`prozen-host-cli`) in the Dashboard during Step 4, delete those under **Zero Trust → Access controls**.
+
+- **Stopping a self-hosted relay:** press `Ctrl+C` (or send `SIGTERM`) for `prozen relay serve`, or run `docker compose down` for Docker.
+
 ---
 
 ## Alternative Hosting & Deployment Options
