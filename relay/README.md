@@ -249,6 +249,9 @@ prozen publish paper.qmd \
 #### 6. Test the full Publish → Refresh → Log → Pull → Revoke cycle
 
 ```bash
+# List all published sessions (IDs, active/revoked status, branch counts, and URLs):
+prozen ls
+
 # Re-render local computations/figures and refresh Pass-1 HTML on all branches
 # (preserves all collaborator prose edits, branches, and comments!)
 prozen publish paper.qmd --update --render -m "Updated model figures"
@@ -263,16 +266,52 @@ prozen log paper.qmd
 # Preview diffs safely before modifying any local files:
 prozen pull paper.qmd --dry-run
 
-# Pull verified prose-only edits with 3-way merge into a fresh jj change:
+# Pull verified prose-only edits from the default branch with 3-way merge into a fresh jj change:
 prozen pull paper.qmd --jj
 
-# Or pull a specific branch or historical revision:
+# Pull ALL remote Prozen branches at once into dedicated jj bookmarks or git branches
+# (auto-detects jj or git; creates `prozen/<branch>` bookmarks/branches and restores your working copy):
+prozen pull paper.qmd --all-branches --dry-run
+prozen pull paper.qmd --all-branches              # auto-detects jj or git (or force --jj / --git)
+prozen pull paper.qmd --all-branches --branch-prefix review/
+
+# Or pull a single specific branch or historical revision:
 prozen pull paper.qmd --branch alt-draft --dry-run
 prozen pull paper.qmd --rev rev_a1b2c3d4 --dry-run
 
-# Revoke the session immediately when collaboration is finished (all links return 410 Gone):
+# Revoke collaborator access immediately (all links return 410 Gone; history remains pullable by host):
 prozen revoke paper.qmd
+
+# Re-enable collaborator access later (all edit history, branches, and comments stay intact):
+prozen restore paper.qmd
 ```
+
+---
+
+## Hosting Multiple Documents & Collaborator Groups Simultaneously
+
+You do **not** need to deploy a separate Cloudflare Worker per paper.
+
+**One Worker (`prozen-relay`) + one Durable Object class (`ProzenSessionDO`) hosts unlimited documents simultaneously with full isolation:**
+- `ProzenSessionDO` is a Durable Object *class*, not a single database. Each published session gets a unique `sessionId` (e.g. `paper-a-1111`, `grant-draft-2222`), and Cloudflare spawns a **separate Durable Object instance with its own isolated SQLite database** for every session ID.
+- Each session has its own URL (`/s/<session-id>`), its own `--editors` / `--commenters` / `--viewers` email allowlist, its own allowlisted R2 asset manifest (collaborators on Paper A can never fetch figures belonging to Paper B), and independent `publish --update`, `pull`, `revoke`, and `restore`.
+
+```bash
+# Share two different papers with two completely separate collaborator groups on the same relay:
+prozen publish paper-a.qmd --editors alice@uni.edu,bob@uni.edu
+prozen publish grant-b.qmd --editors carol@lab.org --commenters dean@lab.org
+
+# (Optional) Share the SAME file with two independent groups so they don't see each other's edits:
+prozen publish paper-a.qmd --new --editors external-reviewer@other.edu
+# (or give it a memorable ID with --session paper-a-external)
+
+# List all sessions across your relay:
+prozen ls
+```
+
+> **Multiple instances of the same file:** Commands like `prozen revoke`, `prozen restore`, `prozen pull`, and `prozen log` accept a filename (`paper.qmd`) only when there is **one** session for that file. If multiple sessions exist for the same file, `prozen` refuses to guess and prompts you to run `prozen ls` and pass the exact session ID (e.g. `prozen revoke paper-0cfb551b` or `prozen restore paper-0cfb551b`).
+
+*(You only ever need a second Cloudflare Worker deployment—via `prozen relay deploy cloudflare --name other-relay --bucket other-assets --domain ...`—if you want a completely separate hostname or separate Zero Trust Access organization.)*
 
 ---
 
@@ -306,12 +345,15 @@ Because your custom domain, `--no-workers-dev`, Zero Trust `[vars]`, and Service
 
 ### Stopping & Tearing Down the Relay
 
-- **Stop serving a single published paper** (keeps the relay ready for future documents):
+- **Stop serving a single published paper** (keeps the relay ready for future documents, and keeps history pullable & restorable by the host):
   ```bash
   prozen revoke paper.qmd
-  # (or by session ID: prozen revoke paper-xxxxxxxx)
+  # (or by session ID from `prozen ls`: prozen revoke paper-xxxxxxxx)
+
+  # Re-open collaborator access later if needed:
+  prozen restore paper.qmd
   ```
-  This disconnects active collaborators immediately and returns `410 Gone` on all session and asset URLs for that document. Because your R2 bucket is private and only reachable through the Worker, revoking blocks all external access.
+  Revoking disconnects active collaborators immediately and returns `410 Gone` on all collaborator session and asset URLs for that document, while keeping the SQLite revision history intact so you can still run `prozen log`, `prozen pull`, or `prozen restore`.
 
 - **Tear down the entire Cloudflare Worker + R2 bucket + local config** *(counterpart to `prozen relay deploy cloudflare`)*:
   ```bash

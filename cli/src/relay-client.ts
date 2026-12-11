@@ -233,6 +233,39 @@ export interface PullFromRelayResult {
   jjChangeCreated: boolean;
 }
 
+export interface PullAllBranchesOptions {
+  target: string;
+  relay?: Partial<RelayConnectionConfig>;
+  dryRun?: boolean;
+  allowUnsafe?: boolean;
+  /** Explicitly choose `"jj"` (jj bookmarks) or `"git"` (git branches); omit to auto-detect */
+  vcs?: "jj" | "git";
+  /** Prefix for created jj bookmarks / git branches (default: `"prozen/"`) */
+  branchPrefix?: string;
+  configDir?: string;
+  onLog?: (line: string) => void;
+}
+
+export interface PulledBranchEntry {
+  branchId: string;
+  vcsBranch: string;
+  revisionId: string;
+  authors: string[];
+  comments: ProzenCommentAnchor[];
+  files: PulledFileSummary[];
+  changedFiles: string[];
+  conflictedFiles: string[];
+}
+
+export interface PullAllBranchesResult {
+  sessionId: string;
+  rootFile: string;
+  docDir: string;
+  vcs: "jj" | "git" | "none";
+  wroteVcs: boolean;
+  branches: PulledBranchEntry[];
+}
+
 export interface FetchLogOptions {
   target: string;
   relay?: Partial<RelayConnectionConfig>;
@@ -1117,6 +1150,155 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
 
 // --- Command 2: `prozen pull` ---
 
+function validateAndMergePulledExport(
+  exported: PullExportResponse,
+  docDir: string,
+  serveRoot: string,
+  localSnapshot: Map<string, string>,
+  allowUnsafe?: boolean,
+): {
+  files: PulledFileSummary[];
+  pendingWrites: Array<{ absPath: string; relFile: string; content: string }>;
+} {
+  // --- Defense-in-depth LOCAL security validation BEFORE touching disk ---
+  if (!allowUnsafe) {
+    for (const relFile of Object.keys(exported.currentFiles)) {
+      if (!(relFile in exported.baseFiles)) {
+        throw new Error(
+          `Security check failed (${exported.branchId}): remote relay returned an unknown file "${relFile}" not present in the original publish. Refusing to write to disk (pass --allow-unsafe to inspect/override).`,
+        );
+      }
+      const absTarget = resolve(docDir, relFile);
+      if (!isWithinDir(absTarget, serveRoot)) {
+        throw new Error(
+          `Security check failed (${exported.branchId}): file path "${relFile}" resolves outside repository boundary (${serveRoot}).`,
+        );
+      }
+      if (!relFile.startsWith("..") && !isSafeWatchedFilePath(relFile, Object.keys(exported.baseFiles))) {
+        throw new Error(`Security check failed (${exported.branchId}): unsafe watched file path "${relFile}".`);
+      }
+    }
+
+    const proseCheck = validateProseOnlyFiles(exported.baseFiles, exported.currentFiles, {
+      allowBareR: Boolean(exported.knitrInlineR),
+    });
+    if (!proseCheck.ok) {
+      throw new Error(
+        `Security check failed (${exported.branchId}) on "${proseCheck.file ?? "unknown"}": ${proseCheck.reason}. ` +
+          `No local files were modified. (Inspect remote revisions or pass --allow-unsafe to override.)`,
+      );
+    }
+  }
+
+  const files: PulledFileSummary[] = [];
+  const pendingWrites: Array<{ absPath: string; relFile: string; content: string }> = [];
+
+  for (const [relFile, remoteRaw] of Object.entries(exported.currentFiles).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    const absPath = resolve(docDir, relFile);
+    const baseText = normalizeLineEndings(exported.baseFiles[relFile] ?? "");
+    const remoteText = normalizeLineEndings(remoteRaw);
+    const localText = localSnapshot.has(relFile)
+      ? localSnapshot.get(relFile)!
+      : existsSync(absPath)
+        ? normalizeLineEndings(readFileSync(absPath, "utf8"))
+        : baseText;
+
+    const merged = threeWayMergeText(baseText, localText, remoteText);
+    const changed = merged.merged !== localText;
+    const stats = computeFileDiffStats(localText, merged.merged);
+    const diff = changed ? computeUnifiedDiff(localText, merged.merged, relFile) : "";
+
+    files.push({
+      file: relFile,
+      absPath,
+      changed,
+      hasConflicts: merged.hasConflicts,
+      conflictCount: merged.conflictCount,
+      stats,
+      diff,
+    });
+
+    if (changed) {
+      pendingWrites.push({ absPath, relFile, content: merged.merged });
+    }
+  }
+
+  return { files, pendingWrites };
+}
+
+export function sanitizeVcsBranchName(branchId: string, prefix = "prozen/"): string {
+  const cleanedBranch = branchId
+    .trim()
+    .replace(/[\s~^:?*\[\\@{}\x00-\x1f\x7f]+/g, "-")
+    .replace(/\.\.+/g, "-")
+    .replace(/\/+/g, "/")
+    .replace(/^[/. -]+|[/. -]+$/g, "")
+    .replace(/-+/g, "-") || "branch";
+
+  const cleanedPrefix = prefix
+    .trim()
+    .replace(/[\s~^:?*\[\\@{}\x00-\x1f\x7f]+/g, "-")
+    .replace(/\.\.+/g, "-")
+    .replace(/^\/+/, "");
+
+  if (!cleanedPrefix) return cleanedBranch;
+  const sep = cleanedPrefix.endsWith("/") || cleanedPrefix.endsWith("-") ? "" : "/";
+  return `${cleanedPrefix}${sep}${cleanedBranch}`;
+}
+
+function runSyncOrThrow(cmd: string[], cwd: string, label: string): string {
+  const proc = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
+  const stdout = new TextDecoder().decode(proc.stdout);
+  const stderr = new TextDecoder().decode(proc.stderr);
+  if (proc.exitCode !== 0) {
+    throw new Error(`${label} failed (${cmd.join(" ")}): ${stderr.trim() || stdout.trim() || `exit ${proc.exitCode}`}`);
+  }
+  return stdout.trim();
+}
+
+function detectPullVcs(
+  cwd: string,
+  explicit?: "jj" | "git",
+  allowNone?: boolean,
+): "jj" | "git" | "none" {
+  const checkJj = () => {
+    try {
+      return Bun.spawnSync(["jj", "--no-pager", "root"], { cwd, stdout: "pipe", stderr: "pipe" }).exitCode === 0;
+    } catch {
+      return false;
+    }
+  };
+  const checkGit = () => {
+    try {
+      return Bun.spawnSync(["git", "rev-parse", "--show-toplevel"], { cwd, stdout: "pipe", stderr: "pipe" }).exitCode === 0;
+    } catch {
+      return false;
+    }
+  };
+
+  if (explicit === "jj") {
+    if (!checkJj()) {
+      throw new Error(`--jj requested, but "${cwd}" is not inside a jj repository.`);
+    }
+    return "jj";
+  }
+  if (explicit === "git") {
+    if (!checkGit()) {
+      throw new Error(`--git requested, but "${cwd}" is not inside a git repository.`);
+    }
+    return "git";
+  }
+  if (checkJj()) return "jj";
+  if (checkGit()) return "git";
+  if (allowNone) return "none";
+  throw new Error(
+    `Cannot pull multiple branches: "${cwd}" is not inside a jj or git repository. ` +
+      `Initialize jj/git, pass --dry-run to preview diffs, or pull a single branch with --branch <name>.`,
+  );
+}
+
 export async function pullFromRelay(options: PullFromRelayOptions): Promise<PullFromRelayResult> {
   const { sessionId, relay, record } = resolveRelayConfigForTarget(
     options.target,
@@ -1146,72 +1328,13 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
   }
 
   const exported = (await res.json()) as PullExportResponse;
-
-  // --- Defense-in-depth LOCAL security validation BEFORE touching disk ---
-  if (!options.allowUnsafe) {
-    // 1. Reject any unexpected file key not in the originally published `baseFiles`
-    for (const relFile of Object.keys(exported.currentFiles)) {
-      if (!(relFile in exported.baseFiles)) {
-        throw new Error(
-          `Security check failed: remote relay returned an unknown file "${relFile}" not present in the original publish. Refusing to write to disk (pass --allow-unsafe to inspect/override).`,
-        );
-      }
-      // Verify resolved target path remains strictly within serveRoot
-      const absTarget = resolve(docDir, relFile);
-      if (!isWithinDir(absTarget, serveRoot)) {
-        throw new Error(
-          `Security check failed: file path "${relFile}" resolves outside repository boundary (${serveRoot}).`,
-        );
-      }
-      if (!relFile.startsWith("..") && !isSafeWatchedFilePath(relFile, Object.keys(exported.baseFiles))) {
-        throw new Error(`Security check failed: unsafe watched file path "${relFile}".`);
-      }
-    }
-
-    // 2. Re-verify prose-only invariant locally (never blindly trust the remote relay!)
-    const proseCheck = validateProseOnlyFiles(exported.baseFiles, exported.currentFiles, {
-      allowBareR: Boolean(exported.knitrInlineR),
-    });
-    if (!proseCheck.ok) {
-      throw new Error(
-        `Security check failed on "${proseCheck.file ?? "unknown"}": ${proseCheck.reason}. ` +
-          `No local files were modified. (Inspect remote revisions or pass --allow-unsafe to override.)`,
-      );
-    }
-  }
-
-  const files: PulledFileSummary[] = [];
-  const pendingWrites: Array<{ absPath: string; content: string }> = [];
-
-  for (const [relFile, remoteRaw] of Object.entries(exported.currentFiles).sort(([a], [b]) =>
-    a.localeCompare(b),
-  )) {
-    const absPath = resolve(docDir, relFile);
-    const baseText = normalizeLineEndings(exported.baseFiles[relFile] ?? "");
-    const remoteText = normalizeLineEndings(remoteRaw);
-    const localText = existsSync(absPath)
-      ? normalizeLineEndings(readFileSync(absPath, "utf8"))
-      : baseText;
-
-    const merged = threeWayMergeText(baseText, localText, remoteText);
-    const changed = merged.merged !== localText;
-    const stats = computeFileDiffStats(localText, merged.merged);
-    const diff = changed ? computeUnifiedDiff(localText, merged.merged, relFile) : "";
-
-    files.push({
-      file: relFile,
-      absPath,
-      changed,
-      hasConflicts: merged.hasConflicts,
-      conflictCount: merged.conflictCount,
-      stats,
-      diff,
-    });
-
-    if (changed) {
-      pendingWrites.push({ absPath, content: merged.merged });
-    }
-  }
+  const { files, pendingWrites } = validateAndMergePulledExport(
+    exported,
+    docDir,
+    serveRoot,
+    new Map(),
+    options.allowUnsafe,
+  );
 
   let jjChangeCreated = false;
   let wroteFiles = false;
@@ -1221,15 +1344,7 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
       const authorsLabel =
         exported.authors.length > 0 ? ` by ${exported.authors.join(", ")}` : "";
       const commitMsg = `Prozen pull: ${exported.sessionId} (${exported.branchId}@${exported.revisionId})${authorsLabel}`;
-      const proc = Bun.spawnSync(["jj", "--no-pager", "new", "-m", commitMsg], {
-        cwd: docDir,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode !== 0) {
-        const stderr = new TextDecoder().decode(proc.stderr).trim();
-        throw new Error(`Failed to create jj change before pull: ${stderr || `exit ${proc.exitCode}`}`);
-      }
+      runSyncOrThrow(["jj", "--no-pager", "new", "-m", commitMsg], docDir, "Creating jj change");
       jjChangeCreated = true;
     }
 
@@ -1254,6 +1369,243 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
     conflictedFiles: files.filter((f) => f.hasConflicts).map((f) => f.file),
     wroteFiles,
     jjChangeCreated,
+  };
+}
+
+export async function pullAllBranchesFromRelay(
+  options: PullAllBranchesOptions,
+): Promise<PullAllBranchesResult> {
+  const { sessionId, relay, record } = resolveRelayConfigForTarget(
+    options.target,
+    "pull",
+    options.relay,
+    options.configDir,
+  );
+
+  const docDir = record?.docDir ?? (existsSync(options.target) ? dirname(resolve(options.target)) : process.cwd());
+  const serveRoot = record?.serveRoot ?? docDir;
+  const vcs = detectPullVcs(docDir, options.vcs, Boolean(options.dryRun));
+
+  // 1. Discover all branches from the remote revision tree
+  const logRes = await fetch(
+    `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/log`,
+    {
+      method: "GET",
+      headers: buildAdminHeaders(relay),
+    },
+  );
+  if (!logRes.ok) {
+    const errText = await logRes.text().catch(() => "");
+    throw new Error(`Relay log failed (${logRes.status}): ${errText}`);
+  }
+  const history = (await logRes.json()) as RelayHistoryPayload;
+  const orderedBranches = [...history.branches].sort((a, b) => {
+    if (a.id === "main" && b.id !== "main") return -1;
+    if (b.id === "main" && a.id !== "main") return 1;
+    return a.createdAt.localeCompare(b.createdAt);
+  });
+
+  if (orderedBranches.length === 0) {
+    throw new Error(`Session "${sessionId}" has no branches to pull.`);
+  }
+
+  // 2. Fetch exports for ALL branches first and capture clean local file snapshot
+  const exportsList: PullExportResponse[] = [];
+  const allRelFiles = new Set<string>();
+  for (const br of orderedBranches) {
+    const qs = `?branch=${encodeURIComponent(br.id)}`;
+    const res = await fetch(
+      `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/pull${qs}`,
+      {
+        method: "GET",
+        headers: buildAdminHeaders(relay),
+      },
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Relay pull failed for branch "${br.id}" (${res.status}): ${errText}`);
+    }
+    const exp = (await res.json()) as PullExportResponse;
+    exportsList.push(exp);
+    for (const f of Object.keys(exp.currentFiles)) allRelFiles.add(f);
+  }
+
+  const localSnapshot = new Map<string, string>();
+  for (const relFile of allRelFiles) {
+    const absPath = resolve(docDir, relFile);
+    if (existsSync(absPath)) {
+      localSnapshot.set(relFile, normalizeLineEndings(readFileSync(absPath, "utf8")));
+    }
+  }
+
+  // 3. Validate & 3-way merge EVERY branch BEFORE mutating disk or VCS
+  const prefix = options.branchPrefix ?? "prozen/";
+  const usedVcsNames = new Set<string>();
+  const prepared: Array<{
+    entry: PulledBranchEntry;
+    exported: PullExportResponse;
+    pendingWrites: Array<{ absPath: string; relFile: string; content: string }>;
+  }> = [];
+
+  for (const exp of exportsList) {
+    const { files, pendingWrites } = validateAndMergePulledExport(
+      exp,
+      docDir,
+      serveRoot,
+      localSnapshot,
+      options.allowUnsafe,
+    );
+    let vcsBranch = sanitizeVcsBranchName(exp.branchId, prefix);
+    if (usedVcsNames.has(vcsBranch)) {
+      let suffix = 2;
+      while (usedVcsNames.has(`${vcsBranch}-${suffix}`)) suffix++;
+      vcsBranch = `${vcsBranch}-${suffix}`;
+    }
+    usedVcsNames.add(vcsBranch);
+
+    prepared.push({
+      exported: exp,
+      pendingWrites,
+      entry: {
+        branchId: exp.branchId,
+        vcsBranch,
+        revisionId: exp.revisionId,
+        authors: exp.authors,
+        comments: exp.comments,
+        files,
+        changedFiles: files.filter((f) => f.changed).map((f) => f.file),
+        conflictedFiles: files.filter((f) => f.hasConflicts).map((f) => f.file),
+      },
+    });
+  }
+
+  if (options.dryRun) {
+    return {
+      sessionId: history.sessionId,
+      rootFile: history.rootFile,
+      docDir,
+      vcs,
+      wroteVcs: false,
+      branches: prepared.map((p) => p.entry),
+    };
+  }
+
+  // 4. Materialize each Prozen branch into its own jj bookmark or git branch
+  if (vcs === "jj") {
+    const baseCommitId = runSyncOrThrow(
+      ["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"],
+      docDir,
+      "Reading current jj revision",
+    );
+
+    try {
+      for (const item of prepared) {
+        const authorsLabel =
+          item.exported.authors.length > 0 ? ` by ${item.exported.authors.join(", ")}` : "";
+        const commitMsg = `Prozen pull: ${item.exported.sessionId} (${item.exported.branchId}@${item.exported.revisionId})${authorsLabel}`;
+        runSyncOrThrow(
+          ["jj", "--no-pager", "new", baseCommitId, "-m", commitMsg],
+          docDir,
+          `Creating jj change for branch "${item.entry.branchId}"`,
+        );
+        for (const w of item.pendingWrites) {
+          mkdirSync(dirname(w.absPath), { recursive: true });
+          writeFileSync(w.absPath, w.content, "utf8");
+        }
+        runSyncOrThrow(
+          ["jj", "--no-pager", "bookmark", "set", item.entry.vcsBranch, "-r", "@"],
+          docDir,
+          `Setting jj bookmark "${item.entry.vcsBranch}"`,
+        );
+        options.onLog?.(`Created jj bookmark "${item.entry.vcsBranch}" from Prozen branch "${item.entry.branchId}".`);
+      }
+    } finally {
+      runSyncOrThrow(
+        ["jj", "--no-pager", "edit", baseCommitId],
+        docDir,
+        "Restoring original jj working copy",
+      );
+    }
+  } else if (vcs === "git") {
+    const porcelain = runSyncOrThrow(["git", "status", "--porcelain"], docDir, "Checking git status");
+    if (porcelain.length > 0) {
+      throw new Error(
+        "Working tree has uncommitted git changes. Commit or stash your changes before running " +
+          "'prozen pull --all-branches' in git mode (or run with --dry-run to preview diffs).",
+      );
+    }
+
+    const baseCommit = runSyncOrThrow(["git", "rev-parse", "HEAD"], docDir, "Reading git HEAD");
+    const symProc = Bun.spawnSync(["git", "symbolic-ref", "--short", "HEAD"], {
+      cwd: docDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const origBranch =
+      symProc.exitCode === 0 ? new TextDecoder().decode(symProc.stdout).trim() : null;
+
+    if (origBranch && prepared.some((p) => p.entry.vcsBranch === origBranch)) {
+      throw new Error(
+        `Target git branch "${origBranch}" collides with the currently checked-out branch. ` +
+          `Use --branch-prefix (default: "prozen/") to avoid overwriting "${origBranch}".`,
+      );
+    }
+
+    const hasUserName =
+      Bun.spawnSync(["git", "config", "user.name"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
+        .exitCode === 0;
+    const hasUserEmail =
+      Bun.spawnSync(["git", "config", "user.email"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
+        .exitCode === 0;
+    const gitIdentityFlags =
+      hasUserName && hasUserEmail
+        ? []
+        : ["-c", "user.name=Prozen", "-c", "user.email=prozen@local"];
+
+    try {
+      for (const item of prepared) {
+        const authorsLabel =
+          item.exported.authors.length > 0 ? ` by ${item.exported.authors.join(", ")}` : "";
+        const commitMsg = `Prozen pull: ${item.exported.sessionId} (${item.exported.branchId}@${item.exported.revisionId})${authorsLabel}`;
+        runSyncOrThrow(
+          ["git", "checkout", "-B", item.entry.vcsBranch, baseCommit],
+          docDir,
+          `Creating git branch "${item.entry.vcsBranch}"`,
+        );
+        for (const w of item.pendingWrites) {
+          mkdirSync(dirname(w.absPath), { recursive: true });
+          writeFileSync(w.absPath, w.content, "utf8");
+        }
+        if (item.pendingWrites.length > 0) {
+          runSyncOrThrow(
+            ["git", "add", "--", ...item.pendingWrites.map((w) => w.absPath)],
+            docDir,
+            `Staging files for git branch "${item.entry.vcsBranch}"`,
+          );
+        }
+        runSyncOrThrow(
+          ["git", ...gitIdentityFlags, "commit", "--allow-empty", "-m", commitMsg],
+          docDir,
+          `Committing git branch "${item.entry.vcsBranch}"`,
+        );
+        options.onLog?.(`Created git branch "${item.entry.vcsBranch}" from Prozen branch "${item.entry.branchId}".`);
+      }
+    } finally {
+      runSyncOrThrow(
+        ["git", "checkout", origBranch ?? baseCommit],
+        docDir,
+        "Restoring original git branch",
+      );
+    }
+  }
+
+  return {
+    sessionId: history.sessionId,
+    rootFile: history.rootFile,
+    docDir,
+    vcs,
+    wroteVcs: true,
+    branches: prepared.map((p) => p.entry),
   };
 }
 

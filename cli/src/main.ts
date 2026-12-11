@@ -24,6 +24,7 @@ import {
   listRelaySessions,
   parseExpiresSpec,
   publishToRelay,
+  pullAllBranchesFromRelay,
   pullFromRelay,
   restoreRelaySession,
   revokeRelaySession,
@@ -317,6 +318,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let branchId: string | undefined;
   let revId: string | undefined;
   let updateAllBranches = true;
+  let pullAllBranches = false;
+  let branchPrefix: string | undefined;
   let hostEmail: string | undefined;
   const editors: string[] = [];
   const commenters: string[] = [];
@@ -340,6 +343,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let dryRun = false;
   let allowUnsafe = false;
   let createJjChange = false;
+  let useGit = false;
   let jsonOutput = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -369,8 +373,13 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else if (arg === "-m" || arg === "--message") message = nextVal(arg);
     else if (arg === "--branch" || arg === "-b") branchId = nextVal(arg);
     else if (arg === "--rev" || arg === "-r") revId = nextVal(arg);
-    else if (arg === "--all-branches") updateAllBranches = true;
-    else if (arg === "--no-all-branches") updateAllBranches = false;
+    else if (arg === "--all-branches") {
+      updateAllBranches = true;
+      pullAllBranches = true;
+    } else if (arg === "--no-all-branches") {
+      updateAllBranches = false;
+      pullAllBranches = false;
+    } else if (arg === "--branch-prefix") branchPrefix = nextVal(arg);
     else if (arg === "--host-email") {
       hostEmail = nextVal(arg);
       accessSpecified = true;
@@ -420,6 +429,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else if (arg === "--dry-run") dryRun = true;
     else if (arg === "--allow-unsafe") allowUnsafe = true;
     else if (arg === "--jj") createJjChange = true;
+    else if (arg === "--git") useGit = true;
     else if (arg === "--json") jsonOutput = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option for "${subcmd}": ${arg}`);
     else if (!target) target = arg;
@@ -531,6 +541,70 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   }
 
   if (subcmd === "pull") {
+    if (pullAllBranches) {
+      if (branchId || revId) {
+        throw new Error("Cannot combine --all-branches with --branch or --rev.");
+      }
+      if (createJjChange && useGit) {
+        throw new Error("Cannot pass both --jj and --git.");
+      }
+      const res = await pullAllBranchesFromRelay({
+        target,
+        relay: {
+          relayUrl,
+          hostToken,
+          headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+          cfAccessClientId,
+          cfAccessClientSecret,
+        },
+        dryRun,
+        allowUnsafe,
+        vcs: createJjChange ? "jj" : useGit ? "git" : undefined,
+        branchPrefix,
+        onLog: (line) => console.error(`[prozen] ${line}`),
+      });
+
+      const vcsKind = res.vcs === "jj" ? "jj bookmark(s)" : res.vcs === "git" ? "git branch(es)" : "branch(es)";
+      console.log(
+        `[prozen] ${dryRun ? "Dry-run multi-branch pull" : "Pulled"} ${res.sessionId}: ` +
+          `${res.branches.length} ${vcsKind}`,
+      );
+      for (const br of res.branches) {
+        const authors = br.authors.length > 0 ? ` by ${br.authors.join(", ")}` : "";
+        const changedSummary =
+          br.changedFiles.length === 0
+            ? "no prose changes"
+            : `${br.changedFiles.length} file(s) changed`;
+        const conflictSummary =
+          br.conflictedFiles.length > 0 ? `, CONFLICTS in ${br.conflictedFiles.join(", ")}` : "";
+        console.log(
+          `\n=== ${br.branchId} -> ${br.vcsBranch} (${br.revisionId}${authors}; ${changedSummary}${conflictSummary}) ===`,
+        );
+        for (const f of br.files) {
+          if (!f.changed) continue;
+          console.log(
+            `--- ${f.file} (+${f.stats.added}/-${f.stats.removed}${f.hasConflicts ? `, ${f.conflictCount} CONFLICT(S)` : ""}) ---`,
+          );
+          console.log(f.diff);
+        }
+        const openComments = br.comments.filter((c) => !c.resolved);
+        if (openComments.length > 0) {
+          console.log(`Open comments (${openComments.length}):`);
+          for (const c of openComments) {
+            console.log(`  • [${c.file}] "${c.exactQuote}" — ${c.author.name}: ${c.body}`);
+          }
+        }
+      }
+      if (!dryRun && res.wroteVcs) {
+        console.log(
+          res.vcs === "jj"
+            ? `\n[prozen] Created/updated ${res.branches.length} jj bookmark(s) (working copy restored to original change). Run 'jj log' or 'jj bookmark list' to inspect.`
+            : `\n[prozen] Created/updated ${res.branches.length} git branch(es) (checked back out to original branch). Run 'git branch' to inspect.`,
+        );
+      }
+      return;
+    }
+
     const res = await pullFromRelay({
       target,
       relay: {

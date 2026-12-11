@@ -23,9 +23,11 @@ import {
   listRelaySessions,
   parseExpiresSpec,
   publishToRelay,
+  pullAllBranchesFromRelay,
   pullFromRelay,
   restoreRelaySession,
   revokeRelaySession,
+  sanitizeVcsBranchName,
 } from "../cli/src/relay-client.ts";
 import { BunRelayServer } from "../relay/src/bun-server.ts";
 
@@ -538,5 +540,197 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     } finally {
       evilServer.stop(true);
     }
+  });
+
+  test("pullAllBranchesFromRelay creates jj bookmarks and git branches for every remote Prozen branch", async () => {
+    expect(sanitizeVcsBranchName("alt-intro")).toBe("prozen/alt-intro");
+    expect(sanitizeVcsBranchName("Reviewer 2: edits..v1", "collab/")).toBe("collab/Reviewer-2-edits-v1");
+    expect(sanitizeVcsBranchName("main", "")).toBe("main");
+
+    const hostToken = "host-secret-multi-branch-123456";
+    const relay = new BunRelayServer({
+      port: 0,
+      auth: { hostSecret: hostToken, hostEmail: "host@uni.edu" },
+      clientAssets: {
+        clientJs: "/* js */",
+        clientCss: "/* css */",
+        katexCss: "/* katex */",
+        getKatexFont: () => null,
+      },
+    });
+    activeRelay = relay;
+
+    // Helper to seed a temp repo with a published session having `main` + `alt-draft` branches
+    const setupSessionInDir = async (repoDir: string, configDir: string) => {
+      const paperPath = join(repoDir, "paper.qmd");
+      const htmlPath = join(repoDir, "paper.html");
+      const baseQmd = "---\ntitle: Multi Branch\n---\n\nOriginal intro.\n\n```{julia}\n1 + 1\n```\n";
+      writeFileSync(paperPath, baseQmd);
+      writeFileSync(
+        htmlPath,
+        `<!DOCTYPE html><html><head></head><body><main><div class="prozen-region" data-prozen-region="0"><p>Original intro.</p></div><div class="cell" id="cell-1"></div></main></body></html>`,
+      );
+
+      const pub = await publishToRelay({
+        docPath: paperPath,
+        relay: { relayUrl: relay.url, hostToken },
+        reuseHtmlPath: htmlPath,
+        generateTokens: true,
+        configDir,
+      });
+
+      const store = relay.getSessionStore(pub.sessionId)!;
+      // Edit `main` branch
+      const mainRt = store.getOrLoadBranchRuntime("main");
+      mainRt.doc.transact(() => {
+        applyTextDiffToYText(
+          getOrCreateFileText(mainRt.doc, "paper.qmd"),
+          baseQmd.replace("Original intro.", "Main branch revised intro."),
+        );
+      });
+      store.createCheckpoint("main", { kind: "named", author: "Alice", message: "Main edits" });
+
+      // Create `alt-draft` branch from the root revision with different prose
+      const rootRevId = store.listRevisions()[0]!.id;
+      const { branch: alt } = store.createBranch("alt-draft", rootRevId, "Bob");
+      const altRt = store.getOrLoadBranchRuntime(alt.id);
+      altRt.doc.transact(() => {
+        applyTextDiffToYText(
+          getOrCreateFileText(altRt.doc, "paper.qmd"),
+          baseQmd.replace("Original intro.", "Alternative draft bold intro."),
+        );
+      });
+      store.createCheckpoint(alt.id, { kind: "named", author: "Bob", message: "Alt draft edits" });
+
+      return { paperPath, pub, baseQmd };
+    };
+
+    // --- Test A: Real `jj` repository (creates `prozen/main` and `prozen/alt-draft` bookmarks) ---
+    const jjDir = makeTempDir("prozen-pull-jj-");
+    const jjCfg = makeTempDir("prozen-pull-jj-cfg-");
+    expect(Bun.spawnSync(["jj", "--no-pager", "git", "init"], { cwd: jjDir }).exitCode).toBe(0);
+    const jjSetup = await setupSessionInDir(jjDir, jjCfg);
+    expect(
+      Bun.spawnSync(["jj", "--no-pager", "describe", "-m", "base paper"], { cwd: jjDir }).exitCode,
+    ).toBe(0);
+    const jjBaseCommit = new TextDecoder()
+      .decode(
+        Bun.spawnSync(["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"], {
+          cwd: jjDir,
+          stdout: "pipe",
+        }).stdout,
+      )
+      .trim();
+
+    // Dry-run leaves jj untouched
+    const jjDry = await pullAllBranchesFromRelay({
+      target: jjSetup.paperPath,
+      relay: { hostToken },
+      dryRun: true,
+      configDir: jjCfg,
+    });
+    expect(jjDry.vcs).toBe("jj");
+    expect(jjDry.wroteVcs).toBe(false);
+    expect(jjDry.branches.map((b) => b.vcsBranch)).toEqual(["prozen/main", "prozen/alt-draft"]);
+
+    // Real multi-branch jj pull creates both bookmarks and restores working copy to base commit
+    const jjReal = await pullAllBranchesFromRelay({
+      target: jjSetup.paperPath,
+      relay: { hostToken },
+      configDir: jjCfg,
+    });
+    expect(jjReal.vcs).toBe("jj");
+    expect(jjReal.wroteVcs).toBe(true);
+    expect(jjReal.branches.length).toBe(2);
+
+    // Working copy returned cleanly to original base paper
+    const jjAfterCommit = new TextDecoder()
+      .decode(
+        Bun.spawnSync(["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"], {
+          cwd: jjDir,
+          stdout: "pipe",
+        }).stdout,
+      )
+      .trim();
+    expect(jjAfterCommit).toBe(jjBaseCommit);
+    expect(readFileSync(jjSetup.paperPath, "utf8")).toContain("Original intro.");
+
+    // Each jj bookmark holds its own distinct prose edits!
+    const jjMainContent = new TextDecoder().decode(
+      Bun.spawnSync(["jj", "--no-pager", "file", "show", "-r", "prozen/main", "paper.qmd"], {
+        cwd: jjDir,
+        stdout: "pipe",
+      }).stdout,
+    );
+    const jjAltContent = new TextDecoder().decode(
+      Bun.spawnSync(["jj", "--no-pager", "file", "show", "-r", "prozen/alt-draft", "paper.qmd"], {
+        cwd: jjDir,
+        stdout: "pipe",
+      }).stdout,
+    );
+    expect(jjMainContent).toContain("Main branch revised intro.");
+    expect(jjAltContent).toContain("Alternative draft bold intro.");
+
+    // --- Test B: Real `git`-only repository (creates `prozen/main` and `prozen/alt-draft` git branches) ---
+    const gitDir = makeTempDir("prozen-pull-git-");
+    const gitCfg = makeTempDir("prozen-pull-git-cfg-");
+    expect(Bun.spawnSync(["git", "init", "-b", "main"], { cwd: gitDir }).exitCode).toBe(0);
+    const gitSetup = await setupSessionInDir(gitDir, gitCfg);
+    expect(Bun.spawnSync(["git", "add", "."], { cwd: gitDir }).exitCode).toBe(0);
+    expect(
+      Bun.spawnSync(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@uni.edu", "commit", "-m", "initial"],
+        { cwd: gitDir },
+      ).exitCode,
+    ).toBe(0);
+
+    // Dirty git working tree is rejected cleanly before creating any branches
+    writeFileSync(join(gitDir, "untracked.txt"), "dirty\n");
+    await expect(
+      pullAllBranchesFromRelay({
+        target: gitSetup.paperPath,
+        relay: { hostToken },
+        vcs: "git",
+        configDir: gitCfg,
+      }),
+    ).rejects.toThrow(/uncommitted git changes/i);
+    rmSync(join(gitDir, "untracked.txt"));
+
+    // Clean git multi-branch pull creates both branches and checks back out to `main`
+    const gitReal = await pullAllBranchesFromRelay({
+      target: gitSetup.paperPath,
+      relay: { hostToken },
+      vcs: "git",
+      configDir: gitCfg,
+    });
+    expect(gitReal.vcs).toBe("git");
+    expect(gitReal.wroteVcs).toBe(true);
+    expect(gitReal.branches.map((b) => b.vcsBranch)).toEqual(["prozen/main", "prozen/alt-draft"]);
+
+    const curGitBranch = new TextDecoder()
+      .decode(
+        Bun.spawnSync(["git", "symbolic-ref", "--short", "HEAD"], {
+          cwd: gitDir,
+          stdout: "pipe",
+        }).stdout,
+      )
+      .trim();
+    expect(curGitBranch).toBe("main");
+    expect(readFileSync(gitSetup.paperPath, "utf8")).toContain("Original intro.");
+
+    const gitMainContent = new TextDecoder().decode(
+      Bun.spawnSync(["git", "show", "prozen/main:paper.qmd"], {
+        cwd: gitDir,
+        stdout: "pipe",
+      }).stdout,
+    );
+    const gitAltContent = new TextDecoder().decode(
+      Bun.spawnSync(["git", "show", "prozen/alt-draft:paper.qmd"], {
+        cwd: gitDir,
+        stdout: "pipe",
+      }).stdout,
+    );
+    expect(gitMainContent).toContain("Main branch revised intro.");
+    expect(gitAltContent).toContain("Alternative draft bold intro.");
   });
 });
