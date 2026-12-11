@@ -17,6 +17,18 @@ import { homedir } from "node:os";
  * self-hosted server without repeating flags or shell exports.
  */
 
+export interface SavedCloudflareDeployConfig {
+  workerName?: string;
+  bucketName?: string;
+  customDomain?: string;
+  workersDev?: boolean;
+  cfAccessTeamDomain?: string;
+  cfAccessAud?: string;
+  oidcIssuer?: string;
+  oidcJwksUri?: string;
+  oidcAud?: string;
+}
+
 export interface RelayProfileConfig {
   version: 1;
   relayUrl: string;
@@ -26,6 +38,8 @@ export interface RelayProfileConfig {
   headers?: Record<string, string>;
   /** Optional provider label (e.g. "cloudflare", "self-hosted", "docker") */
   provider?: string;
+  /** Saved provider deploy settings so re-running `prozen relay deploy` preserves domain & auth config */
+  deployConfig?: SavedCloudflareDeployConfig;
   updatedAt: string;
 }
 
@@ -111,6 +125,10 @@ export function readRelayConfig(configDir?: string): RelayProfileConfig | null {
             )
           : undefined,
       provider: typeof raw.provider === "string" ? raw.provider : undefined,
+      deployConfig:
+        raw.deployConfig && typeof raw.deployConfig === "object" && !Array.isArray(raw.deployConfig)
+          ? (raw.deployConfig as SavedCloudflareDeployConfig)
+          : undefined,
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
     };
   } catch {
@@ -129,6 +147,11 @@ export function saveRelayConfig(
     ? { ...(patch.headers ?? {}) }
     : { ...(existing?.headers ?? {}), ...(patch.headers ?? {}) };
 
+  const mergedDeployConfig: SavedCloudflareDeployConfig | undefined =
+    patch.deployConfig !== undefined
+      ? { ...(existing?.deployConfig ?? {}), ...patch.deployConfig }
+      : existing?.deployConfig;
+
   const next: RelayProfileConfig = {
     version: 1,
     relayUrl:
@@ -139,6 +162,10 @@ export function saveRelayConfig(
     hostEmail: patch.hostEmail !== undefined ? patch.hostEmail || undefined : existing?.hostEmail,
     headers: Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined,
     provider: patch.provider !== undefined ? patch.provider || undefined : existing?.provider,
+    deployConfig:
+      mergedDeployConfig && Object.keys(mergedDeployConfig).length > 0
+        ? mergedDeployConfig
+        : undefined,
     updatedAt: new Date().toISOString(),
   };
 

@@ -266,12 +266,23 @@ export function extractDeployedUrlFromOutput(output: string): string | null {
  * zero cloned repo required; Cloudflare's official CLI handles auth, migrations, and deploy).
  */
 export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): CloudflareDeployResult {
-  const workerName = options.workerName?.trim() || "prozen-relay";
-  const bucketName = options.bucketName?.trim() || "prozen-relay-assets";
+  const existingProfile = readRelayConfig(options.configDir);
+  const prevDeploy = existingProfile?.deployConfig;
+
+  const workerName = options.workerName?.trim() || prevDeploy?.workerName || "prozen-relay";
+  const bucketName = options.bucketName?.trim() || prevDeploy?.bucketName || "prozen-relay-assets";
+  const customDomain = options.customDomain?.trim() || prevDeploy?.customDomain;
+  const workersDev = options.workersDev !== undefined ? options.workersDev : prevDeploy?.workersDev;
+  const cfAccessTeamDomain =
+    options.cfAccessTeamDomain?.trim() || prevDeploy?.cfAccessTeamDomain;
+  const cfAccessAud = options.cfAccessAud?.trim() || prevDeploy?.cfAccessAud;
+  const oidcIssuer = options.oidcIssuer?.trim() || prevDeploy?.oidcIssuer;
+  const oidcJwksUri = options.oidcJwksUri?.trim() || prevDeploy?.oidcJwksUri;
+  const oidcAud = options.oidcAud?.trim() || prevDeploy?.oidcAud;
+
   const cliCmd = options.cliCmd ?? detectCloudflareCli();
   const run = options.runCmd ?? defaultRunCommand;
 
-  const existingProfile = readRelayConfig(options.configDir);
   let hostToken = options.hostToken || existingProfile?.hostToken || "";
   let generatedNewToken = false;
   if (!hostToken) {
@@ -291,14 +302,14 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
       workerName,
       bucketName,
       compatibilityDate: options.compatibilityDate,
-      customDomain: options.customDomain,
-      workersDev: options.workersDev,
+      customDomain,
+      workersDev,
       hostEmail,
-      cfAccessTeamDomain: options.cfAccessTeamDomain,
-      cfAccessAud: options.cfAccessAud,
-      oidcIssuer: options.oidcIssuer,
-      oidcJwksUri: options.oidcJwksUri,
-      oidcAud: options.oidcAud,
+      cfAccessTeamDomain,
+      cfAccessAud,
+      oidcIssuer,
+      oidcJwksUri,
+      oidcAud,
     });
 
     // 1. Ensure private R2 bucket exists (idempotent)
@@ -339,8 +350,8 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
     }
 
     const detectedUrl = extractDeployedUrlFromOutput(deployCombined);
-    const relayUrl = options.customDomain
-      ? `https://${options.customDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}`
+    const relayUrl = customDomain
+      ? `https://${customDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}`
       : detectedUrl || existingProfile?.relayUrl || "";
 
     const extraHeaders: Record<string, string> = {};
@@ -357,6 +368,17 @@ export function deployCloudflareRelay(options: CloudflareDeployOptions = {}): Cl
           hostEmail,
           provider: "cloudflare",
           headers: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+          deployConfig: {
+            workerName,
+            bucketName,
+            customDomain,
+            workersDev,
+            cfAccessTeamDomain,
+            cfAccessAud,
+            oidcIssuer,
+            oidcJwksUri,
+            oidcAud,
+          },
         },
         options.configDir,
       );

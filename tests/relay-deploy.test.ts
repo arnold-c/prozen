@@ -129,16 +129,44 @@ describe("Slice 3: Standalone binary relay deploy & export (Cloudflare + Docker)
     expect(saved?.hostToken).toBe(res1.hostToken);
     expect(saved?.provider).toBe("cloudflare");
 
-    // Re-deploy reuses the existing saved hostToken instead of rotating it!
+    // Re-deploy with custom domain + Zero Trust Access saves deployConfig
+    let lastToml = "";
+    const trackingRunner = (cmd: string[], opts: { cwd: string; stdin?: string }) => {
+      if (cmd.includes("deploy")) {
+        lastToml = readFileSync(join(opts.cwd, "wrangler.toml"), "utf8");
+      }
+      return mockRunner(cmd, opts);
+    };
+
     const res2 = deployCloudflareRelay({
       cliCmd: ["wrangler"],
       customDomain: "prozen.lab.org",
+      workersDev: false,
+      cfAccessTeamDomain: "labteam.cloudflareaccess.com",
+      cfAccessAud: "aud-saved-123",
+      cfAccessClientId: "cf-id",
+      cfAccessClientSecret: "cf-secret",
       configDir: cfgDir,
-      runCmd: mockRunner,
+      runCmd: trackingRunner,
     });
     expect(res2.generatedNewToken).toBe(false);
     expect(res2.hostToken).toBe(res1.hostToken);
     expect(res2.relayUrl).toBe("https://prozen.lab.org");
+
+    // Subsequent upgrade deploy with NO domain/Access flags automatically preserves them!
+    lastToml = "";
+    const res3 = deployCloudflareRelay({
+      cliCmd: ["wrangler"],
+      skipBucket: true,
+      skipSecret: true,
+      configDir: cfgDir,
+      runCmd: trackingRunner,
+    });
+    expect(res3.relayUrl).toBe("https://prozen.lab.org");
+    expect(lastToml).toContain('pattern = "prozen.lab.org", custom_domain = true');
+    expect(lastToml).toContain("workers_dev = false");
+    expect(lastToml).toContain('CF_ACCESS_TEAM_DOMAIN = "labteam.cloudflareaccess.com"');
+    expect(lastToml).toContain('CF_ACCESS_AUD = "aud-saved-123"');
   });
 
   test("exportDockerRelay writes complete self-hosted Dockerfile, compose, Caddyfile, and .env.example", () => {
