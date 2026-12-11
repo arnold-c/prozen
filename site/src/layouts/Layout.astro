@@ -8,7 +8,7 @@ interface Props {
 
 const {
   title,
-  description = "Keystroke-level live prose preview and air-gapped remote collaboration for Quarto HTML documents — with zero code-engine re-execution.",
+  description = "Live prose preview and air-gapped remote collaboration for Quarto HTML documents without re-executing code cells.",
 } = Astro.props;
 
 const pathname = Astro.url.pathname;
@@ -25,33 +25,81 @@ const repoUrl = "https://github.com/arnold-c/prozen";
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
     <title>{title}</title>
+    <script is:inline>
+      (function () {
+        try {
+          var stored = localStorage.getItem("prozen-theme");
+          var prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var theme = stored === "dark" || stored === "light" ? stored : prefersDark ? "dark" : "light";
+          document.documentElement.setAttribute("data-theme", theme);
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
-    <header class="masthead">
-      <div class="wrap masthead-inner">
-        <a class="wordmark" href="/">
-          <span class="wordmark-name">
-            Prozen<span class="wordmark-caret" aria-hidden="true"></span>
-          </span>
-          <span class="wordmark-tag">Quarto Live Proof</span>
+    <header class="site-header">
+      <div class="header-inner">
+        <a class="site-brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>prozen</span>
         </a>
-        <nav class="masthead-nav" aria-label="Main navigation">
-          <a href="/#local" class="hide-sm">
-            <span class="nav-num">01</span>Walkthrough
-          </a>
+        <nav class="header-nav" aria-label="Main navigation">
+          <a href="/" aria-current={pathname === "/" ? "page" : undefined}>Walkthrough</a>
           <a href="/install/" aria-current={pathname.startsWith("/install") ? "page" : undefined}>
-            <span class="nav-num">02</span>Install
+            Install
           </a>
           <a href="/relay/" aria-current={pathname.startsWith("/relay") ? "page" : undefined}>
-            <span class="nav-num">03</span>Relay
+            Relay
           </a>
-          <a class="nav-repo" href={repoUrl} target="_blank" rel="noreferrer">
-            GitHub ↗
-          </a>
+          <a href={repoUrl} target="_blank" rel="noreferrer" class="hide-sm">GitHub</a>
+          <button
+            type="button"
+            class="theme-toggle"
+            id="theme-toggle"
+            aria-label="Toggle color theme"
+            title="Toggle light/dark theme"
+          >
+            <svg
+              class="icon-sun"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2"></path>
+              <path d="M12 20v2"></path>
+              <path d="m4.93 4.93 1.41 1.41"></path>
+              <path d="m17.66 17.66 1.41 1.41"></path>
+              <path d="M2 12h2"></path>
+              <path d="M20 12h2"></path>
+              <path d="m6.34 17.66-1.41 1.41"></path>
+              <path d="m19.07 4.93-1.41 1.41"></path>
+            </svg>
+            <svg
+              class="icon-moon"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+          </button>
         </nav>
       </div>
     </header>
@@ -60,20 +108,34 @@ const repoUrl = "https://github.com/arnold-c/prozen";
       <slot />
     </main>
 
-    <footer class="colophon">
-      <div class="wrap colophon-inner">
-        <span>PROZEN · MIT LICENSE · KEYSTROKE PROSE FOR QUARTO HTML</span>
-        <div class="colophon-links">
-          <a href="/">Overview</a>
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>prozen · MIT license</span>
+        <div class="footer-links">
+          <a href="/">Walkthrough</a>
           <a href="/install/">Install</a>
           <a href="/relay/">Relay</a>
           <a href={`${repoUrl}/releases`} target="_blank" rel="noreferrer">Releases</a>
-          <a href={repoUrl} target="_blank" rel="noreferrer">Source</a>
+          <a href={repoUrl} target="_blank" rel="noreferrer">GitHub</a>
         </div>
       </div>
     </footer>
 
     <script>
+      const toggle = document.getElementById("theme-toggle");
+      if (toggle) {
+        toggle.addEventListener("click", () => {
+          const current = document.documentElement.getAttribute("data-theme") || "light";
+          const next = current === "dark" ? "light" : "dark";
+          document.documentElement.setAttribute("data-theme", next);
+          try {
+            localStorage.setItem("prozen-theme", next);
+          } catch {
+            // Ignore storage errors
+          }
+        });
+      }
+
       document.addEventListener("click", async (event) => {
         const target = event.target as HTMLElement | null;
         if (!target) return;
@@ -92,7 +154,7 @@ const repoUrl = "https://github.com/arnold-c/prozen";
                 copyBtn.textContent = original || "Copy";
               }, 1400);
             } catch {
-              // Ignore clipboard permission errors
+              // Ignore clipboard errors
             }
           }
         }

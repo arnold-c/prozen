@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 interface Props {
   /** Base filename inside `site/public/videos/` without extension, e.g. `hero-demo` */
   name: string;
-  plate: string;
+  figure: string;
   label: string;
   title: string;
   caption: string;
@@ -16,7 +16,7 @@ interface Props {
 
 const {
   name,
-  plate,
+  figure,
   label,
   title,
   caption,
@@ -32,18 +32,16 @@ const hasPoster = existsSync(resolve(videosDir, `${name}-poster.jpg`));
 const hasVideo = hasMp4 || hasWebm;
 ---
 
-<figure class="plate">
-  <div class="plate-frame">
-    <div class="plate-bar">
-      <span class="plate-bar-id">
-        <strong>{plate}</strong> · {label}
-      </span>
+<figure class="video-figure">
+  <div class="video-shell">
+    <div class="video-topbar">
+      <span><strong>{figure}</strong> — {label}</span>
       <span>{duration}</span>
     </div>
 
     {hasVideo ? (
       <video
-        class="plate-video"
+        class="video-player"
         autoplay={autoplayLoop}
         loop={autoplayLoop}
         muted={autoplayLoop}
@@ -57,10 +55,10 @@ const hasVideo = hasMp4 || hasWebm;
         Your browser does not support HTML5 video.
       </video>
     ) : (
-      <div class="plate-storyboard">
+      <div class="video-storyboard">
         <div>
-          <div class="storyboard-head">
-            <span>Recording slot · {autoplayLoop ? "Silent autoplay loop" : "Walkthrough reel"}</span>
+          <div class="storyboard-meta">
+            <span>{autoplayLoop ? "Silent loop slot" : "Walkthrough video slot"}</span>
             <span>{name}.mp4</span>
           </div>
           <div class="storyboard-body">
@@ -74,12 +72,14 @@ const hasVideo = hasMp4 || hasWebm;
           </div>
         </div>
         <div class="storyboard-foot">
-          Drop <code>site/public/videos/{name}.mp4</code> (optional <code>.webm</code> &amp; <code>{name}-poster.jpg</code>) — switches to native playback on next build.
+          Add <code>site/public/videos/{name}.mp4</code> (optional <code>.webm</code> and{" "}
+          <code>{name}-poster.jpg</code>) to replace this storyboard with playback.
         </div>
       </div>
     )}
   </div>
-  <figcaption class="plate-caption">
-    <span><strong>{plate}</strong>{caption}</span>
+  <figcaption class="video-caption">
+    <strong>{figure}.</strong>
+    {caption}
   </figcaption>
 </figure>

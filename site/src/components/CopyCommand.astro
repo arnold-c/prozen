@@ -8,10 +8,10 @@ interface Props {
 const { id, label = "Shell", code } = Astro.props;
 ---
 
-<div class="cmd-strip">
+<div class="cmd-block">
   <div class="cmd-head">
     <span>{label}</span>
-    <button type="button" class="copy-trigger" data-copy-target={id}>Copy</button>
+    <button type="button" class="copy-btn" data-copy-target={id}>Copy</button>
   </div>
   <div class="cmd-body">
     <pre><code id={id}>{code}</code></pre>

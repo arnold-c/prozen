@@ -4,171 +4,144 @@ import CopyCommand from "../components/CopyCommand.astro";
 ---
 
 <Layout
-  title="Remote Collaboration Relay — Prozen"
-  description="Deploy an air-gapped Prozen collaboration relay on Cloudflare Workers or your own Linux/Docker server, with Zero Trust Access and fine-grained collaborator roles."
+  title="Remote Relay — Prozen"
+  description="Deploy an air-gapped Prozen collaboration relay on Cloudflare Workers or a self-hosted Linux/Docker server."
 >
-  <section class="band-hero">
-    <div class="wrap">
-      <div class="folio-grid">
-        <aside class="folio-rail">
-          <span class="folio-num">§ 01</span>
-          <span class="folio-label">Hosting</span>
-          <ul class="folio-meta">
-            <li><span>Serverless</span><span>CF Workers + R2</span></li>
-            <li><span>Self-hosted</span><span>Binary / Docker</span></li>
-            <li><span>Auth</span><span>Zero Trust / OIDC</span></li>
-          </ul>
-        </aside>
-
-        <div>
-          <h1 class="page-title">Air-gapped collaboration on infrastructure you own.</h1>
-          <p class="dek">
-            Deploy a lightweight relay once—either serverless on Cloudflare Workers ($0 free tier)
-            or self-hosted on your own Linux box—then publish manuscripts per document with
-            cryptographically verified collaborator roles.
-          </p>
-
-          <div class="split-columns">
-            <div class="ruled-column">
-              <span class="kicker">Option A · Serverless ($0 Free Tier)</span>
-              <h2 class="subhead">Cloudflare Workers + R2 + Zero Trust</h2>
-              <p class="muted" style="margin: 0 0 1rem; font-size: 0.92rem;">
-                Deploys directly from the standalone <code>prozen</code> binary using Cloudflare's{" "}
-                <code>wrangler</code> CLI (<code>brew install cloudflare-wrangler</code> or{" "}
-                <code>npm i -g wrangler</code>). No cloned repository required.
-              </p>
-              <CopyCommand
-                id="cf-deploy"
-                label="One-time Cloudflare setup"
-                code={`wrangler login\n\nprozen relay deploy cloudflare \\\n  --domain prozen.yourdomain.com \\\n  --host-email you@yourdomain.com\n\nprozen relay status`}
-              />
-            </div>
-
-            <div class="ruled-column">
-              <span class="kicker">Option B · Self-Hosted</span>
-              <h2 class="subhead">Linux Binary, Docker + Caddy, or any S3</h2>
-              <p class="muted" style="margin: 0 0 1rem; font-size: 0.92rem;">
-                Run anywhere with persistent SQLite + local disk or any S3-compatible bucket (AWS
-                S3, Backblaze B2, Tigris, MinIO, R2), or export a ready-to-run Docker + Caddy
-                bundle.
-              </p>
-              <CopyCommand
-                id="self-hosted"
-                label="Self-hosted relay"
-                code={`prozen relay serve \\\n  --port 8787 \\\n  --data-dir ./prozen-data \\\n  --token "<strong-secret>"\n\n# Or export a Docker + Caddy stack:\nprozen relay export docker --domain prozen.yourdomain.com`}
-              />
-            </div>
-          </div>
+  <article>
+    <header class="article-header">
+      <div class="wrap">
+        <div class="meta-line">
+          <span>Cloudflare Workers + R2</span>
+          <span class="meta-sep">/</span>
+          <span>Self-hosted Linux &amp; Docker</span>
         </div>
+        <h1>Remote collaboration relay</h1>
+        <p class="lede">
+          Prozen's remote relay hosts Pass-1 HTML, allowlisted assets, and a Yjs CRDT session over
+          HTTPS. You deploy the relay once on your own account or server, then publish individual
+          documents as needed.
+        </p>
       </div>
-    </div>
-  </section>
+    </header>
 
-  <section class="band">
-    <div class="wrap">
-      <div class="folio-grid">
-        <aside class="folio-rail">
-          <span class="folio-num">§ 02</span>
-          <span class="folio-label">Daily Loop</span>
-          <p style="margin: 0;">
-            Run these commands from any <code>.qmd</code> project directory.
-          </p>
-        </aside>
+    <section class="article-section" style="padding-top: 2rem;">
+      <div class="wrap">
+        <span class="section-index">01 / One-Time Relay Setup</span>
+        <h2>Choose a hosting target</h2>
 
-        <div>
-          <h2 class="section-title">Publish, refresh figures, adjust access, pull back locally.</h2>
-          <p class="dek">
-            Updating figures locally never wipes co-author prose or comments—and pulling changes
-            never lets remote edits touch your code cells.
-          </p>
+        <h3 style="margin-top: 1.25rem;">Option A: Cloudflare Workers + R2 + Zero Trust Access</h3>
+        <p class="muted" style="font-size: 0.94rem;">
+          Typical academic usage fits inside Cloudflare's free tier (Workers + SQLite Durable
+          Objects + 10 GB R2 + Zero Trust Access up to 50 users). Runs from the standalone{" "}
+          <code>prozen</code> binary using Cloudflare's <code>wrangler</code> CLI (
+          <code>brew install cloudflare-wrangler</code> or <code>npm i -g wrangler</code>).
+        </p>
+        <CopyCommand
+          id="cf-deploy"
+          label="Deploy Cloudflare relay"
+          code={`wrangler login\n\nprozen relay deploy cloudflare \\\n  --domain prozen.yourdomain.com \\\n  --host-email you@yourdomain.com\n\nprozen relay status`}
+        />
 
-          <CopyCommand
-            id="daily-collab"
-            label="Per-document collaboration commands"
-            code={`# 1. Publish Pass-1 HTML + allowlisted assets + prose
+        <h3 style="margin-top: 2rem;">Option B: Self-hosted binary or Docker + Caddy</h3>
+        <p class="muted" style="font-size: 0.94rem;">
+          Run <code>prozen relay serve</code> on any Linux VPS or lab server with SQLite and either
+          local disk storage or any S3-compatible bucket (AWS S3, Backblaze B2, Tigris, MinIO, R2).
+          Supports generic OIDC RS256 JWKS or trusted reverse-proxy headers (Authelia, OAuth2-Proxy,
+          Tailscale).
+        </p>
+        <CopyCommand
+          id="self-hosted"
+          label="Self-hosted relay"
+          code={`prozen relay serve \\\n  --port 8787 \\\n  --data-dir ./prozen-data \\\n  --token "<strong-secret>"\n\n# Or export a Docker + Caddy bundle:\nprozen relay export docker --domain prozen.yourdomain.com`}
+        />
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap">
+        <span class="section-index">02 / Per-Document Commands</span>
+        <h2>Publishing, refreshing figures, and pulling edits</h2>
+        <p>
+          Once the relay is configured in <code>~/.config/prozen/relay.json</code>, run these
+          commands from any manuscript directory.
+        </p>
+
+        <CopyCommand
+          id="daily-collab"
+          label="Manuscript collaboration loop"
+          code={`# 1. Publish Pass-1 HTML, allowlisted assets, and prose
 prozen publish paper.qmd \\
   --editors alice@uni.edu,bob@uni.edu \\
   --commenters reviewer@uni.edu \\
   --viewers reader@uni.edu \\
   --expires 7d
 
-# 2. Update roles or per-user branch/history/comment grants live (no re-render)
+# 2. Adjust roles or per-user branch/history/comment rules live
 prozen access paper.qmd --grant reviewer@uni.edu:all-branches,resolve
 
-# 3. Re-render local computations/figures while preserving collaborator prose
+# 3. Re-render local figures while preserving collaborator prose and comments
 prozen publish paper.qmd --update --render -m "Updated model figures"
 
-# 4. Inspect revision tree and pull verified prose-only diffs locally
+# 4. Inspect revision tree and pull prose-only diffs back locally
 prozen log paper.qmd
 prozen pull paper.qmd --dry-run
 prozen pull paper.qmd --git    # or --jj, or --all-branches
 
 # 5. Revoke (or later restore) remote access
 prozen revoke paper.qmd`}
-          />
+        />
+      </div>
+    </section>
+
+    <section class="article-section">
+      <div class="wrap">
+        <span class="section-index">03 / Access Defaults</span>
+        <h2>Collaborator roles and per-user grants</h2>
+        <p class="muted" style="font-size: 0.94rem;">
+          Override defaults for any individual email with{" "}
+          <code>--grant &lt;email&gt;:&lt;rules&gt;</code> (<code>main-only</code>,{" "}
+          <code>all-branches</code>, <code>branches=main+draft-1</code>, <code>history</code>,{" "}
+          <code>no-history</code>, and comment levels <code>none</code>, <code>own</code>,{" "}
+          <code>resolve</code>, <code>moderate</code>).
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Role</th>
+                <th>Branches</th>
+                <th>Revision history</th>
+                <th>Comments</th>
+                <th>Prose editing</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>host</code> / <code>editor</code></td>
+                <td>All branches + branching</td>
+                <td>Full history</td>
+                <td><code>moderate</code></td>
+                <td>Yes</td>
+              </tr>
+              <tr>
+                <td><code>commenter</code></td>
+                <td><code>main</code> only (opt-in <code>--commenter-all-branches</code>)</td>
+                <td><code>main</code> history</td>
+                <td><code>own</code> (create, reply, resolve/delete own)</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td><code>viewer</code></td>
+                <td><code>main</code> only (opt-in <code>--viewer-all-branches</code>)</td>
+                <td>Hidden (opt-in <code>--viewer-history</code>)</td>
+                <td>Read-only</td>
+                <td>No</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
-    </div>
-  </section>
-
-  <section class="band" style="border-bottom: 0;">
-    <div class="wrap">
-      <div class="folio-grid">
-        <aside class="folio-rail">
-          <span class="folio-num">§ 03</span>
-          <span class="folio-label">Privileges</span>
-          <p style="margin: 0;">
-            Safe-by-default collaborator scoping with per-email overrides via <code>--grant</code>.
-          </p>
-        </aside>
-
-        <div>
-          <h2 class="section-title">Role defaults &amp; per-user grants.</h2>
-          <p class="muted" style="margin: 0 0 1.5rem; max-width: 64ch;">
-            Override any individual collaborator with <code>--grant &lt;email&gt;:&lt;rules&gt;</code>{" "}
-            (combining <code>main-only</code> / <code>all-branches</code> /{" "}
-            <code>branches=main+draft-1</code>, <code>history</code> / <code>no-history</code>, and{" "}
-            <code>none</code> / <code>own</code> / <code>resolve</code> / <code>moderate</code>).
-          </p>
-
-          <div class="spec-table-wrap">
-            <table class="spec-table">
-              <thead>
-                <tr>
-                  <th>Role</th>
-                  <th>Branches</th>
-                  <th>Revision History</th>
-                  <th>Comments</th>
-                  <th>Prose Editing</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>host</code> / <code>editor</code></td>
-                  <td>All branches + branching</td>
-                  <td>Full history</td>
-                  <td><code>moderate</code></td>
-                  <td>Yes</td>
-                </tr>
-                <tr>
-                  <td><code>commenter</code></td>
-                  <td><code>main</code> only (opt-in <code>--commenter-all-branches</code>)</td>
-                  <td><code>main</code> history</td>
-                  <td><code>own</code> (create, reply, resolve/delete own)</td>
-                  <td>No</td>
-                </tr>
-                <tr>
-                  <td><code>viewer</code></td>
-                  <td><code>main</code> only (opt-in <code>--viewer-all-branches</code>)</td>
-                  <td>Hidden (opt-in <code>--viewer-history</code>)</td>
-                  <td>Read-only</td>
-                  <td>No</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
+    </section>
+  </article>
 </Layout>
