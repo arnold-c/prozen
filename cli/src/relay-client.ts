@@ -8,7 +8,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, extname, join, posix, relative, resolve } from "node:path";
-import { homedir } from "node:os";
 import {
   type FileDiffStats,
   type ProzenCommentAnchor,
@@ -25,6 +24,12 @@ import {
 import { LUA_FILTER_SOURCE } from "./assets.ts";
 import { canonicalPath } from "./lockfile.ts";
 import { extractManifest } from "./manifest.ts";
+import {
+  type ResolvedRelayConnection,
+  getProzenConfigDir,
+  normalizeRelayUrl,
+  resolveEffectiveRelayConnection,
+} from "./relay-config.ts";
 import {
   type CacheLocation,
   cleanupPathsList,
@@ -44,6 +49,7 @@ import {
 export interface RelayConnectionConfig {
   relayUrl: string;
   hostToken: string;
+  headers?: Record<string, string>;
   cfAccessClientId?: string;
   cfAccessClientSecret?: string;
 }
@@ -93,7 +99,7 @@ export interface RelayAccessInput {
 
 export interface PublishToRelayOptions {
   docPath: string;
-  relay: RelayConnectionConfig;
+  relay?: Partial<RelayConnectionConfig>;
   sessionId?: string;
   update?: boolean;
   title?: string;
@@ -280,11 +286,7 @@ export function parseExpiresSpec(spec: string, nowMs = Date.now()): string {
 // --- Published Session Registry (`~/.config/prozen/published.json`) ---
 
 export function getPublishedRegistryPath(configDir?: string): string {
-  const base =
-    configDir ||
-    process.env.PROZEN_CONFIG_DIR ||
-    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "prozen");
-  return join(resolve(base), "published.json");
+  return join(getProzenConfigDir(configDir), "published.json");
 }
 
 export function readPublishedRegistry(configDir?: string): PublishedRegistry {
@@ -611,6 +613,7 @@ function buildAdminHeaders(
   extra?: Record<string, string>,
 ): Record<string, string> {
   const headers: Record<string, string> = {
+    ...(relay.headers ?? {}),
     Authorization: `Bearer ${relay.hostToken}`,
     ...(extra ?? {}),
   };
@@ -619,10 +622,6 @@ function buildAdminHeaders(
     headers["CF-Access-Client-Secret"] = relay.cfAccessClientSecret;
   }
   return headers;
-}
-
-function normalizeRelayUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, "");
 }
 
 async function uploadBlobIfMissing(
@@ -662,33 +661,108 @@ function resolveRelayConfigForTarget(
 ): {
   sessionId: string;
   relay: RelayConnectionConfig;
+  resolved: ResolvedRelayConnection;
   record: PublishedSessionRecord | null;
 } {
   const record = findPublishedSession(target, configDir);
   const sessionId = record?.sessionId ?? target;
-  const relayUrl = normalizeRelayUrl(
-    override?.relayUrl || record?.relayUrl || process.env.PROZEN_RELAY_URL || "",
+  const resolved = resolveEffectiveRelayConnection(
+    {
+      relayUrl: override?.relayUrl || record?.relayUrl,
+      hostToken: override?.hostToken,
+      headers: override?.headers,
+      cfAccessClientId: override?.cfAccessClientId,
+      cfAccessClientSecret: override?.cfAccessClientSecret,
+    },
+    configDir,
   );
-  const hostToken = override?.hostToken || process.env.PROZEN_RELAY_TOKEN || "";
-  const cfAccessClientId = override?.cfAccessClientId || process.env.CF_ACCESS_CLIENT_ID;
-  const cfAccessClientSecret = override?.cfAccessClientSecret || process.env.CF_ACCESS_CLIENT_SECRET;
 
-  if (!relayUrl) {
+  if (!resolved.relayUrl) {
     throw new Error(
-      `Missing relay URL for "${target}". Pass --relay <url>, set PROZEN_RELAY_URL, or publish the document first.`,
+      `Missing relay URL for "${target}". Pass --relay <url>, set PROZEN_RELAY_URL, or configure defaults with 'prozen relay config'.`,
     );
   }
-  if (!hostToken) {
+  if (!resolved.hostToken) {
     throw new Error(
-      "Missing host relay token. Pass --token <secret> or set PROZEN_RELAY_TOKEN.",
+      "Missing host relay token. Pass --token <secret>, set PROZEN_RELAY_TOKEN, or run 'prozen relay config'.",
     );
   }
 
   return {
     sessionId,
-    relay: { relayUrl, hostToken, cfAccessClientId, cfAccessClientSecret },
+    relay: {
+      relayUrl: resolved.relayUrl,
+      hostToken: resolved.hostToken,
+      headers: resolved.headers,
+    },
+    resolved,
     record,
   };
+}
+
+export interface RelayHealthStatus {
+  ok: boolean;
+  relayUrl: string;
+  httpStatus?: number;
+  mode?: string;
+  error?: string;
+  provider?: string;
+  hostEmail?: string;
+  hasToken: boolean;
+  headerNames: string[];
+}
+
+export async function checkRelayStatus(
+  override?: Partial<RelayConnectionConfig>,
+  configDir?: string,
+): Promise<RelayHealthStatus> {
+  const resolved = resolveEffectiveRelayConnection(override, configDir);
+  if (!resolved.relayUrl) {
+    return {
+      ok: false,
+      relayUrl: "",
+      error: "No relay URL configured (run 'prozen relay config --url <url> --token <secret>')",
+      provider: resolved.provider,
+      hostEmail: resolved.hostEmail,
+      hasToken: Boolean(resolved.hostToken),
+      headerNames: Object.keys(resolved.headers),
+    };
+  }
+  try {
+    const res = await fetch(`${resolved.relayUrl}/health`, {
+      method: "GET",
+      headers: resolved.headers,
+    });
+    const text = await res.text();
+    let mode: string | undefined;
+    try {
+      const parsed = JSON.parse(text) as { mode?: string };
+      mode = parsed.mode;
+    } catch {
+      // Non-JSON response (e.g. Access login redirect HTML)
+    }
+    return {
+      ok: res.ok && Boolean(mode),
+      relayUrl: resolved.relayUrl,
+      httpStatus: res.status,
+      mode,
+      error: res.ok && mode ? undefined : `Unexpected response (${res.status}) from /health`,
+      provider: resolved.provider,
+      hostEmail: resolved.hostEmail,
+      hasToken: Boolean(resolved.hostToken),
+      headerNames: Object.keys(resolved.headers),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      relayUrl: resolved.relayUrl,
+      error: err instanceof Error ? err.message : String(err),
+      provider: resolved.provider,
+      hostEmail: resolved.hostEmail,
+      hasToken: Boolean(resolved.hostToken),
+      headerNames: Object.keys(resolved.headers),
+    };
+  }
 }
 
 // --- Command 1: `prozen publish` ---
@@ -699,14 +773,23 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
     throw new Error(`Document not found: ${resolvedDoc}`);
   }
 
-  const relayUrl = normalizeRelayUrl(options.relay.relayUrl);
+  const resolved = resolveEffectiveRelayConnection(options.relay, options.configDir);
+  const relayUrl = resolved.relayUrl;
   if (!relayUrl) {
-    throw new Error("Missing --relay URL (or PROZEN_RELAY_URL)");
+    throw new Error(
+      "Missing relay URL. Pass --relay <url>, set PROZEN_RELAY_URL, or run 'prozen relay config'.",
+    );
   }
-  if (!options.relay.hostToken) {
-    throw new Error("Missing --token (or PROZEN_RELAY_TOKEN)");
+  if (!resolved.hostToken) {
+    throw new Error(
+      "Missing host relay token. Pass --token <secret>, set PROZEN_RELAY_TOKEN, or run 'prozen relay config'.",
+    );
   }
-  const relay: RelayConnectionConfig = { ...options.relay, relayUrl };
+  const relay: RelayConnectionConfig = {
+    relayUrl,
+    hostToken: resolved.hostToken,
+    headers: resolved.headers,
+  };
 
   const existingRecord = findPublishedSession(resolvedDoc, options.configDir);
   let sessionId = options.sessionId?.trim();
@@ -804,7 +887,7 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
 
     if (!options.update || options.access || options.generateTokens) {
       accessPolicy = {
-        hostEmail: options.access?.hostEmail ?? process.env.PROZEN_HOST_EMAIL,
+        hostEmail: options.access?.hostEmail ?? resolved.hostEmail,
         editors: options.access?.editors ?? [],
         commenters: options.access?.commenters ?? [],
         viewers: options.access?.viewers ?? [],

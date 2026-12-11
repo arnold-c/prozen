@@ -14,6 +14,7 @@ import {
 } from "./quarto.ts";
 import { ProzenServer } from "./server.ts";
 import {
+  checkRelayStatus,
   fetchRelayLog,
   formatRevisionTreeAscii,
   parseExpiresSpec,
@@ -21,6 +22,15 @@ import {
   pullFromRelay,
   revokeRelaySession,
 } from "./relay-client.ts";
+import {
+  clearRelayConfig,
+  generateRelayToken,
+  getRelayConfigPath,
+  maskSecret,
+  parseHeaderSpec,
+  readRelayConfig,
+  saveRelayConfig,
+} from "./relay-config.ts";
 
 const VERSION = "0.1.0";
 const DEFAULT_PORT = 4343;
@@ -51,6 +61,7 @@ Usage:
   prozen pull <document.qmd|sessionId> [pull options]
   prozen log <document.qmd|sessionId> [log options]
   prozen revoke <document.qmd|sessionId> [revoke options]
+  prozen relay <config|status> [relay options]
 
 Preview Options:
   -p, --port <port>          Port to bind on (default: ${DEFAULT_PORT}, falling back to a free port if busy)
@@ -77,6 +88,11 @@ Remote Collaboration Commands (air-gapped Publish -> Collaborate -> Pull):
             (--branch, --rev, --dry-run, --jj, --allow-unsafe)
   log       Show the remote revision tree, branches, authors, and diff stats (--json)
   revoke    Immediately revoke a shared session on the relay
+  relay     Manage saved default relay profile and check relay health:
+              prozen relay config [--url <url>] [--token <secret> | --generate-token]
+                                  [--host-email <email>] [--header "Name: value"]
+                                  [--provider <name>] [--clear]
+              prozen relay status [--relay <url>] [--header "Name: value"]
 `);
 }
 
@@ -257,10 +273,11 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   }
 
   let target: string | null = null;
-  let relayUrl = process.env.PROZEN_RELAY_URL ?? "";
-  let hostToken = process.env.PROZEN_RELAY_TOKEN ?? "";
-  let cfAccessClientId = process.env.CF_ACCESS_CLIENT_ID;
-  let cfAccessClientSecret = process.env.CF_ACCESS_CLIENT_SECRET;
+  let relayUrl: string | undefined;
+  let hostToken: string | undefined;
+  const customHeaders: Record<string, string> = {};
+  let cfAccessClientId: string | undefined;
+  let cfAccessClientSecret: string | undefined;
   let sessionId: string | undefined;
   let update = false;
   let title: string | undefined;
@@ -268,7 +285,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let branchId: string | undefined;
   let revId: string | undefined;
   let updateAllBranches = true;
-  let hostEmail = process.env.PROZEN_HOST_EMAIL;
+  let hostEmail: string | undefined;
   const editors: string[] = [];
   const commenters: string[] = [];
   const viewers: string[] = [];
@@ -307,7 +324,10 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
 
     if (arg === "--relay") relayUrl = nextVal(arg);
     else if (arg === "--token") hostToken = nextVal(arg);
-    else if (arg === "--cf-client-id") cfAccessClientId = nextVal(arg);
+    else if (arg === "-H" || arg === "--header") {
+      const [hName, hVal] = parseHeaderSpec(nextVal(arg));
+      customHeaders[hName] = hVal;
+    } else if (arg === "--cf-client-id") cfAccessClientId = nextVal(arg);
     else if (arg === "--cf-client-secret") cfAccessClientSecret = nextVal(arg);
     else if (arg === "--session") sessionId = nextVal(arg);
     else if (arg === "--update") update = true;
@@ -387,7 +407,13 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
 
     const res = await publishToRelay({
       docPath: resolvedDoc,
-      relay: { relayUrl, hostToken, cfAccessClientId, cfAccessClientSecret },
+      relay: {
+        relayUrl,
+        hostToken,
+        headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      },
       sessionId,
       update,
       title,
@@ -439,8 +465,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     const res = await pullFromRelay({
       target,
       relay: {
-        relayUrl: relayUrl || undefined,
-        hostToken: hostToken || undefined,
+        relayUrl,
+        hostToken,
+        headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
         cfAccessClientId,
         cfAccessClientSecret,
       },
@@ -496,8 +523,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     const history = await fetchRelayLog({
       target,
       relay: {
-        relayUrl: relayUrl || undefined,
-        hostToken: hostToken || undefined,
+        relayUrl,
+        hostToken,
+        headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
         cfAccessClientId,
         cfAccessClientSecret,
       },
@@ -514,8 +542,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     const res = await revokeRelaySession({
       target,
       relay: {
-        relayUrl: relayUrl || undefined,
-        hostToken: hostToken || undefined,
+        relayUrl,
+        hostToken,
+        headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
         cfAccessClientId,
         cfAccessClientSecret,
       },
@@ -524,9 +553,171 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   }
 }
 
+async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
+  const action = argv[0];
+  if (!action || action === "-h" || action === "--help") {
+    printHelp();
+    return;
+  }
+
+  const rest = argv.slice(1);
+  if (action === "config") {
+    let url: string | undefined;
+    let token: string | undefined;
+    let generateToken = false;
+    let hostEmail: string | undefined;
+    let provider: string | undefined;
+    let clear = false;
+    let replaceHeaders = false;
+    const headers: Record<string, string> = {};
+    let cfId: string | undefined;
+    let cfSecret: string | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!;
+      const nextVal = (flag: string) => {
+        const v = rest[++i];
+        if (!v) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (arg === "--url" || arg === "--relay") url = nextVal(arg);
+      else if (arg === "--token") token = nextVal(arg);
+      else if (arg === "--generate-token") generateToken = true;
+      else if (arg === "--host-email") hostEmail = nextVal(arg);
+      else if (arg === "--provider") provider = nextVal(arg);
+      else if (arg === "-H" || arg === "--header") {
+        const [k, v] = parseHeaderSpec(nextVal(arg));
+        headers[k] = v;
+      } else if (arg === "--replace-headers") replaceHeaders = true;
+      else if (arg === "--cf-client-id") cfId = nextVal(arg);
+      else if (arg === "--cf-client-secret") cfSecret = nextVal(arg);
+      else if (arg === "--clear") clear = true;
+      else if (arg === "-h" || arg === "--help") {
+        printHelp();
+        return;
+      } else {
+        throw new Error(`Unknown option for "relay config": ${arg}`);
+      }
+    }
+
+    if (clear) {
+      const removed = clearRelayConfig();
+      console.log(
+        removed
+          ? `[prozen] Removed saved relay config (${getRelayConfigPath()}).`
+          : `[prozen] No saved relay config found at ${getRelayConfigPath()}.`,
+      );
+      return;
+    }
+
+    if (cfId && cfSecret) {
+      headers["CF-Access-Client-Id"] = cfId;
+      headers["CF-Access-Client-Secret"] = cfSecret;
+    }
+    if (generateToken) {
+      token = generateRelayToken();
+    }
+
+    const hasMutation =
+      url !== undefined ||
+      token !== undefined ||
+      hostEmail !== undefined ||
+      provider !== undefined ||
+      replaceHeaders ||
+      Object.keys(headers).length > 0;
+
+    if (!hasMutation) {
+      const current = readRelayConfig();
+      if (!current) {
+        console.log(`[prozen] No saved relay profile at ${getRelayConfigPath()}.`);
+        console.log(`Run: prozen relay config --url <https://...> --token <secret>`);
+        return;
+      }
+      console.log(`Saved relay profile (${getRelayConfigPath()}):`);
+      console.log(`  URL:        ${current.relayUrl || "(unset)"}`);
+      console.log(`  Token:      ${maskSecret(current.hostToken)}`);
+      console.log(`  Host Email: ${current.hostEmail ?? "(unset)"}`);
+      console.log(`  Provider:   ${current.provider ?? "(unspecified)"}`);
+      console.log(
+        `  Headers:    ${current.headers ? Object.keys(current.headers).join(", ") : "(none)"}`,
+      );
+      return;
+    }
+
+    const saved = saveRelayConfig({
+      relayUrl: url,
+      hostToken: token,
+      hostEmail,
+      provider,
+      headers: Object.keys(headers).length > 0 || replaceHeaders ? headers : undefined,
+      replaceHeaders,
+    });
+    console.log(`[prozen] Saved relay profile -> ${getRelayConfigPath()} (mode 0600)`);
+    console.log(`  URL:        ${saved.relayUrl || "(unset)"}`);
+    console.log(`  Token:      ${generateToken ? saved.hostToken : maskSecret(saved.hostToken)}`);
+    if (saved.hostEmail) console.log(`  Host Email: ${saved.hostEmail}`);
+    if (saved.provider) console.log(`  Provider:   ${saved.provider}`);
+    if (saved.headers) console.log(`  Headers:    ${Object.keys(saved.headers).join(", ")}`);
+    return;
+  }
+
+  if (action === "status") {
+    let relayUrl: string | undefined;
+    let hostToken: string | undefined;
+    const headers: Record<string, string> = {};
+    let cfId: string | undefined;
+    let cfSecret: string | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!;
+      const nextVal = (flag: string) => {
+        const v = rest[++i];
+        if (!v) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (arg === "--relay" || arg === "--url") relayUrl = nextVal(arg);
+      else if (arg === "--token") hostToken = nextVal(arg);
+      else if (arg === "-H" || arg === "--header") {
+        const [k, v] = parseHeaderSpec(nextVal(arg));
+        headers[k] = v;
+      } else if (arg === "--cf-client-id") cfId = nextVal(arg);
+      else if (arg === "--cf-client-secret") cfSecret = nextVal(arg);
+      else if (arg === "-h" || arg === "--help") {
+        printHelp();
+        return;
+      } else {
+        throw new Error(`Unknown option for "relay status": ${arg}`);
+      }
+    }
+
+    const st = await checkRelayStatus({
+      relayUrl,
+      hostToken,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      cfAccessClientId: cfId,
+      cfAccessClientSecret: cfSecret,
+    });
+
+    console.log(`Relay URL:     ${st.relayUrl || "(not configured)"}`);
+    console.log(`Health:        ${st.ok ? `OK (${st.mode})` : `UNREACHABLE / ERROR — ${st.error}`}`);
+    console.log(`Host Token:    ${st.hasToken ? "configured" : "missing"}`);
+    if (st.provider) console.log(`Provider:      ${st.provider}`);
+    if (st.hostEmail) console.log(`Host Email:    ${st.hostEmail}`);
+    if (st.headerNames.length > 0) console.log(`Auth Headers:  ${st.headerNames.join(", ")}`);
+    if (!st.ok) process.exit(1);
+    return;
+  }
+
+  throw new Error(`Unknown relay subcommand: "${action}" (expected: config, status)`);
+}
+
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   const first = rawArgv[0];
+  if (first === "relay") {
+    await runRelayAdminSubcommand(rawArgv.slice(1));
+    return;
+  }
   if (first === "publish" || first === "pull" || first === "log" || first === "revoke") {
     await runRelaySubcommand(first, rawArgv.slice(1));
     return;
