@@ -1680,6 +1680,10 @@ export class ProzenClient {
         if (encoding.length(replyEncoder) > 1) {
           this.sendBinary(encoding.toUint8Array(replyEncoder));
         }
+        if (syncMsgType === syncProtocol.messageYjsSyncStep1 && this.sandboxChannel) {
+          // Reply with our own Awareness so newly opened sibling panes/tabs see us immediately
+          this.sendBinary(encodeAwarenessUpdateFrame(this.awareness, [this.awareness.clientID]));
+        }
         if (syncMsgType === syncProtocol.messageYjsSyncStep2 && !this.crdtSynced) {
           this.onInitialCrdtSynced();
         }
@@ -2019,15 +2023,20 @@ export class ProzenClient {
       },
     });
 
-    const filesMap = getFilesMap(this.ydoc);
-    this.ydoc.transact(() => {
-      for (const [relFile, content] of Object.entries(config.files)) {
-        const yText = new Y.Text();
-        yText.insert(0, content);
-        filesMap.set(relFile, yText);
-        this.staleFiles.add(relFile);
-      }
-    }, REMOTE_WS_ORIGIN);
+    // Seed initial file contents using a deterministic clientID (1) so multiple sandbox
+    // tabs/iframes share identical Lamport IDs for the base document and never duplicate text on sync.
+    const seedDoc = new Y.Doc();
+    seedDoc.clientID = 1;
+    const seedFiles = getFilesMap(seedDoc);
+    for (const relFile of Object.keys(config.files).sort()) {
+      const yText = new Y.Text();
+      yText.insert(0, config.files[relFile] ?? "");
+      seedFiles.set(relFile, yText);
+    }
+    Y.applyUpdate(this.ydoc, Y.encodeStateAsUpdate(seedDoc), REMOTE_WS_ORIGIN);
+    for (const relFile of Object.keys(config.files)) {
+      this.staleFiles.add(relFile);
+    }
 
     this.onInitialCrdtSynced();
 

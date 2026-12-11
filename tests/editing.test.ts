@@ -579,6 +579,72 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
       client.resetLocalSandbox({ [file]: qmd.replace("Original prose.", "Reset prose.") });
       expect(doc.body.textContent).toContain("Reset prose.");
       expect(win.document.getElementById("live-widget")).toBe(widgetBefore);
+
+      // Two sandbox clients syncing over BroadcastChannel should NOT duplicate initial document text
+      const peers = new Set<(ev: { data: unknown }) => void>();
+      let sentFrames = 0;
+      class MockBroadcastChannel {
+        private handlers = new Set<(ev: { data: unknown }) => void>();
+        constructor(_name: string) {}
+        addEventListener(_type: string, fn: (ev: { data: unknown }) => void) {
+          this.handlers.add(fn);
+          peers.add(fn);
+        }
+        postMessage(data: unknown) {
+          sentFrames++;
+          for (const fn of peers) {
+            if (!this.handlers.has(fn)) {
+              fn({ data });
+            }
+          }
+        }
+        close() {
+          for (const fn of this.handlers) peers.delete(fn);
+        }
+      }
+      const prevBC = (globalThis as Record<string, unknown>).BroadcastChannel;
+      (globalThis as Record<string, unknown>).BroadcastChannel = MockBroadcastChannel;
+      try {
+        const alice = new ProzenClient({ autoConnect: false });
+        alice.bootLocalSandbox({
+          manifest,
+          files: { [file]: qmd },
+          userName: "Alice",
+          userColor: "#2563eb",
+          broadcastChannel: "test-demo",
+        });
+        const bob = new ProzenClient({ autoConnect: false });
+        bob.bootLocalSandbox({
+          manifest,
+          files: { [file]: qmd },
+          userName: "Bob",
+          userColor: "#059669",
+          broadcastChannel: "test-demo",
+        });
+        // Bounded message exchange (no SyncStep1 ping-pong)
+        expect(sentFrames).toBeLessThan(15);
+        // Neither doc duplicated the initial content
+        const aliceDocText = (alice as unknown as { ydoc: Y.Doc }).ydoc
+          .getMap<Y.Text>("files")
+          .get(file)!
+          .toString();
+        const bobDocText = (bob as unknown as { ydoc: Y.Doc }).ydoc
+          .getMap<Y.Text>("files")
+          .get(file)!
+          .toString();
+        expect(aliceDocText).toBe(qmd);
+        expect(bobDocText).toBe(qmd);
+        // Both peers see each other in Awareness
+        expect(
+          (alice as unknown as { awareness: awarenessProtocol.Awareness }).awareness.getStates()
+            .size,
+        ).toBe(2);
+        expect(
+          (bob as unknown as { awareness: awarenessProtocol.Awareness }).awareness.getStates().size,
+        ).toBe(2);
+      } finally {
+        (globalThis as Record<string, unknown>).BroadcastChannel = prevBC;
+      }
     } finally {
       win.close();
       for (const [k, v] of Object.entries(prevGlobals)) {
