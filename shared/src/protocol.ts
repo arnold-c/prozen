@@ -232,6 +232,16 @@ export interface LuaFilterSidecar {
   }>;
 }
 
+export interface RelaySessionIndexEntry {
+  sessionId: string;
+  rootFile: string;
+  title?: string;
+  revoked: boolean;
+  expiresAt?: string | null;
+  branchCount?: number;
+  updatedAt: string;
+}
+
 /** Discovery lockfile stored in $XDG_RUNTIME_DIR/prozen/sessions.json (or ~/.cache/prozen/sessions.json) */
 export interface SessionEntry {
   port: number;

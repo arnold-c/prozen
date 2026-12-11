@@ -114,12 +114,69 @@ export default {
       return Response.json({ error: "Method not allowed" }, { status: 405 });
     }
 
+    // Host Admin session index (`GET /admin/sessions`) backed by private R2 `_index/sessions/*.json`
+    if ((pathname === "/admin/sessions" || pathname === "/admin/sessions/") && req.method === "GET") {
+      const admin = verifyHostAdminRequest(req, {
+        hostSecret: env.PROZEN_HOST_SECRET,
+        hostEmail: env.PROZEN_HOST_EMAIL,
+      });
+      if (!admin.ok) {
+        return Response.json({ error: admin.error }, { status: admin.status });
+      }
+      const sessions: Array<Record<string, unknown>> = [];
+      if (env.ASSETS_BUCKET.list) {
+        let cursor: string | undefined;
+        for (let page = 0; page < 20; page++) {
+          const listed = await env.ASSETS_BUCKET.list({
+            prefix: "_index/sessions/",
+            cursor,
+            limit: 1000,
+          });
+          const entries = await Promise.all(
+            listed.objects.map(async (obj) => {
+              try {
+                const item = await env.ASSETS_BUCKET.get(obj.key);
+                if (!item) return null;
+                const buf = await item.arrayBuffer();
+                return JSON.parse(new TextDecoder().decode(buf)) as Record<string, unknown>;
+              } catch {
+                return null;
+              }
+            }),
+          );
+          for (const e of entries) {
+            if (e && typeof e.sessionId === "string") sessions.push(e);
+          }
+          if (!listed.truncated || !listed.cursor) break;
+          cursor = listed.cursor;
+        }
+      }
+      sessions.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
+      return Response.json({ sessions });
+    }
+
     // Host Admin session routes -> route to the session's dedicated Durable Object
     const adminSessionMatch = pathname.match(/^\/admin\/sessions\/([^/]+)/);
     if (adminSessionMatch) {
       const sessionId = adminSessionMatch[1]!;
       const id = env.PROZEN_SESSIONS.idFromName(sessionId);
-      return env.PROZEN_SESSIONS.get(id).fetch(req);
+      const res = await env.PROZEN_SESSIONS.get(id).fetch(req);
+      // Keep the lightweight private R2 session index updated on host mutations
+      if (res.ok && (req.method === "POST" || req.method === "PATCH" || req.method === "DELETE")) {
+        try {
+          const payload = (await res.clone().json()) as { summary?: Record<string, unknown> };
+          if (payload?.summary && typeof payload.summary.sessionId === "string") {
+            await env.ASSETS_BUCKET.put(
+              `_index/sessions/${sessionId}.json`,
+              JSON.stringify(payload.summary),
+              { httpMetadata: { contentType: "application/json" } },
+            );
+          }
+        } catch {
+          // Best-effort index update
+        }
+      }
+      return res;
     }
 
     // Collaborator session routes (`/s/:sessionId/...`) -> route to the session's Durable Object

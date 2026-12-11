@@ -6,6 +6,7 @@ import {
   type RelayHistoryPayload,
   type RelayRevisionDetail,
   type RelayRevisionSummary,
+  type RelaySessionIndexEntry,
   type RevisionDiffStats,
   type RevisionKind,
   CRDT_MSG_AWARENESS,
@@ -345,6 +346,28 @@ export class RelaySessionStore {
 
   public revoke(): void {
     this.updateAccessPolicy({ revoked: true });
+  }
+
+  public getSessionSummary(): RelaySessionIndexEntry {
+    const policy = this.getAccessPolicy();
+    const branches = this.listBranches();
+    const revRow = this.sql.exec<{ latest: string | null }>(
+      "SELECT MAX(created_at) AS latest FROM revisions",
+    )[0];
+    const updatedAt =
+      revRow?.latest ||
+      this.getMeta("updatedAt") ||
+      this.getMeta("createdAt") ||
+      new Date().toISOString();
+    return {
+      sessionId: this.getSessionId(),
+      rootFile: this.getRootFile(),
+      title: this.getTitle() || undefined,
+      revoked: Boolean(policy?.revoked),
+      expiresAt: policy?.expiresAt ?? null,
+      branchCount: branches.length,
+      updatedAt,
+    };
   }
 
   private storeFilesAsBlobs(files: Record<string, string>): Record<string, string> {

@@ -77,6 +77,64 @@ describe("Slice 3: Standalone binary relay deploy & export (Cloudflare + Docker)
     expect(healthRes.status).toBe(200);
     expect(await healthRes.json()).toEqual({ status: "ok", mode: "prozen-relay" });
 
+    // Verify GET /admin/sessions lists private R2 `_index/sessions/*.json` entries (host-secret gated)
+    const indexEntries = new Map<string, string>([
+      [
+        "_index/sessions/paper-a.json",
+        JSON.stringify({
+          sessionId: "paper-a",
+          rootFile: "paper.qmd",
+          revoked: false,
+          branchCount: 2,
+          updatedAt: "2026-12-11T05:00:00Z",
+        }),
+      ],
+      [
+        "_index/sessions/paper-b.json",
+        JSON.stringify({
+          sessionId: "paper-b",
+          rootFile: "paper.qmd",
+          revoked: true,
+          branchCount: 1,
+          updatedAt: "2026-12-11T06:00:00Z",
+        }),
+      ],
+    ]);
+    const indexEnv = {
+      PROZEN_HOST_SECRET: "super-secret-host-token-123456",
+      ASSETS_BUCKET: {
+        list: async (opts?: { prefix?: string }) => ({
+          objects: Array.from(indexEntries.keys())
+            .filter((k) => !opts?.prefix || k.startsWith(opts.prefix))
+            .map((key) => ({ key })),
+          truncated: false,
+        }),
+        get: async (key: string) => {
+          const raw = indexEntries.get(key);
+          if (!raw) return null;
+          const bytes = new TextEncoder().encode(raw);
+          return {
+            arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+          };
+        },
+      },
+    };
+    const unauthList = await workerMod.default.fetch(
+      new Request("https://prozen.lab.org/admin/sessions"),
+      indexEnv,
+    );
+    expect(unauthList.status).toBe(403);
+    const authList = await workerMod.default.fetch(
+      new Request("https://prozen.lab.org/admin/sessions", {
+        headers: { Authorization: "Bearer super-secret-host-token-123456" },
+      }),
+      indexEnv,
+    );
+    expect(authList.status).toBe(200);
+    const listJson = (await authList.json()) as { sessions: Array<{ sessionId: string; revoked: boolean }> };
+    expect(listJson.sessions.map((s) => s.sessionId)).toEqual(["paper-b", "paper-a"]);
+    expect(listJson.sessions[0]!.revoked).toBe(true);
+
     // Verify DELETE /admin/assets requires host secret and paginates R2 object deletion
     const r2Keys = new Set(["blob/aaa", "blob/bbb", "blob/ccc"]);
     const deletedBatches: Array<string | string[]> = [];

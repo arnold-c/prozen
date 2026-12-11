@@ -852,7 +852,10 @@ export class RelaySessionController {
           message: body.message,
         };
         const res = this.store.publishInitial(initInput);
-        return jsonResponse({ ok: true, mode: "created", ...res }, 201);
+        return jsonResponse(
+          { ok: true, mode: "created", ...res, summary: this.store.getSessionSummary() },
+          201,
+        );
       }
 
       if (body.accessPolicy) {
@@ -883,7 +886,12 @@ export class RelaySessionController {
         branches: this.store.listBranches(),
         latestRevision: res.revision,
       });
-      return jsonResponse({ ok: true, mode: "updated", ...res });
+      return jsonResponse({
+        ok: true,
+        mode: "updated",
+        ...res,
+        summary: this.store.getSessionSummary(),
+      });
     }
 
     if (!this.store.isInitialized()) {
@@ -912,7 +920,11 @@ export class RelaySessionController {
     if (pathname.endsWith("/access") && req.method === "PATCH") {
       const patch = (await req.json()) as Partial<SessionAccessPolicy>;
       const updated = this.store.updateAccessPolicy(patch);
-      return jsonResponse({ ok: true, accessPolicy: updated });
+      return jsonResponse({
+        ok: true,
+        accessPolicy: updated,
+        summary: this.store.getSessionSummary(),
+      });
     }
 
     // DELETE /admin/sessions/:id
@@ -924,7 +936,11 @@ export class RelaySessionController {
       for (const peer of Array.from(this.ssePeers.values())) {
         peer.close();
       }
-      return jsonResponse({ ok: true, revoked: true });
+      return jsonResponse({
+        ok: true,
+        revoked: true,
+        summary: this.store.getSessionSummary(),
+      });
     }
 
     return jsonResponse({ error: "Unknown admin route" }, 404);

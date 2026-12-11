@@ -2,7 +2,7 @@
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { getBundledAssets, LUA_FILTER_SOURCE } from "./assets.ts";
 import { findModifiedQmdFilesSince } from "./cache.ts";
-import { registerSession, unregisterSession } from "./lockfile.ts";
+import { canonicalPath, registerSession, unregisterSession } from "./lockfile.ts";
 import { extractManifest } from "./manifest.ts";
 import {
   type CacheLocation,
@@ -20,9 +20,12 @@ import {
   checkRelayStatus,
   fetchRelayLog,
   formatRevisionTreeAscii,
+  formatSessionListTable,
+  listRelaySessions,
   parseExpiresSpec,
   publishToRelay,
   pullFromRelay,
+  restoreRelaySession,
   revokeRelaySession,
 } from "./relay-client.ts";
 import {
@@ -67,9 +70,11 @@ function printHelp(): void {
 Usage:
   prozen <document.qmd> [options] [-- <quarto render args...>]
   prozen publish <document.qmd> [publish options]
+  prozen ls [document.qmd] [--json] [--local]
   prozen pull <document.qmd|sessionId> [pull options]
   prozen log <document.qmd|sessionId> [log options]
   prozen revoke <document.qmd|sessionId> [revoke options]
+  prozen restore <document.qmd|sessionId> [restore options]
   prozen relay <config|status|serve|deploy|destroy|export> [relay options]
 
 Preview Options:
@@ -91,12 +96,15 @@ Preview Options:
 
 Remote Collaboration Commands (air-gapped Publish -> Collaborate -> Pull):
   publish   Render locally and upload Pass-1 HTML, allowlisted assets, and prose to a Prozen Relay
-            (--relay, --token, --session, --update, --editors, --commenters, --viewers,
+            (--relay, --token, --session, --new, --update, --editors, --commenters, --viewers,
              --with-tokens, --require-token, --expires, --host-email, -m/--message)
+  ls        List published sessions (IDs, active/revoked status, document paths, and URLs)
+            ([document.qmd], --json, --local, --relay)
   pull      Download & locally verify prose-only edits, 3-way merge onto disk
-            (--branch, --rev, --dry-run, --jj, --allow-unsafe)
+            (--branch, --rev, --all-branches, --branch-prefix, --dry-run, --jj, --git, --allow-unsafe)
   log       Show the remote revision tree, branches, authors, and diff stats (--json)
-  revoke    Immediately revoke a shared session on the relay
+  revoke    Immediately revoke collaborator access (history remains pullable & restorable)
+  restore   Re-enable collaborator access on a revoked session (--expires)
   relay     Manage saved default relay profile, check health, or self-host a relay:
               prozen relay config [--url <url>] [--token <secret> | --generate-token]
                                   [--host-email <email>] [--header "Name: value"]
@@ -301,7 +309,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let cfAccessClientId: string | undefined;
   let cfAccessClientSecret: string | undefined;
   let sessionId: string | undefined;
+  let createNew = false;
   let update = false;
+  let localOnly = false;
   let title: string | undefined;
   let message: string | undefined;
   let branchId: string | undefined;
@@ -344,7 +354,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       return v;
     };
 
-    if (arg === "--relay") relayUrl = nextVal(arg);
+    if (arg === "--relay" || arg === "--url") relayUrl = nextVal(arg);
     else if (arg === "--token") hostToken = nextVal(arg);
     else if (arg === "-H" || arg === "--header") {
       const [hName, hVal] = parseHeaderSpec(nextVal(arg));
@@ -352,7 +362,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     } else if (arg === "--cf-client-id") cfAccessClientId = nextVal(arg);
     else if (arg === "--cf-client-secret") cfAccessClientSecret = nextVal(arg);
     else if (arg === "--session") sessionId = nextVal(arg);
+    else if (arg === "--new") createNew = true;
     else if (arg === "--update") update = true;
+    else if (arg === "--local") localOnly = true;
     else if (arg === "--title") title = nextVal(arg);
     else if (arg === "-m" || arg === "--message") message = nextVal(arg);
     else if (arg === "--branch" || arg === "-b") branchId = nextVal(arg);
@@ -414,6 +426,40 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else throw new Error(`Unexpected positional argument: ${arg}`);
   }
 
+  if (subcmd === "ls" || subcmd === "list") {
+    const listed = await listRelaySessions({
+      relay: {
+        relayUrl,
+        hostToken,
+        headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      },
+      localOnly,
+    });
+    let sessions = listed.sessions;
+    if (target) {
+      const resolvedTarget = resolve(target);
+      const canonTarget = canonicalPath(resolvedTarget);
+      sessions = sessions.filter(
+        (s) =>
+          s.sessionId === target ||
+          s.rootFile === canonTarget ||
+          s.rootFile === resolvedTarget ||
+          basename(s.rootFile) === target,
+      );
+    }
+    if (jsonOutput) {
+      console.log(JSON.stringify(sessions, null, 2));
+    } else {
+      console.log(formatSessionListTable(sessions));
+      if (listed.remoteError) {
+        console.error(`[prozen] Note: could not query remote relay index (${listed.remoteError}); showing local registry.`);
+      }
+    }
+    return;
+  }
+
   if (!target) {
     throw new Error(`Usage: prozen ${subcmd} <document.qmd|sessionId> [options]`);
   }
@@ -437,6 +483,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         cfAccessClientSecret,
       },
       sessionId,
+      createNew,
       update,
       title,
       message,
@@ -571,7 +618,30 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         cfAccessClientSecret,
       },
     });
-    console.log(`[prozen] Revoked remote session "${res.sessionId}". Collaborator links are now disabled.`);
+    console.log(
+      `[prozen] Revoked remote session "${res.sessionId}". Collaborator links are disabled (history remains pullable; run 'prozen restore ${res.sessionId}' to re-enable).`,
+    );
+    return;
+  }
+
+  if (subcmd === "restore") {
+    const res = await restoreRelaySession({
+      target,
+      expiresAt,
+      relay: {
+        relayUrl,
+        hostToken,
+        headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      },
+    });
+    console.log(`[prozen] Restored remote session "${res.sessionId}". Collaborator access is re-enabled.`);
+    console.log(`  Session URL: ${res.shareUrl}`);
+    if (res.editUrl) console.log(`  Editor URL:    ${res.editUrl}`);
+    if (res.commentUrl) console.log(`  Commenter URL: ${res.commentUrl}`);
+    if (res.viewUrl) console.log(`  Viewer URL:    ${res.viewUrl}`);
+    return;
   }
 }
 
@@ -1137,7 +1207,15 @@ async function main(): Promise<void> {
     await runRelayAdminSubcommand(rawArgv.slice(1));
     return;
   }
-  if (first === "publish" || first === "pull" || first === "log" || first === "revoke") {
+  if (
+    first === "publish" ||
+    first === "ls" ||
+    first === "list" ||
+    first === "pull" ||
+    first === "log" ||
+    first === "revoke" ||
+    first === "restore"
+  ) {
     await runRelaySubcommand(first, rawArgv.slice(1));
     return;
   }

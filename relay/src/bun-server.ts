@@ -242,6 +242,17 @@ export class BunRelayServer {
       return Response.json({ error: "Method not allowed" }, { status: 405 });
     }
 
+    // Host Admin session index (`GET /admin/sessions`)
+    if ((pathname === "/admin/sessions" || pathname === "/admin/sessions/") && req.method === "GET") {
+      const admin = verifyHostAdminRequest(req, this.auth);
+      if (!admin.ok) return Response.json({ error: admin.error }, { status: admin.status });
+      const sessions = Array.from(this.sessions.values())
+        .filter((e) => e.controller.store.isInitialized())
+        .map((e) => e.controller.store.getSessionSummary())
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return Response.json({ sessions });
+    }
+
     // Admin session endpoints (`/admin/sessions/:id/...`)
     const adminSessionMatch = pathname.match(/^\/admin\/sessions\/([^/]+)/);
     if (adminSessionMatch) {

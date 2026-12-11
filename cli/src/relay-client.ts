@@ -13,6 +13,7 @@ import {
   type ProzenCommentAnchor,
   type RelayHistoryPayload,
   type RelayRevisionSummary,
+  type RelaySessionIndexEntry,
   computeFileDiffStats,
   computeUnifiedDiff,
   isSafeWatchedFilePath,
@@ -60,16 +61,58 @@ export interface PublishedSessionRecord {
   rootFile: string;
   docDir: string;
   serveRoot?: string;
+  title?: string;
   createdAt: string;
   updatedAt: string;
+  revoked?: boolean;
+  revokedAt?: string;
   editToken?: string;
   commentToken?: string;
   viewToken?: string;
 }
 
 export interface PublishedRegistry {
-  version: 1;
+  version: 2;
+  /** Keyed by `sessionId` (auto-migrated from v1 `canonRoot`-keyed registries) */
   sessions: Record<string, PublishedSessionRecord>;
+}
+
+export interface ListedRelaySession {
+  sessionId: string;
+  relayUrl: string;
+  shareUrl: string;
+  rootFile: string;
+  title?: string;
+  status: "active" | "revoked" | "expired";
+  revoked: boolean;
+  expiresAt?: string | null;
+  branchCount?: number;
+  updatedAt: string;
+  source: "local+remote" | "local" | "remote";
+  hasTokens: boolean;
+}
+
+export interface ListSessionsOptions {
+  relay?: Partial<RelayConnectionConfig>;
+  localOnly?: boolean;
+  configDir?: string;
+}
+
+export interface RestoreSessionOptions {
+  target: string;
+  relay?: Partial<RelayConnectionConfig>;
+  expiresAt?: string | null;
+  configDir?: string;
+}
+
+export interface RestoreSessionResult {
+  sessionId: string;
+  relayUrl: string;
+  shareUrl: string;
+  editUrl?: string;
+  commentUrl?: string;
+  viewUrl?: string;
+  restored: boolean;
 }
 
 export interface CollectedAsset {
@@ -101,6 +144,7 @@ export interface PublishToRelayOptions {
   docPath: string;
   relay?: Partial<RelayConnectionConfig>;
   sessionId?: string;
+  createNew?: boolean;
   update?: boolean;
   title?: string;
   message?: string;
@@ -292,34 +336,43 @@ export function getPublishedRegistryPath(configDir?: string): string {
 export function readPublishedRegistry(configDir?: string): PublishedRegistry {
   const regPath = getPublishedRegistryPath(configDir);
   if (!existsSync(regPath)) {
-    return { version: 1, sessions: {} };
+    return { version: 2, sessions: {} };
   }
   try {
-    const raw = JSON.parse(readFileSync(regPath, "utf8")) as Partial<PublishedRegistry>;
+    const raw = JSON.parse(readFileSync(regPath, "utf8")) as {
+      version?: number;
+      sessions?: Record<string, PublishedSessionRecord>;
+    };
     if (raw && raw.sessions && typeof raw.sessions === "object") {
-      return { version: 1, sessions: raw.sessions };
+      const normalized: Record<string, PublishedSessionRecord> = {};
+      for (const rec of Object.values(raw.sessions)) {
+        if (!rec || typeof rec.sessionId !== "string" || !rec.sessionId) continue;
+        normalized[rec.sessionId] = rec;
+      }
+      return { version: 2, sessions: normalized };
     }
   } catch {
     // Corrupted registry — treat as empty
   }
-  return { version: 1, sessions: {} };
+  return { version: 2, sessions: {} };
 }
 
 function writePublishedRegistry(reg: PublishedRegistry, configDir?: string): void {
   const regPath = getPublishedRegistryPath(configDir);
   mkdirSync(dirname(regPath), { recursive: true });
   const tmpPath = `${regPath}.${process.pid}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(reg, null, 2), "utf8");
+  writeFileSync(tmpPath, JSON.stringify({ version: 2, sessions: reg.sessions }, null, 2), "utf8");
   renameSync(tmpPath, regPath);
 }
 
 export function savePublishedSession(record: PublishedSessionRecord, configDir?: string): void {
   const reg = readPublishedRegistry(configDir);
-  const canonRoot = canonicalPath(record.rootFile);
-  reg.sessions[canonRoot] = {
+  const canonRoot = record.rootFile ? canonicalPath(record.rootFile) : "";
+  reg.sessions[record.sessionId] = {
     ...record,
+    relayUrl: normalizeRelayUrl(record.relayUrl),
     rootFile: canonRoot,
-    docDir: canonicalPath(record.docDir),
+    docDir: record.docDir ? canonicalPath(record.docDir) : "",
     serveRoot: record.serveRoot ? canonicalPath(record.serveRoot) : undefined,
   };
   writePublishedRegistry(reg, configDir);
@@ -330,7 +383,11 @@ export function removePublishedSession(sessionIdOrDocPath: string, configDir?: s
   let removed = false;
   const maybeCanon = existsSync(sessionIdOrDocPath) ? canonicalPath(sessionIdOrDocPath) : null;
   for (const [k, rec] of Object.entries(reg.sessions)) {
-    if (rec.sessionId === sessionIdOrDocPath || (maybeCanon && k === maybeCanon)) {
+    if (
+      k === sessionIdOrDocPath ||
+      rec.sessionId === sessionIdOrDocPath ||
+      (maybeCanon && rec.rootFile === maybeCanon)
+    ) {
       delete reg.sessions[k];
       removed = true;
     }
@@ -358,23 +415,47 @@ export function removePublishedSessionsByRelayUrl(relayUrl: string, configDir?: 
   return removedCount;
 }
 
+export function findPublishedSessionsForTarget(
+  sessionIdOrDocPath: string,
+  configDir?: string,
+): PublishedSessionRecord[] {
+  const reg = readPublishedRegistry(configDir);
+  const entries = Object.values(reg.sessions);
+
+  // 1. Exact sessionId match is always unique
+  const byId = reg.sessions[sessionIdOrDocPath] ?? entries.find((e) => e.sessionId === sessionIdOrDocPath);
+  if (byId) return [byId];
+
+  // 2. Canonical file path match (may return multiple instances if file was published multiple times)
+  const resolved = resolve(sessionIdOrDocPath);
+  const canon = canonicalPath(resolved);
+  return entries
+    .filter((e) => e.rootFile && (e.rootFile === canon || e.rootFile === resolved))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 export function findPublishedSession(
   sessionIdOrDocPath: string,
   configDir?: string,
 ): PublishedSessionRecord | null {
-  const reg = readPublishedRegistry(configDir);
-  const entries = Object.values(reg.sessions);
+  const matches = findPublishedSessionsForTarget(sessionIdOrDocPath, configDir);
+  return matches[0] ?? null;
+}
 
-  // 1. Exact sessionId match
-  const byId = entries.find((e) => e.sessionId === sessionIdOrDocPath);
-  if (byId) return byId;
-
-  // 2. Canonical file path match
-  const resolved = resolve(sessionIdOrDocPath);
-  const canon = canonicalPath(resolved);
-  if (reg.sessions[canon]) return reg.sessions[canon]!;
-  const byRoot = entries.find((e) => e.rootFile === canon || e.rootFile === resolved);
-  return byRoot ?? null;
+function formatAmbiguousSessionsError(
+  target: string,
+  matches: PublishedSessionRecord[],
+  commandHint: string,
+): Error {
+  const lines = [
+    `Multiple Prozen sessions exist for "${target}" (${matches.length} instances):`,
+    ...matches.map(
+      (m) =>
+        `  • ${m.sessionId} [${m.revoked ? "revoked" : "active"}] (${m.relayUrl})`,
+    ),
+    `Run 'prozen ls' and pass the specific session ID instead (e.g. '${commandHint.replace("<id>", matches[0]!.sessionId)}').`,
+  ];
+  return new Error(lines.join("\n"));
 }
 
 // --- Allowlisted Referenced Pass-1 Asset Collector ---
@@ -673,6 +754,7 @@ async function uploadBlobIfMissing(
 
 function resolveRelayConfigForTarget(
   target: string,
+  commandName: string,
   override?: Partial<RelayConnectionConfig>,
   configDir?: string,
 ): {
@@ -681,7 +763,11 @@ function resolveRelayConfigForTarget(
   resolved: ResolvedRelayConnection;
   record: PublishedSessionRecord | null;
 } {
-  const record = findPublishedSession(target, configDir);
+  const matches = findPublishedSessionsForTarget(target, configDir);
+  if (matches.length > 1) {
+    throw formatAmbiguousSessionsError(target, matches, `prozen ${commandName} <id>`);
+  }
+  const record = matches[0] ?? null;
   const sessionId = record?.sessionId ?? target;
   const resolved = resolveEffectiveRelayConnection(
     {
@@ -808,18 +894,55 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
     headers: resolved.headers,
   };
 
-  const existingRecord = findPublishedSession(resolvedDoc, options.configDir);
+  const allDocMatches = findPublishedSessionsForTarget(resolvedDoc, options.configDir);
+  let existingRecord: PublishedSessionRecord | null = null;
   let sessionId = options.sessionId?.trim();
-  if (!sessionId) {
-    if (options.update) {
-      if (!existingRecord) {
-        throw new Error(
-          `No published session found for ${resolvedDoc}. Publish it first or specify --session <id>.`,
-        );
-      }
+
+  if (sessionId) {
+    existingRecord = findPublishedSession(sessionId, options.configDir);
+  } else if (options.createNew) {
+    const existingIds = new Set(Object.keys(readPublishedRegistry(options.configDir).sessions));
+    do {
+      sessionId = makeSessionSlug(resolvedDoc);
+    } while (existingIds.has(sessionId));
+    existingRecord = null;
+  } else if (options.update) {
+    if (allDocMatches.length === 0) {
+      throw new Error(
+        `No published session found for ${resolvedDoc}. Publish it first or specify --session <id>.`,
+      );
+    }
+    if (allDocMatches.length > 1) {
+      throw formatAmbiguousSessionsError(
+        resolvedDoc,
+        allDocMatches,
+        `prozen publish ${options.docPath} --update --session <id>`,
+      );
+    }
+    existingRecord = allDocMatches[0]!;
+    sessionId = existingRecord.sessionId;
+  } else {
+    const activeMatches = allDocMatches.filter((m) => !m.revoked);
+    if (activeMatches.length > 1) {
+      throw formatAmbiguousSessionsError(
+        resolvedDoc,
+        activeMatches,
+        `prozen publish ${options.docPath} --session <id>`,
+      );
+    }
+    if (activeMatches.length === 1) {
+      existingRecord = activeMatches[0]!;
       sessionId = existingRecord.sessionId;
     } else {
-      sessionId = existingRecord?.sessionId ?? makeSessionSlug(resolvedDoc);
+      const existingIds = new Set(Object.keys(readPublishedRegistry(options.configDir).sessions));
+      do {
+        sessionId = makeSessionSlug(resolvedDoc);
+      } while (existingIds.has(sessionId));
+      if (allDocMatches.length > 0) {
+        options.onLog?.(
+          `Creating new session "${sessionId}" (note: ${allDocMatches.length} revoked session(s) also exist for this file; run 'prozen ls' or 'prozen restore <id>' to manage them).`,
+        );
+      }
     }
   }
 
@@ -958,8 +1081,11 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
         rootFile: resolvedDoc,
         docDir: pass1.shadow.docDir,
         serveRoot: pass1.shadow.serveRoot,
+        title: options.title ?? basename(resolvedDoc, extname(resolvedDoc)),
         createdAt: existingRecord?.createdAt ?? nowIso,
         updatedAt: nowIso,
+        revoked: pubJson.mode === "created" ? false : existingRecord?.revoked ?? false,
+        revokedAt: pubJson.mode === "created" ? undefined : existingRecord?.revokedAt,
         editToken,
         commentToken,
         viewToken,
@@ -994,6 +1120,7 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
 export async function pullFromRelay(options: PullFromRelayOptions): Promise<PullFromRelayResult> {
   const { sessionId, relay, record } = resolveRelayConfigForTarget(
     options.target,
+    "pull",
     options.relay,
     options.configDir,
   );
@@ -1135,6 +1262,7 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
 export async function fetchRelayLog(options: FetchLogOptions): Promise<RelayHistoryPayload> {
   const { sessionId, relay } = resolveRelayConfigForTarget(
     options.target,
+    "log",
     options.relay,
     options.configDir,
   );
@@ -1225,8 +1353,9 @@ export async function revokeRelaySession(options: RevokeSessionOptions): Promise
   sessionId: string;
   revoked: boolean;
 }> {
-  const { sessionId, relay } = resolveRelayConfigForTarget(
+  const { sessionId, relay, record } = resolveRelayConfigForTarget(
     options.target,
+    "revoke",
     options.relay,
     options.configDir,
   );
@@ -1241,6 +1370,235 @@ export async function revokeRelaySession(options: RevokeSessionOptions): Promise
     const errText = await res.text().catch(() => "");
     throw new Error(`Relay revoke failed (${res.status}): ${errText}`);
   }
-  removePublishedSession(sessionId, options.configDir);
+  const body = (await res.json().catch(() => null)) as
+    | { summary?: RelaySessionIndexEntry }
+    | null;
+  const nowIso = new Date().toISOString();
+  if (record) {
+    savePublishedSession(
+      {
+        ...record,
+        revoked: true,
+        revokedAt: nowIso,
+        updatedAt: nowIso,
+      },
+      options.configDir,
+    );
+  } else {
+    savePublishedSession(
+      {
+        sessionId,
+        relayUrl: relay.relayUrl,
+        rootFile: body?.summary?.rootFile ?? "",
+        docDir: "",
+        title: body?.summary?.title,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        revoked: true,
+        revokedAt: nowIso,
+      },
+      options.configDir,
+    );
+  }
   return { sessionId, revoked: true };
+}
+
+// --- Command 5: `prozen restore` ---
+
+export async function restoreRelaySession(
+  options: RestoreSessionOptions,
+): Promise<RestoreSessionResult> {
+  const { sessionId, relay, record } = resolveRelayConfigForTarget(
+    options.target,
+    "restore",
+    options.relay,
+    options.configDir,
+  );
+  const patch: Record<string, unknown> = { revoked: false };
+  if (options.expiresAt !== undefined) {
+    patch.expiresAt = options.expiresAt;
+  }
+
+  const res = await fetch(
+    `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/access`,
+    {
+      method: "PATCH",
+      headers: buildAdminHeaders(relay, { "Content-Type": "application/json" }),
+      body: JSON.stringify(patch),
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Relay restore failed (${res.status}): ${errText}`);
+  }
+
+  const body = (await res.json().catch(() => null)) as
+    | {
+        accessPolicy?: { editToken?: string; commentToken?: string; viewToken?: string };
+        summary?: RelaySessionIndexEntry;
+      }
+    | null;
+  const nowIso = new Date().toISOString();
+  const editToken = body?.accessPolicy?.editToken ?? record?.editToken;
+  const commentToken = body?.accessPolicy?.commentToken ?? record?.commentToken;
+  const viewToken = body?.accessPolicy?.viewToken ?? record?.viewToken;
+
+  savePublishedSession(
+    {
+      sessionId,
+      relayUrl: relay.relayUrl,
+      rootFile: record?.rootFile || body?.summary?.rootFile || "",
+      docDir: record?.docDir ?? "",
+      serveRoot: record?.serveRoot,
+      title: record?.title || body?.summary?.title,
+      createdAt: record?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      revoked: false,
+      revokedAt: undefined,
+      editToken,
+      commentToken,
+      viewToken,
+    },
+    options.configDir,
+  );
+
+  const shareUrl = `${relay.relayUrl}/s/${encodeURIComponent(sessionId)}`;
+  return {
+    sessionId,
+    relayUrl: relay.relayUrl,
+    shareUrl,
+    editUrl: editToken ? `${shareUrl}?token=${encodeURIComponent(editToken)}` : undefined,
+    commentUrl: commentToken ? `${shareUrl}?token=${encodeURIComponent(commentToken)}` : undefined,
+    viewUrl: viewToken ? `${shareUrl}?token=${encodeURIComponent(viewToken)}` : undefined,
+    restored: true,
+  };
+}
+
+// --- Command 6: `prozen ls` ---
+
+function computeSessionStatus(
+  revoked: boolean,
+  expiresAt?: string | null,
+): "active" | "revoked" | "expired" {
+  if (revoked) return "revoked";
+  if (expiresAt) {
+    const exp = Date.parse(expiresAt);
+    if (Number.isFinite(exp) && exp <= Date.now()) return "expired";
+  }
+  return "active";
+}
+
+export async function listRelaySessions(
+  options: ListSessionsOptions = {},
+): Promise<{
+  sessions: ListedRelaySession[];
+  remoteChecked: boolean;
+  remoteError?: string;
+}> {
+  const reg = readPublishedRegistry(options.configDir);
+  const byId = new Map<string, ListedRelaySession>();
+
+  for (const rec of Object.values(reg.sessions)) {
+    const relayUrl = normalizeRelayUrl(rec.relayUrl);
+    const shareUrl = relayUrl
+      ? `${relayUrl}/s/${encodeURIComponent(rec.sessionId)}`
+      : `/s/${encodeURIComponent(rec.sessionId)}`;
+    const revoked = Boolean(rec.revoked);
+    byId.set(rec.sessionId, {
+      sessionId: rec.sessionId,
+      relayUrl,
+      shareUrl,
+      rootFile: rec.rootFile || rec.title || "(unknown)",
+      title: rec.title,
+      status: computeSessionStatus(revoked),
+      revoked,
+      updatedAt: rec.updatedAt,
+      source: "local",
+      hasTokens: Boolean(rec.editToken || rec.commentToken || rec.viewToken),
+    });
+  }
+
+  let remoteChecked = false;
+  let remoteError: string | undefined;
+
+  if (!options.localOnly) {
+    const resolved = resolveEffectiveRelayConnection(options.relay, options.configDir);
+    if (resolved.relayUrl && resolved.hostToken) {
+      try {
+        const res = await fetch(`${resolved.relayUrl}/admin/sessions`, {
+          method: "GET",
+          headers: buildAdminHeaders({
+            relayUrl: resolved.relayUrl,
+            hostToken: resolved.hostToken,
+            headers: resolved.headers,
+          }),
+        });
+        if (res.ok) {
+          remoteChecked = true;
+          const payload = (await res.json()) as { sessions?: RelaySessionIndexEntry[] };
+          for (const entry of payload.sessions ?? []) {
+            if (!entry || typeof entry.sessionId !== "string") continue;
+            const existing = byId.get(entry.sessionId);
+            const shareUrl = `${resolved.relayUrl}/s/${encodeURIComponent(entry.sessionId)}`;
+            const status = computeSessionStatus(Boolean(entry.revoked), entry.expiresAt);
+            byId.set(entry.sessionId, {
+              sessionId: entry.sessionId,
+              relayUrl: resolved.relayUrl,
+              shareUrl,
+              rootFile: existing?.rootFile || entry.rootFile || "(unknown)",
+              title: entry.title ?? existing?.title,
+              status,
+              revoked: Boolean(entry.revoked),
+              expiresAt: entry.expiresAt ?? null,
+              branchCount: entry.branchCount,
+              updatedAt: entry.updatedAt || existing?.updatedAt || "",
+              source: existing ? "local+remote" : "remote",
+              hasTokens: existing?.hasTokens ?? false,
+            });
+          }
+        } else if (res.status !== 404) {
+          remoteError = `Remote relay returned HTTP ${res.status}`;
+        }
+      } catch (err) {
+        remoteError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  const statusOrder: Record<ListedRelaySession["status"], number> = {
+    active: 0,
+    expired: 1,
+    revoked: 2,
+  };
+  const sessions = Array.from(byId.values()).sort((a, b) => {
+    const sDiff = statusOrder[a.status] - statusOrder[b.status];
+    if (sDiff !== 0) return sDiff;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+
+  return { sessions, remoteChecked, remoteError };
+}
+
+export function formatSessionListTable(sessions: ListedRelaySession[]): string {
+  if (sessions.length === 0) {
+    return "No published Prozen sessions found.\nPublish a document with: prozen publish <document.qmd>";
+  }
+  const rows = sessions.map((s) => {
+    const branches = typeof s.branchCount === "number" ? `${s.branchCount} br` : "-";
+    const doc = s.rootFile.startsWith(process.cwd() + "/")
+      ? s.rootFile.slice(process.cwd().length + 1)
+      : s.rootFile;
+    return [s.sessionId, s.status, branches, doc, s.shareUrl];
+  });
+  const headers = ["SESSION ID", "STATUS", "BRANCHES", "DOCUMENT", "URL"];
+  const widths = headers.map((h, i) =>
+    Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)),
+  );
+  const pad = (cols: string[]) =>
+    cols.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd();
+  return [
+    pad(headers),
+    pad(widths.map((w) => "-".repeat(w))),
+    ...rows.map((r) => pad(r)),
+  ].join("\n");
 }

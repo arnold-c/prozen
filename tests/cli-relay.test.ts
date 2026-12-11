@@ -19,9 +19,12 @@ import {
   fetchRelayLog,
   findPublishedSession,
   formatRevisionTreeAscii,
+  formatSessionListTable,
+  listRelaySessions,
   parseExpiresSpec,
   publishToRelay,
   pullFromRelay,
+  restoreRelaySession,
   revokeRelaySession,
 } from "../cli/src/relay-client.ts";
 import { BunRelayServer } from "../relay/src/bun-server.ts";
@@ -373,19 +376,93 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
       "Host updated overview locally while collaborators worked.",
     );
 
-    // 7. Revoke session -> collaborator gets 410 Gone and local registry entry is removed
+    // 7. Revoke session -> collaborator gets 410 Gone, local record stays marked revoked
+    //    so host can still pull, inspect log, list, or restore by file path!
     const revRes = await revokeRelaySession({
       target: paperPath,
       relay: { hostToken },
       configDir,
     });
     expect(revRes.revoked).toBe(true);
-    expect(findPublishedSession(paperPath, configDir)).toBeNull();
+    expect(findPublishedSession(paperPath, configDir)?.revoked).toBe(true);
 
     const afterRevoke = await fetch(
       `${relay.url}/s/${pub1.sessionId}?token=${encodeURIComponent(editToken)}`,
     );
     expect(afterRevoke.status).toBe(410);
+
+    // Host can still pull & view log while collaborator access is revoked
+    const pullWhileRevoked = await pullFromRelay({
+      target: paperPath,
+      relay: { hostToken },
+      dryRun: true,
+      configDir,
+    });
+    expect(pullWhileRevoked.sessionId).toBe(pub1.sessionId);
+
+    // `prozen ls` lists the revoked session from both local registry & remote index
+    const listedRevoked = await listRelaySessions({
+      relay: { relayUrl: relay.url, hostToken },
+      configDir,
+    });
+    expect(listedRevoked.remoteChecked).toBe(true);
+    expect(listedRevoked.sessions.length).toBe(1);
+    expect(listedRevoked.sessions[0]!.sessionId).toBe(pub1.sessionId);
+    expect(listedRevoked.sessions[0]!.status).toBe("revoked");
+    expect(listedRevoked.sessions[0]!.source).toBe("local+remote");
+    expect(formatSessionListTable(listedRevoked.sessions)).toContain(pub1.sessionId);
+
+    // 8. Restore session -> re-enables collaborator access with history intact
+    const restRes = await restoreRelaySession({
+      target: paperPath,
+      relay: { hostToken },
+      configDir,
+    });
+    expect(restRes.restored).toBe(true);
+    expect(restRes.sessionId).toBe(pub1.sessionId);
+    expect(findPublishedSession(paperPath, configDir)?.revoked).toBe(false);
+
+    const afterRestore = await fetch(
+      `${relay.url}/s/${pub1.sessionId}?token=${encodeURIComponent(editToken)}`,
+      { redirect: "manual" },
+    );
+    expect([200, 302]).toContain(afterRestore.status);
+
+    // 9. Multi-session disambiguation: creating a 2nd session for the same file forces explicit sessionId
+    const pubSecond = await publishToRelay({
+      docPath: paperPath,
+      relay: { relayUrl: relay.url, hostToken },
+      createNew: true,
+      reuseHtmlPath: htmlPath,
+      generateTokens: true,
+      configDir,
+    });
+    expect(pubSecond.sessionId).not.toBe(pub1.sessionId);
+
+    const listedBoth = await listRelaySessions({
+      relay: { relayUrl: relay.url, hostToken },
+      configDir,
+    });
+    expect(listedBoth.sessions.length).toBe(2);
+
+    await expect(
+      revokeRelaySession({ target: paperPath, relay: { hostToken }, configDir }),
+    ).rejects.toThrow(/Multiple Prozen sessions exist.*prozen ls/s);
+    await expect(
+      restoreRelaySession({ target: paperPath, relay: { hostToken }, configDir }),
+    ).rejects.toThrow(/Multiple Prozen sessions exist.*prozen ls/s);
+    await expect(
+      pullFromRelay({ target: paperPath, relay: { hostToken }, dryRun: true, configDir }),
+    ).rejects.toThrow(/Multiple Prozen sessions exist.*prozen ls/s);
+
+    // Passing the explicit sessionId from `prozen ls` works cleanly!
+    const revSecond = await revokeRelaySession({
+      target: pubSecond.sessionId,
+      relay: { hostToken },
+      configDir,
+    });
+    expect(revSecond.sessionId).toBe(pubSecond.sessionId);
+    expect(revSecond.revoked).toBe(true);
   });
 
   test("local pullFromRelay rejects tampered code cells or unexpected files from a compromised relay", async () => {
