@@ -76,12 +76,15 @@ export interface InjectRelayHtmlOptions {
   sessionId: string;
   branchId: string;
   allowedAssets: Record<string, unknown>;
+  /** Short content hash appended as `?v=` on client.js/client.css to prevent stale browser cache across deploys */
+  assetVersion?: string;
 }
 
 export function injectRelayClientRuntime(html: string, opts: InjectRelayHtmlOptions): string {
   const base = opts.basePath.replace(/\/+$/, "");
   const rewritten = rewriteRelayAssetUrls(html, base, opts.allowedAssets);
   const needsKatexCss = !/katex(?:\.min)?\.css/i.test(rewritten);
+  const vQuery = opts.assetVersion ? `?v=${encodeURIComponent(opts.assetVersion)}` : "";
 
   const metaTags = [
     `<meta name="prozen-mode" content="relay" />`,
@@ -92,8 +95,8 @@ export function injectRelayClientRuntime(html: string, opts: InjectRelayHtmlOpti
 
   const assetTags = [
     needsKatexCss ? `<link rel="stylesheet" href="${base}/__prozen/katex/katex.min.css" />` : "",
-    `<link rel="stylesheet" href="${base}/__prozen/client.css" />`,
-    `<script src="${base}/__prozen/client.js" defer></script>`,
+    `<link rel="stylesheet" href="${base}/__prozen/client.css${vQuery}" />`,
+    `<script src="${base}/__prozen/client.js${vQuery}" defer></script>`,
   ]
     .filter(Boolean)
     .join("\n");

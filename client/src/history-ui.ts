@@ -164,30 +164,28 @@ export function buildActiveBranchTimeline(
   const colorByBranchId = new Map<string, string>();
   orderedBranches.forEach((b, idx) => colorByBranchId.set(b.id, laneColor(idx)));
 
-  // Map each alternative branch to its originating ancestor on the active lineage (depth 1)
+  // Map each alternative branch to its exact lowest common ancestor (LCA) on the active lineage
   const nestedByRevId = new Map<string, NestedBranchFork[]>();
   for (const b of orderedBranches) {
     if (activeBranch && b.id === activeBranch.id) continue;
 
-    // Count commits on branch `b` up to its divergence point on the active lineage
+    // Walk up from `b.headRevisionId` until hitting the first revision on the active lineage.
+    // This finds the true divergence point even when viewing a feature branch relative to `main`
+    // (whose `baseRevisionId` is the initial root rather than the feature branch's fork point).
     let anchorRevId: string | null = null;
-    let direct = false;
-
-    if (lineageSet.has(b.baseRevisionId)) {
-      anchorRevId = b.baseRevisionId;
-      direct = true;
-    } else {
-      // Walk up from baseRevisionId (or headRevisionId) until hitting the active lineage
-      const seen = new Set<string>();
-      let walk: string | null = b.baseRevisionId || b.headRevisionId;
-      while (walk && !seen.has(walk)) {
-        seen.add(walk);
-        if (lineageSet.has(walk)) {
-          anchorRevId = walk;
-          break;
-        }
-        walk = revById.get(walk)?.parentId ?? null;
+    let commitCount = 0;
+    const seenWalk = new Set<string>();
+    let walk: string | null = b.headRevisionId;
+    while (walk && !seenWalk.has(walk)) {
+      seenWalk.add(walk);
+      if (lineageSet.has(walk)) {
+        anchorRevId = walk;
+        break;
       }
+      const rev = revById.get(walk);
+      if (!rev) break;
+      commitCount++;
+      walk = rev.parentId;
     }
 
     if (!anchorRevId && lineage.length > 0) {
@@ -196,17 +194,9 @@ export function buildActiveBranchTimeline(
     }
     if (!anchorRevId) continue;
 
-    // Count how many revisions exist on branch `b` past `anchorRevId`
-    let commitCount = 0;
-    const seenHead = new Set<string>();
-    let headWalk: string | null = b.headRevisionId;
-    while (headWalk && !seenHead.has(headWalk) && headWalk !== anchorRevId) {
-      seenHead.add(headWalk);
-      const rev = revById.get(headWalk);
-      if (!rev) break;
-      commitCount++;
-      headWalk = rev.parentId;
-    }
+    const direct =
+      anchorRevId === b.baseRevisionId ||
+      (activeBranch !== null && anchorRevId === activeBranch.baseRevisionId);
 
     const list = nestedByRevId.get(anchorRevId) ?? [];
     list.push({

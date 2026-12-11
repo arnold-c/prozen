@@ -4,6 +4,7 @@ import {
   type ServerToClientMessage,
   Y,
   encodeSyncUpdateFrame,
+  shortHash,
 } from "@prozen/shared";
 import {
   type AuthenticatedActor,
@@ -99,6 +100,7 @@ export class RelaySessionController {
   public readonly store: RelaySessionStore;
   private readonly assets: RelayAssetStore;
   private readonly clientAssets: RelayClientAssets;
+  private readonly clientAssetVersion: string;
   private readonly auth: RelayAuthConfig;
   private readonly onScheduleAutoCheckpoint?: () => void;
 
@@ -110,6 +112,9 @@ export class RelaySessionController {
     this.store = options.store;
     this.assets = options.assets;
     this.clientAssets = options.clientAssets;
+    this.clientAssetVersion = shortHash(
+      `${options.clientAssets.clientJs}\n${options.clientAssets.clientCss}`,
+    );
     this.auth = options.auth;
     this.onScheduleAutoCheckpoint = options.onScheduleAutoCheckpoint;
   }
@@ -566,6 +571,7 @@ export class RelaySessionController {
         sessionId,
         branchId: branch.id,
         allowedAssets: pass1.assets,
+        assetVersion: this.clientAssetVersion,
       });
 
       return new Response(injected, {

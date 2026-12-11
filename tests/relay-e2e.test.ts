@@ -294,6 +294,8 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
     const html = await htmlRes.text();
     expect(html).toContain('content="/s/paper-demo"');
     expect(html).toContain('src="/s/paper-demo/assets/figs/plot.svg"');
+    expect(html).toMatch(/\/s\/paper-demo\/__prozen\/client\.css\?v=[a-f0-9]+/);
+    expect(html).toMatch(/\/s\/paper-demo\/__prozen\/client\.js\?v=[a-f0-9]+/);
 
     const figRes = await fetch(`${relay.url}/s/paper-demo/assets/figs/plot.svg`, {
       headers: { "Cf-Access-Jwt-Assertion": aliceJwt },

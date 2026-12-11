@@ -133,6 +133,28 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(tl.rows[1]!.nestedBranches[0]!.branch.id).toBe("alt-draft");
     expect(tl.rows[1]!.nestedBranches[0]!.commitCount).toBe(2);
 
+    // Pure helper check: LCA when viewing a feature branch forked off rev_1 (not root rev_0!)
+    // ensures `main` nests at rev_1 (its true divergence point), NOT rev_0!
+    const lcaHistory: RelayHistoryPayload = {
+      ...historyPayload,
+      branches: [
+        { ...historyPayload.branches[0]!, baseRevisionId: "rev_0", headRevisionId: "rev_main2" },
+        { ...historyPayload.branches[1]!, id: "feat", name: "Feat", baseRevisionId: "rev_1", headRevisionId: "rev_feat1" },
+      ],
+      revisions: [
+        historyPayload.revisions[0]!, // rev_0 (root)
+        historyPayload.revisions[1]!, // rev_1 (parent: rev_0)
+        { ...historyPayload.revisions[1]!, id: "rev_main2", parentId: "rev_1", branchId: "main", createdAt: "2026-12-11T00:06:00Z" },
+        { ...historyPayload.revisions[2]!, id: "rev_feat1", parentId: "rev_1", branchId: "feat", createdAt: "2026-12-11T00:07:00Z" },
+      ],
+    };
+    const featTl = buildActiveBranchTimeline(lcaHistory, "feat");
+    expect(featTl.rows.map((r) => r.rev.id)).toEqual(["rev_feat1", "rev_1", "rev_0"]);
+    expect(featTl.rows[1]!.nestedBranches.map((n) => [n.branch.id, n.commitCount])).toEqual([
+      ["main", 1],
+    ]);
+    expect(featTl.rows[2]!.nestedBranches.length).toBe(0);
+
     // Pure helper checks: Git graph places all 4 revisions topologically with smooth fork curve into rev_0
     const graph = computeGitGraphLayout(historyPayload, "main");
     expect(graph.laneCount).toBe(2);
