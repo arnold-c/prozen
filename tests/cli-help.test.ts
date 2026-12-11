@@ -195,5 +195,18 @@ describe("CLI color-coded, nested per-subcommand --help", () => {
     expect(helpCmd.exitCode).toBe(0);
     expect(helpCmd.stdout).toContain("prozen relay destroy");
     expect(helpCmd.stdout).toContain("--keep-bucket");
+
+    const accessHelp = runCliHelp(["access", "--help"], { NO_COLOR: "1" });
+    expect(accessHelp.exitCode).toBe(0);
+    expect(accessHelp.stdout).toContain("prozen access");
+    expect(accessHelp.stdout).toContain("--commenter-all-branches");
+    expect(accessHelp.stdout).toContain("--viewer-history");
+    expect(accessHelp.stdout).toContain("--grant");
+
+    const publishHelp = runCliHelp(["publish", "--help"], { NO_COLOR: "1" });
+    expect(publishHelp.exitCode).toBe(0);
+    expect(publishHelp.stdout).toContain("--commenter-all-branches");
+    expect(publishHelp.stdout).toContain("--commenter-level");
+    expect(publishHelp.stdout).toContain("--grant");
   });
 });

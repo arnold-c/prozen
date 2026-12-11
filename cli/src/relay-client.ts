@@ -9,14 +9,19 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, posix, relative, resolve } from "node:path";
 import {
+  type BranchAccessScope,
+  type CollaboratorPermissionOverride,
+  type CommentPermissionLevel,
   type FileDiffStats,
   type ProzenCommentAnchor,
+  type RelayBranchInfo,
   type RelayHistoryPayload,
   type RelayRevisionSummary,
   type RelaySessionIndexEntry,
   computeFileDiffStats,
   computeUnifiedDiff,
   isSafeWatchedFilePath,
+  normalizeBranchScope,
   normalizeLineEndings,
   shortHash,
   threeWayMergeText,
@@ -138,6 +143,178 @@ export interface RelayAccessInput {
   viewToken?: string;
   requireToken?: boolean;
   expiresAt?: string | null;
+  commenterBranches?: BranchAccessScope;
+  commenterHistory?: boolean;
+  commenterCommentLevel?: CommentPermissionLevel;
+  viewerBranches?: BranchAccessScope;
+  viewerHistory?: boolean;
+  collaboratorPermissions?: Record<string, CollaboratorPermissionOverride>;
+}
+
+export interface ParsedCollaboratorGrant {
+  email: string;
+  role?: "editor" | "commenter" | "viewer";
+  override: CollaboratorPermissionOverride;
+}
+
+export interface RelayAccessPolicyData {
+  hostEmail?: string;
+  editors: string[];
+  commenters: string[];
+  viewers: string[];
+  editToken?: string;
+  commentToken?: string;
+  viewToken?: string;
+  requireToken?: boolean;
+  expiresAt?: string | null;
+  revoked?: boolean;
+  commenterBranches?: BranchAccessScope;
+  commenterHistory?: boolean;
+  commenterCommentLevel?: CommentPermissionLevel;
+  viewerBranches?: BranchAccessScope;
+  viewerHistory?: boolean;
+  collaboratorPermissions?: Record<string, CollaboratorPermissionOverride>;
+}
+
+export interface RelayAccessInfo {
+  sessionId: string;
+  relayUrl: string;
+  accessPolicy: RelayAccessPolicyData;
+  branches: RelayBranchInfo[];
+  summary?: RelaySessionIndexEntry;
+}
+
+export interface UpdateRelayAccessOptions {
+  target: string;
+  relay?: Partial<RelayConnectionConfig>;
+  configDir?: string;
+  hostEmail?: string;
+  editors?: string[];
+  commenters?: string[];
+  viewers?: string[];
+  addEditors?: string[];
+  addCommenters?: string[];
+  addViewers?: string[];
+  removeEmails?: string[];
+  requireToken?: boolean;
+  expiresAt?: string | null;
+  commenterBranches?: BranchAccessScope;
+  commenterHistory?: boolean;
+  commenterCommentLevel?: CommentPermissionLevel;
+  viewerBranches?: BranchAccessScope;
+  viewerHistory?: boolean;
+  grants?: ParsedCollaboratorGrant[];
+  resetGrants?: string[];
+}
+
+export function parseBranchScopeSpec(raw: string): BranchAccessScope {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid branch scope "${raw}" (expected: main, all, or comma/plus-separated branch names)`);
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "all" || lower === "*") return "all";
+  if (lower === "main") return "main";
+  const parts = Array.from(
+    new Set(
+      trimmed
+        .split(/[,+|]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+  if (parts.length === 0) {
+    throw new Error(`Invalid branch scope "${raw}"`);
+  }
+  return normalizeBranchScope(parts, "main");
+}
+
+export function parseCommentLevelSpec(raw: string): CommentPermissionLevel {
+  const norm = raw.trim().toLowerCase();
+  if (norm === "none" || norm === "own" || norm === "resolve" || norm === "moderate") {
+    return norm;
+  }
+  throw new Error(
+    `Invalid comment privilege level "${raw}" (expected: none, own, resolve, or moderate)`,
+  );
+}
+
+/**
+ * Parse a per-collaborator `--grant <email>:<rule1>[,<rule2>,...]` specification.
+ *
+ * Supported tokens in `<rules>`:
+ * - Role (optional): `editor`, `commenter`, `viewer`
+ * - History: `history`, `no-history`, `history=true|false`
+ * - Branches: `main-only`, `all-branches`, `branches=main|all|<b1+b2>`
+ * - Comment level: `none`, `own`, `resolve`, `moderate`, `no-comments`, `comments=<level>`
+ */
+export function parseCollaboratorGrantSpec(raw: string): ParsedCollaboratorGrant {
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx <= 0 || colonIdx === raw.length - 1) {
+    throw new Error(
+      `Invalid --grant "${raw}". Expected "<email>:<rules>" (e.g. bob@uni.edu:all-branches,resolve or carol@uni.edu:branches=main+draft-1,no-history).`,
+    );
+  }
+  const email = raw.slice(0, colonIdx).trim().toLowerCase();
+  if (!email || !email.includes("@")) {
+    throw new Error(`Invalid collaborator email in --grant "${raw}"`);
+  }
+
+  const ruleText = raw.slice(colonIdx + 1).trim();
+  const tokens = ruleText
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error(`Missing rules in --grant "${raw}"`);
+  }
+
+  let role: "editor" | "commenter" | "viewer" | undefined;
+  const override: CollaboratorPermissionOverride = {};
+
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    if (lower === "editor" || lower === "commenter" || lower === "viewer") {
+      role = lower;
+    } else if (lower === "history" || lower === "history=true" || lower === "history=on" || lower === "history=yes") {
+      override.canViewHistory = true;
+    } else if (
+      lower === "no-history" ||
+      lower === "history=false" ||
+      lower === "history=off" ||
+      lower === "history=no"
+    ) {
+      override.canViewHistory = false;
+    } else if (lower === "all-branches" || lower === "branches=all" || lower === "branches=*") {
+      override.branches = "all";
+    } else if (lower === "main-only" || lower === "branches=main") {
+      override.branches = "main";
+    } else if (lower.startsWith("branches=") || lower.startsWith("branch=")) {
+      const val = tok.slice(tok.indexOf("=") + 1).trim();
+      override.branches = parseBranchScopeSpec(val);
+    } else if (
+      lower.startsWith("comments=") ||
+      lower.startsWith("comment=") ||
+      lower.startsWith("level=")
+    ) {
+      const val = tok.slice(tok.indexOf("=") + 1).trim();
+      override.commentLevel = parseCommentLevelSpec(val);
+    } else if (lower === "no-comments" || lower === "none") {
+      override.commentLevel = "none";
+    } else if (lower === "own" || lower === "resolve" || lower === "moderate") {
+      override.commentLevel = lower;
+    } else {
+      throw new Error(
+        `Unknown rule "${tok}" in --grant "${raw}". Valid rules: editor|commenter|viewer, history|no-history, main-only|all-branches|branches=<b1+b2>, comments=none|own|resolve|moderate (use '+' between multiple branch names).`,
+      );
+    }
+  }
+
+  if (!role && Object.keys(override).length === 0) {
+    throw new Error(`No valid rules found in --grant "${raw}"`);
+  }
+
+  return { email, role, override };
 }
 
 export interface PublishToRelayOptions {
@@ -1060,7 +1237,7 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
       viewToken = viewToken || `vw_${generateRandomHex(16)}`;
     }
 
-    if (!options.update || options.access || options.generateTokens) {
+    if (!options.update) {
       accessPolicy = {
         hostEmail: options.access?.hostEmail ?? resolved.hostEmail,
         editors: options.access?.editors ?? [],
@@ -1071,7 +1248,67 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
         viewToken,
         requireToken: options.access?.requireToken ?? false,
         expiresAt: options.access?.expiresAt ?? null,
+        ...(options.access?.commenterBranches !== undefined
+          ? { commenterBranches: options.access.commenterBranches }
+          : {}),
+        ...(options.access?.commenterHistory !== undefined
+          ? { commenterHistory: options.access.commenterHistory }
+          : {}),
+        ...(options.access?.commenterCommentLevel !== undefined
+          ? { commenterCommentLevel: options.access.commenterCommentLevel }
+          : {}),
+        ...(options.access?.viewerBranches !== undefined
+          ? { viewerBranches: options.access.viewerBranches }
+          : {}),
+        ...(options.access?.viewerHistory !== undefined
+          ? { viewerHistory: options.access.viewerHistory }
+          : {}),
+        ...(options.access?.collaboratorPermissions &&
+        Object.keys(options.access.collaboratorPermissions).length > 0
+          ? { collaboratorPermissions: options.access.collaboratorPermissions }
+          : {}),
       };
+    } else if (options.access || options.generateTokens) {
+      // On `--update`, only patch explicitly provided access fields so unspecified role lists stay intact!
+      const patch: Record<string, unknown> = {};
+      if (options.access?.hostEmail !== undefined) patch.hostEmail = options.access.hostEmail;
+      if (options.access?.editors !== undefined) patch.editors = options.access.editors;
+      if (options.access?.commenters !== undefined) patch.commenters = options.access.commenters;
+      if (options.access?.viewers !== undefined) patch.viewers = options.access.viewers;
+      if (options.access?.editToken !== undefined || options.generateTokens) {
+        patch.editToken = editToken;
+      }
+      if (options.access?.commentToken !== undefined || options.generateTokens) {
+        patch.commentToken = commentToken;
+      }
+      if (options.access?.viewToken !== undefined || options.generateTokens) {
+        patch.viewToken = viewToken;
+      }
+      if (options.access?.requireToken !== undefined) {
+        patch.requireToken = options.access.requireToken;
+      }
+      if (options.access?.expiresAt !== undefined) patch.expiresAt = options.access.expiresAt;
+      if (options.access?.commenterBranches !== undefined) {
+        patch.commenterBranches = options.access.commenterBranches;
+      }
+      if (options.access?.commenterHistory !== undefined) {
+        patch.commenterHistory = options.access.commenterHistory;
+      }
+      if (options.access?.commenterCommentLevel !== undefined) {
+        patch.commenterCommentLevel = options.access.commenterCommentLevel;
+      }
+      if (options.access?.viewerBranches !== undefined) {
+        patch.viewerBranches = options.access.viewerBranches;
+      }
+      if (options.access?.viewerHistory !== undefined) {
+        patch.viewerHistory = options.access.viewerHistory;
+      }
+      if (options.access?.collaboratorPermissions !== undefined) {
+        patch.collaboratorPermissions = options.access.collaboratorPermissions;
+      }
+      if (Object.keys(patch).length > 0) {
+        accessPolicy = patch;
+      }
     }
 
     const pubRes = await fetch(
@@ -1881,6 +2118,224 @@ export async function restoreRelaySession(
     viewUrl: viewToken ? `${shareUrl}?token=${encodeURIComponent(viewToken)}` : undefined,
     restored: true,
   };
+}
+
+// --- Command 5b: `prozen access` ---
+
+export async function getRelayAccess(options: {
+  target: string;
+  relay?: Partial<RelayConnectionConfig>;
+  configDir?: string;
+}): Promise<RelayAccessInfo> {
+  const { sessionId, relay } = resolveRelayConfigForTarget(
+    options.target,
+    "access",
+    options.relay,
+    options.configDir,
+  );
+  const res = await fetch(
+    `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/access`,
+    {
+      method: "GET",
+      headers: buildAdminHeaders(relay),
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Relay access query failed (${res.status}): ${errText}`);
+  }
+  const body = (await res.json()) as {
+    accessPolicy: RelayAccessPolicyData;
+    branches?: RelayBranchInfo[];
+    summary?: RelaySessionIndexEntry;
+  };
+  return {
+    sessionId,
+    relayUrl: relay.relayUrl,
+    accessPolicy: body.accessPolicy,
+    branches: body.branches ?? [],
+    summary: body.summary,
+  };
+}
+
+export async function updateRelayAccess(
+  options: UpdateRelayAccessOptions,
+): Promise<RelayAccessInfo> {
+  const current = await getRelayAccess({
+    target: options.target,
+    relay: options.relay,
+    configDir: options.configDir,
+  });
+  const { sessionId, relay } = resolveRelayConfigForTarget(
+    options.target,
+    "access",
+    options.relay,
+    options.configDir,
+  );
+
+  const cur = current.accessPolicy;
+  const dedup = (arr: string[]) =>
+    Array.from(new Set(arr.map((e) => e.trim().toLowerCase()).filter(Boolean)));
+
+  let editors = options.editors !== undefined ? dedup(options.editors) : dedup(cur.editors ?? []);
+  let commenters =
+    options.commenters !== undefined ? dedup(options.commenters) : dedup(cur.commenters ?? []);
+  let viewers = options.viewers !== undefined ? dedup(options.viewers) : dedup(cur.viewers ?? []);
+
+  const removeFromAllRoles = (email: string) => {
+    editors = editors.filter((e) => e !== email);
+    commenters = commenters.filter((e) => e !== email);
+    viewers = viewers.filter((e) => e !== email);
+  };
+
+  for (const e of dedup(options.addEditors ?? [])) {
+    removeFromAllRoles(e);
+    editors.push(e);
+  }
+  for (const e of dedup(options.addCommenters ?? [])) {
+    removeFromAllRoles(e);
+    commenters.push(e);
+  }
+  for (const e of dedup(options.addViewers ?? [])) {
+    removeFromAllRoles(e);
+    viewers.push(e);
+  }
+
+  const nextPerms: Record<string, CollaboratorPermissionOverride> = {};
+  for (const [k, v] of Object.entries(cur.collaboratorPermissions ?? {})) {
+    nextPerms[k.trim().toLowerCase()] = { ...v };
+  }
+
+  for (const e of dedup(options.removeEmails ?? [])) {
+    removeFromAllRoles(e);
+    delete nextPerms[e];
+  }
+
+  for (const resetEmail of dedup(options.resetGrants ?? [])) {
+    if (resetEmail === "all" || resetEmail === "*") {
+      for (const k of Object.keys(nextPerms)) delete nextPerms[k];
+    } else {
+      delete nextPerms[resetEmail];
+    }
+  }
+
+  const hostNorm = (options.hostEmail ?? cur.hostEmail ?? "").trim().toLowerCase();
+  for (const grant of options.grants ?? []) {
+    const norm = grant.email.trim().toLowerCase();
+    if (grant.role) {
+      removeFromAllRoles(norm);
+      if (grant.role === "editor") editors.push(norm);
+      else if (grant.role === "commenter") commenters.push(norm);
+      else if (grant.role === "viewer") viewers.push(norm);
+    } else {
+      const hasRole =
+        norm === hostNorm ||
+        editors.includes(norm) ||
+        commenters.includes(norm) ||
+        viewers.includes(norm);
+      if (!hasRole) {
+        throw new Error(
+          `Collaborator "${norm}" in --grant does not have a role on session "${sessionId}". ` +
+            `Pass --add-commenter ${norm} (or --add-viewer / --add-editor) or include a role in --grant (e.g. --grant ${norm}:commenter,all-branches).`,
+        );
+      }
+    }
+    if (Object.keys(grant.override).length > 0) {
+      nextPerms[norm] = {
+        ...(nextPerms[norm] ?? {}),
+        ...grant.override,
+      };
+    }
+  }
+
+  const patch: Partial<RelayAccessPolicyData> = {
+    editors,
+    commenters,
+    viewers,
+    collaboratorPermissions: nextPerms,
+  };
+  if (options.hostEmail !== undefined) patch.hostEmail = options.hostEmail;
+  if (options.requireToken !== undefined) patch.requireToken = options.requireToken;
+  if (options.expiresAt !== undefined) patch.expiresAt = options.expiresAt;
+  if (options.commenterBranches !== undefined) patch.commenterBranches = options.commenterBranches;
+  if (options.commenterHistory !== undefined) patch.commenterHistory = options.commenterHistory;
+  if (options.commenterCommentLevel !== undefined) {
+    patch.commenterCommentLevel = options.commenterCommentLevel;
+  }
+  if (options.viewerBranches !== undefined) patch.viewerBranches = options.viewerBranches;
+  if (options.viewerHistory !== undefined) patch.viewerHistory = options.viewerHistory;
+
+  const res = await fetch(
+    `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/access`,
+    {
+      method: "PATCH",
+      headers: buildAdminHeaders(relay, { "Content-Type": "application/json" }),
+      body: JSON.stringify(patch),
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Relay access update failed (${res.status}): ${errText}`);
+  }
+  const body = (await res.json()) as {
+    accessPolicy: RelayAccessPolicyData;
+    summary?: RelaySessionIndexEntry;
+  };
+  return {
+    sessionId,
+    relayUrl: relay.relayUrl,
+    accessPolicy: body.accessPolicy,
+    branches: current.branches,
+    summary: body.summary ?? current.summary,
+  };
+}
+
+function formatScope(scope: BranchAccessScope | undefined, fallback: BranchAccessScope): string {
+  const norm = normalizeBranchScope(scope, fallback);
+  return Array.isArray(norm) ? norm.join(", ") : norm;
+}
+
+export function formatAccessPolicySummary(info: RelayAccessInfo): string {
+  const p = info.accessPolicy;
+  const status = computeSessionStatus(Boolean(p.revoked), p.expiresAt);
+  const lines: string[] = [
+    `Access policy for session "${info.sessionId}":`,
+    `  Status:     ${status}${p.expiresAt ? ` (expires: ${p.expiresAt})` : " (expires: never)"}`,
+    `  Host:       ${p.hostEmail || "(unset)"}`,
+    `  Branches:   ${info.branches.length > 0 ? info.branches.map((b) => b.id).join(", ") : "main"}`,
+    `  Editors:    ${p.editors.length > 0 ? p.editors.join(", ") : "(none)"}`,
+    `  Commenters: ${p.commenters.length > 0 ? p.commenters.join(", ") : "(none)"}`,
+    `  Viewers:    ${p.viewers.length > 0 ? p.viewers.join(", ") : "(none)"}`,
+    `  Token gate: ${p.requireToken ? "required (OAuth + invite token)" : "optional"}`,
+    "",
+    "  Role defaults:",
+    `    editor:    branches=all, history=yes, comments=moderate`,
+    `    commenter: branches=${formatScope(p.commenterBranches, "main")}, history=${p.commenterHistory === false ? "no" : "yes"}, comments=${p.commenterCommentLevel ?? "own"}`,
+    `    viewer:    branches=${formatScope(p.viewerBranches, "main")}, history=${p.viewerHistory === true ? "yes" : "no"}, comments=none`,
+  ];
+
+  const perms = p.collaboratorPermissions ?? {};
+  const entries = Object.entries(perms).sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length > 0) {
+    lines.push("", "  Per-collaborator overrides:");
+    const padWidth = Math.max(...entries.map(([e]) => e.length)) + 1;
+    for (const [email, ov] of entries) {
+      const parts: string[] = [];
+      if (ov.branches !== undefined) parts.push(`branches=${formatScope(ov.branches, "main")}`);
+      if (ov.canViewHistory !== undefined) parts.push(`history=${ov.canViewHistory ? "yes" : "no"}`);
+      if (ov.commentLevel !== undefined) parts.push(`comments=${ov.commentLevel}`);
+      const role = p.editors.includes(email)
+        ? "editor"
+        : p.commenters.includes(email)
+          ? "commenter"
+          : p.viewers.includes(email)
+            ? "viewer"
+            : "unassigned";
+      lines.push(`    ${`${email}:`.padEnd(padWidth + 1)} [${role}] ${parts.join(", ")}`);
+    }
+  }
+
+  return lines.join("\n");
 }
 
 // --- Command 6: `prozen ls` ---

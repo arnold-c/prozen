@@ -1,5 +1,10 @@
 #!/usr/bin/env bun
 import { basename, dirname, extname, join, resolve } from "node:path";
+import type {
+  BranchAccessScope,
+  CollaboratorPermissionOverride,
+  CommentPermissionLevel,
+} from "@prozen/shared";
 import { getBundledAssets, LUA_FILTER_SOURCE } from "./assets.ts";
 import { findModifiedQmdFilesSince } from "./cache.ts";
 import { canonicalPath, registerSession, unregisterSession } from "./lockfile.ts";
@@ -17,11 +22,17 @@ import { BunRelayServer } from "../../relay/src/bun-server.ts";
 import { S3AssetStore } from "../../relay/src/s3-asset-store.ts";
 import type { RelayAuthConfig } from "../../relay/src/auth.ts";
 import {
+  type ParsedCollaboratorGrant,
   checkRelayStatus,
   fetchRelayLog,
+  formatAccessPolicySummary,
   formatRevisionTreeAscii,
   formatSessionListTable,
+  getRelayAccess,
   listRelaySessions,
+  parseBranchScopeSpec,
+  parseCollaboratorGrantSpec,
+  parseCommentLevelSpec,
   parseExpiresSpec,
   publishToRelay,
   pullAllBranchesFromRelay,
@@ -29,6 +40,7 @@ import {
   resetRelayData,
   restoreRelaySession,
   revokeRelaySession,
+  updateRelayAccess,
 } from "./relay-client.ts";
 import {
   clearRelayConfig,
@@ -272,12 +284,26 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   const editors: string[] = [];
   const commenters: string[] = [];
   const viewers: string[] = [];
+  let editorsSpecified = false;
+  let commentersSpecified = false;
+  let viewersSpecified = false;
+  const addEditors: string[] = [];
+  const addCommenters: string[] = [];
+  const addViewers: string[] = [];
+  const removeEmails: string[] = [];
+  let commenterBranches: BranchAccessScope | undefined;
+  let commenterHistory: boolean | undefined;
+  let commenterCommentLevel: CommentPermissionLevel | undefined;
+  let viewerBranches: BranchAccessScope | undefined;
+  let viewerHistory: boolean | undefined;
+  const grants: ParsedCollaboratorGrant[] = [];
+  const resetGrants: string[] = [];
   let editToken: string | undefined;
   let commentToken: string | undefined;
   let viewToken: string | undefined;
   let generateTokens = false;
-  let requireToken = false;
-  let expiresAt: string | undefined;
+  let requireToken: boolean | undefined;
+  let expiresAt: string | null | undefined;
   let accessSpecified = false;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
@@ -333,12 +359,66 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       accessSpecified = true;
     } else if (arg === "--editors" || arg === "--editor") {
       editors.push(...parseEmailList(nextVal(arg)));
+      editorsSpecified = true;
       accessSpecified = true;
     } else if (arg === "--commenters" || arg === "--commenter") {
       commenters.push(...parseEmailList(nextVal(arg)));
+      commentersSpecified = true;
       accessSpecified = true;
     } else if (arg === "--viewers" || arg === "--viewer") {
       viewers.push(...parseEmailList(nextVal(arg)));
+      viewersSpecified = true;
+      accessSpecified = true;
+    } else if (arg === "--add-editor" || arg === "--add-editors") {
+      addEditors.push(...parseEmailList(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--add-commenter" || arg === "--add-commenters") {
+      addCommenters.push(...parseEmailList(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--add-viewer" || arg === "--add-viewers") {
+      addViewers.push(...parseEmailList(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--remove" || arg === "--remove-collaborator") {
+      removeEmails.push(...parseEmailList(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--commenter-all-branches") {
+      commenterBranches = "all";
+      accessSpecified = true;
+    } else if (arg === "--no-commenter-all-branches") {
+      commenterBranches = "main";
+      accessSpecified = true;
+    } else if (arg === "--commenter-branches") {
+      commenterBranches = parseBranchScopeSpec(nextVal(arg));
+      accessSpecified = true;
+    } else if (arg === "--commenter-history") {
+      commenterHistory = true;
+      accessSpecified = true;
+    } else if (arg === "--no-commenter-history") {
+      commenterHistory = false;
+      accessSpecified = true;
+    } else if (arg === "--commenter-level") {
+      commenterCommentLevel = parseCommentLevelSpec(nextVal(arg));
+      accessSpecified = true;
+    } else if (arg === "--viewer-history") {
+      viewerHistory = true;
+      accessSpecified = true;
+    } else if (arg === "--no-viewer-history") {
+      viewerHistory = false;
+      accessSpecified = true;
+    } else if (arg === "--viewer-all-branches") {
+      viewerBranches = "all";
+      accessSpecified = true;
+    } else if (arg === "--no-viewer-all-branches") {
+      viewerBranches = "main";
+      accessSpecified = true;
+    } else if (arg === "--viewer-branches") {
+      viewerBranches = parseBranchScopeSpec(nextVal(arg));
+      accessSpecified = true;
+    } else if (arg === "--grant") {
+      grants.push(parseCollaboratorGrantSpec(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--reset-grant") {
+      resetGrants.push(...parseEmailList(nextVal(arg)));
       accessSpecified = true;
     } else if (arg === "--with-tokens") {
       generateTokens = true;
@@ -355,8 +435,15 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     } else if (arg === "--require-token") {
       requireToken = true;
       accessSpecified = true;
+    } else if (arg === "--no-require-token") {
+      requireToken = false;
+      accessSpecified = true;
     } else if (arg === "--expires") {
-      expiresAt = parseExpiresSpec(nextVal(arg));
+      const rawExp = nextVal(arg).trim();
+      expiresAt =
+        rawExp.toLowerCase() === "never" || rawExp.toLowerCase() === "none"
+          ? null
+          : parseExpiresSpec(rawExp);
       accessSpecified = true;
     } else if (arg === "--reuse-html") {
       reuseHtmlFlag = true;
@@ -431,6 +518,47 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         : join(dirname(resolvedDoc), `${basename(resolvedDoc, extname(resolvedDoc))}.html`);
     }
 
+    const effEditors = [...editors];
+    const effCommenters = [...commenters];
+    const effViewers = [...viewers];
+    let effEditorsSpecified = editorsSpecified;
+    let effCommentersSpecified = commentersSpecified;
+    let effViewersSpecified = viewersSpecified;
+    const collaboratorPermissions: Record<string, CollaboratorPermissionOverride> = {};
+
+    for (const g of grants) {
+      if (g.role === "editor") {
+        if (!effEditors.includes(g.email)) effEditors.push(g.email);
+        effEditorsSpecified = true;
+      } else if (g.role === "commenter") {
+        if (!effCommenters.includes(g.email)) effCommenters.push(g.email);
+        effCommentersSpecified = true;
+      } else if (g.role === "viewer") {
+        if (!effViewers.includes(g.email)) effViewers.push(g.email);
+        effViewersSpecified = true;
+      } else if (!update) {
+        const hostNorm = hostEmail?.trim().toLowerCase();
+        const hasRole =
+          g.email === hostNorm ||
+          effEditors.includes(g.email) ||
+          effCommenters.includes(g.email) ||
+          effViewers.includes(g.email);
+        if (!hasRole) {
+          throw new Error(
+            `Collaborator "${g.email}" in --grant is not listed in --editors, --commenters, or --viewers. ` +
+              `Add them to a role flag or include a role in --grant (e.g. --grant ${g.email}:commenter,all-branches).`,
+          );
+        }
+      }
+      if (Object.keys(g.override).length > 0) {
+        collaboratorPermissions[g.email] = {
+          ...(collaboratorPermissions[g.email] ?? {}),
+          ...g.override,
+        };
+      }
+    }
+
+    const hasCollabPerms = Object.keys(collaboratorPermissions).length > 0;
     const res = await publishToRelay({
       docPath: resolvedDoc,
       relay: {
@@ -451,14 +579,20 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         accessSpecified || !update
           ? {
               hostEmail,
-              editors,
-              commenters,
-              viewers,
+              editors: !update || effEditorsSpecified ? effEditors : undefined,
+              commenters: !update || effCommentersSpecified ? effCommenters : undefined,
+              viewers: !update || effViewersSpecified ? effViewers : undefined,
               editToken,
               commentToken,
               viewToken,
               requireToken,
-              expiresAt: expiresAt ?? null,
+              expiresAt: !update ? (expiresAt ?? null) : expiresAt,
+              commenterBranches,
+              commenterHistory,
+              commenterCommentLevel,
+              viewerBranches,
+              viewerHistory,
+              collaboratorPermissions: hasCollabPerms ? collaboratorPermissions : undefined,
             }
           : undefined,
       generateTokens,
@@ -654,10 +788,57 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     return;
   }
 
+  if (subcmd === "access") {
+    const relayConn = {
+      relayUrl,
+      hostToken,
+      headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+      cfAccessClientId,
+      cfAccessClientSecret,
+    };
+    if (!accessSpecified) {
+      const info = await getRelayAccess({ target, relay: relayConn });
+      if (jsonOutput) {
+        console.log(JSON.stringify(info, null, 2));
+      } else {
+        console.log(formatAccessPolicySummary(info));
+      }
+      return;
+    }
+    const updated = await updateRelayAccess({
+      target,
+      relay: relayConn,
+      hostEmail,
+      editors: editorsSpecified ? editors : undefined,
+      commenters: commentersSpecified ? commenters : undefined,
+      viewers: viewersSpecified ? viewers : undefined,
+      addEditors: addEditors.length > 0 ? addEditors : undefined,
+      addCommenters: addCommenters.length > 0 ? addCommenters : undefined,
+      addViewers: addViewers.length > 0 ? addViewers : undefined,
+      removeEmails: removeEmails.length > 0 ? removeEmails : undefined,
+      requireToken,
+      expiresAt,
+      commenterBranches,
+      commenterHistory,
+      commenterCommentLevel,
+      viewerBranches,
+      viewerHistory,
+      grants: grants.length > 0 ? grants : undefined,
+      resetGrants: resetGrants.length > 0 ? resetGrants : undefined,
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(updated, null, 2));
+    } else {
+      console.log(`[prozen] Updated access policy for session "${updated.sessionId}".\n`);
+      console.log(formatAccessPolicySummary(updated));
+    }
+    return;
+  }
+
   if (subcmd === "restore") {
     const res = await restoreRelaySession({
       target,
-      expiresAt,
+      expiresAt: expiresAt ?? undefined,
       relay: {
         relayUrl,
         hostToken,
@@ -1582,7 +1763,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
 function needsRelaySecrets(rawArgv: string[]): boolean {
   const first = rawArgv[0];
   if (!first || rawArgv.includes("-h") || rawArgv.includes("--help")) return false;
-  if (["publish", "pull", "log", "revoke", "restore", "ls", "list"].includes(first)) {
+  if (["publish", "pull", "log", "access", "revoke", "restore", "ls", "list"].includes(first)) {
     return true;
   }
   if (first === "relay") {
@@ -1643,6 +1824,7 @@ async function main(): Promise<void> {
     first === "list" ||
     first === "pull" ||
     first === "log" ||
+    first === "access" ||
     first === "revoke" ||
     first === "restore"
   ) {

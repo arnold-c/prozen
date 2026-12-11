@@ -18,9 +18,14 @@ import {
   collectReferencedPass1Assets,
   fetchRelayLog,
   findPublishedSession,
+  formatAccessPolicySummary,
   formatRevisionTreeAscii,
   formatSessionListTable,
+  getRelayAccess,
   listRelaySessions,
+  parseBranchScopeSpec,
+  parseCollaboratorGrantSpec,
+  parseCommentLevelSpec,
   parseExpiresSpec,
   publishToRelay,
   pullAllBranchesFromRelay,
@@ -29,6 +34,7 @@ import {
   restoreRelaySession,
   revokeRelaySession,
   sanitizeVcsBranchName,
+  updateRelayAccess,
 } from "../cli/src/relay-client.ts";
 import { BunRelayServer } from "../relay/src/bun-server.ts";
 
@@ -829,5 +835,198 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     // Relay is immediately ready for a clean re-publish!
     const repub = await publishToRelay({ docPath: paper1, reuseHtmlPath: html1, configDir: cfgDir });
     expect(repub.mode).toBe("created");
+  });
+
+  test("parseBranchScopeSpec, parseCommentLevelSpec, and parseCollaboratorGrantSpec validate and parse rules cleanly", () => {
+    expect(parseBranchScopeSpec("main")).toBe("main");
+    expect(parseBranchScopeSpec("all")).toBe("all");
+    expect(parseBranchScopeSpec("*")).toBe("all");
+    expect(parseBranchScopeSpec("main,draft-1")).toEqual(["main", "draft-1"]);
+    expect(parseBranchScopeSpec("main+draft-1+review")).toEqual(["main", "draft-1", "review"]);
+    expect(() => parseBranchScopeSpec("   ")).toThrow(/Invalid branch scope/);
+
+    expect(parseCommentLevelSpec("own")).toBe("own");
+    expect(parseCommentLevelSpec("RESOLVE")).toBe("resolve");
+    expect(parseCommentLevelSpec("moderate")).toBe("moderate");
+    expect(parseCommentLevelSpec("none")).toBe("none");
+    expect(() => parseCommentLevelSpec("admin")).toThrow(/Invalid comment privilege level/);
+
+    expect(parseCollaboratorGrantSpec("Bob@uni.edu:all-branches,resolve")).toEqual({
+      email: "bob@uni.edu",
+      role: undefined,
+      override: { branches: "all", commentLevel: "resolve" },
+    });
+    expect(
+      parseCollaboratorGrantSpec("carol@uni.edu:commenter,branches=main+draft-2,no-history,comments=own"),
+    ).toEqual({
+      email: "carol@uni.edu",
+      role: "commenter",
+      override: { branches: ["main", "draft-2"], canViewHistory: false, commentLevel: "own" },
+    });
+    expect(parseCollaboratorGrantSpec("dave@uni.edu:viewer,history,main-only")).toEqual({
+      email: "dave@uni.edu",
+      role: "viewer",
+      override: { canViewHistory: true, branches: "main" },
+    });
+    expect(() => parseCollaboratorGrantSpec("notanemail:history")).toThrow(/Invalid collaborator email/);
+    expect(() => parseCollaboratorGrantSpec("bob@uni.edu:bogus-rule")).toThrow(/Unknown rule/);
+  });
+
+  test("publish access defaults, --update preservation, and `prozen access` live inspect/update end-to-end", async () => {
+    const dir = makeTempDir("prozen-cli-access-");
+    const cfgDir = makeTempDir("prozen-cli-access-cfg-");
+    const paperPath = join(dir, "paper.qmd");
+    const htmlPath = join(dir, "paper.html");
+    writeFileSync(paperPath, "# Paper\n\nInitial prose.\n", "utf-8");
+    writeFileSync(htmlPath, "<html><body><p>Initial prose.</p></body></html>", "utf-8");
+
+    const hostSecret = "host-secret-access-e2e-99999";
+    const relay = new BunRelayServer({
+      auth: {
+        hostSecret,
+        hostEmail: "host@lab.org",
+        trustedProxyAuth: { emailHeader: "X-Auth-Email" },
+      },
+      clientAssets: {
+        clientJs: "// js",
+        clientCss: "/* css */",
+        katexCss: "",
+        getKatexFont: () => null,
+      },
+    });
+    activeRelay = relay;
+
+    // 1. Initial publish with distinct per-collaborator privileges
+    const pub = await publishToRelay({
+      docPath: paperPath,
+      reuseHtmlPath: htmlPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      configDir: cfgDir,
+      access: {
+        hostEmail: "host@lab.org",
+        editors: ["alice@uni.edu"],
+        commenters: ["bob@uni.edu", "carol@uni.edu"],
+        viewers: ["dave@uni.edu"],
+        collaboratorPermissions: {
+          "bob@uni.edu": { branches: "all", commentLevel: "resolve" },
+          "carol@uni.edu": { canViewHistory: false, commentLevel: "own" },
+        },
+      },
+    });
+
+    // Create an extra branch `alt-draft` as Alice so we can verify live branch access enforcement
+    const brRes = await fetch(`${relay.url}/s/${pub.sessionId}/__prozen/branches`, {
+      method: "POST",
+      headers: { "X-Auth-Email": "alice@uni.edu", "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Alt Draft" }),
+    });
+    expect(brRes.status).toBe(201);
+
+    // Verify enforcement right after publish:
+    // - Bob (commenter + grant all-branches) CAN load alt-draft & see both branches in history
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}?branch=alt-draft`, {
+        headers: { "X-Auth-Email": "bob@uni.edu" },
+      })).status,
+    ).toBe(200);
+    // - Carol (commenter + grant no-history, default main-only) CANNOT view history OR alt-draft
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}/__prozen/history`, {
+        headers: { "X-Auth-Email": "carol@uni.edu" },
+      })).status,
+    ).toBe(403);
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}?branch=alt-draft`, {
+        headers: { "X-Auth-Email": "carol@uni.edu" },
+      })).status,
+    ).toBe(403);
+    // - Dave (viewer default) CANNOT view history OR alt-draft
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}/__prozen/history`, {
+        headers: { "X-Auth-Email": "dave@uni.edu" },
+      })).status,
+    ).toBe(403);
+
+    // 2. Partial `--update` changing only `viewerHistory: true` preserves existing editors/commenters/viewers & grants!
+    await publishToRelay({
+      docPath: paperPath,
+      reuseHtmlPath: htmlPath,
+      update: true,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      configDir: cfgDir,
+      access: { viewerHistory: true },
+    });
+
+    const infoAfterUpdate = await getRelayAccess({
+      target: paperPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      configDir: cfgDir,
+    });
+    expect(infoAfterUpdate.accessPolicy.editors).toEqual(["alice@uni.edu"]);
+    expect(infoAfterUpdate.accessPolicy.commenters).toEqual(["bob@uni.edu", "carol@uni.edu"]);
+    expect(infoAfterUpdate.accessPolicy.viewers).toEqual(["dave@uni.edu"]);
+    expect(infoAfterUpdate.accessPolicy.viewerHistory).toBe(true);
+    expect(infoAfterUpdate.accessPolicy.collaboratorPermissions?.["bob@uni.edu"]?.branches).toBe("all");
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}/__prozen/history`, {
+        headers: { "X-Auth-Email": "dave@uni.edu" },
+      })).status,
+    ).toBe(200);
+
+    // 3. `updateRelayAccess` (`prozen access`) adds a new commenter, grants carol history + alt-draft, and resets bob's override
+    const updated = await updateRelayAccess({
+      target: paperPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      configDir: cfgDir,
+      addCommenters: ["erin@uni.edu"],
+      commenterCommentLevel: "resolve",
+      viewerHistory: false,
+      grants: [
+        parseCollaboratorGrantSpec("carol@uni.edu:history,branches=main+alt-draft,moderate"),
+      ],
+      resetGrants: ["bob@uni.edu"],
+    });
+
+    expect(updated.accessPolicy.commenters).toContain("erin@uni.edu");
+    expect(updated.accessPolicy.commenterCommentLevel).toBe("resolve");
+    expect(updated.accessPolicy.viewerHistory).toBe(false);
+    expect(updated.accessPolicy.collaboratorPermissions?.["bob@uni.edu"]).toBeUndefined();
+    expect(updated.accessPolicy.collaboratorPermissions?.["carol@uni.edu"]).toEqual({
+      canViewHistory: true,
+      branches: ["main", "alt-draft"],
+      commentLevel: "moderate",
+    });
+
+    // Live enforcement reflects every change immediately:
+    // - Bob reverted to commenter default (`main`-only) -> alt-draft now 403!
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}?branch=alt-draft`, {
+        headers: { "X-Auth-Email": "bob@uni.edu" },
+      })).status,
+    ).toBe(403);
+    // - Carol now has history + alt-draft -> 200!
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}?branch=alt-draft`, {
+        headers: { "X-Auth-Email": "carol@uni.edu" },
+      })).status,
+    ).toBe(200);
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}/__prozen/history`, {
+        headers: { "X-Auth-Email": "carol@uni.edu" },
+      })).status,
+    ).toBe(200);
+    // - Dave back to no history -> 403!
+    expect(
+      (await fetch(`${relay.url}/s/${pub.sessionId}/__prozen/history`, {
+        headers: { "X-Auth-Email": "dave@uni.edu" },
+      })).status,
+    ).toBe(403);
+
+    const summaryText = formatAccessPolicySummary(updated);
+    expect(summaryText).toContain(`Access policy for session "${pub.sessionId}"`);
+    expect(summaryText).toContain("commenter: branches=main, history=yes, comments=resolve");
+    expect(summaryText).toContain("viewer:    branches=main, history=no, comments=none");
+    expect(summaryText).toContain("carol@uni.edu:");
+    expect(summaryText).toContain("branches=main, alt-draft");
   });
 });
