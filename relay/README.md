@@ -38,8 +38,8 @@ Typical academic and small-team usage fits inside Cloudflare's **$0 Free tier**:
 
 ### Prerequisites
 
-- The `prozen` binary installed (`prozen --version`). *(If building from this repository, run `bun run install:bin` first.)*
-- `bunx` ([Bun](https://bun.sh/) ≥ 1.2) or `npx` (Node.js) on your `PATH` so `prozen` can run `wrangler` (no global install required).
+- The `prozen` binary installed (`prozen --version`).
+- Cloudflare's [`wrangler`](https://developers.cloudflare.com/workers/wrangler/install-and-update/) CLI on your `PATH` (e.g., `brew install cloudflare-wrangler` or `npm i -g wrangler`, or `npx wrangler` if you already have Node.js).
 - A Cloudflare account and a domain managed on Cloudflare DNS (for example `yourdomain.com`, so you can host the relay at `prozen.yourdomain.com`).
   - *(No custom domain? You can still follow this guide using `prozen-relay.<your-subdomain>.workers.dev` — see the callouts in Steps 3–5.)*
 
@@ -59,13 +59,15 @@ Typical academic and small-team usage fits inside Cloudflare's **$0 Free tier**:
 From any directory in your terminal:
 
 ```bash
-bunx wrangler login
+wrangler login
+# (or: npx wrangler login)
 ```
 
 Approve the authorization prompt in your browser, then verify:
 
 ```bash
-bunx wrangler whoami
+wrangler whoami
+# (or: npx wrangler whoami)
 ```
 
 > **Note:** `wrangler login` only authorizes your local machine to deploy Cloudflare resources. It does **not** authenticate browser visitors—Zero Trust Access (Step 4) handles collaborator login.
@@ -552,7 +554,7 @@ Because your custom domain, `--no-workers-dev`, Zero Trust `[vars]`, and Service
   prozen relay destroy cloudflare --yes --keep-bucket
   ```
   - **What `destroy` does automatically:** purges objects in your private R2 bucket through the Worker's host-only `DELETE /admin/assets` route (zero S3 keys needed), deletes the Worker via `wrangler delete --name <worker> --force` (stopping all routes and removing Durable Object SQLite state), deletes the R2 bucket via `wrangler r2 bucket delete <bucket>`, and clears `~/.config/prozen/relay.json` plus matching entries in `~/.config/prozen/published.json`.
-  - **If tearing down an older Worker deployed before `DELETE /admin/assets` existed:** `destroy` still deletes the Worker and clears local config; if Cloudflare reports that the R2 bucket isn't empty, empty it in **Cloudflare Dashboard → Storage & Databases → R2 Object Storage → `prozen-relay-assets` → Settings → Empty bucket**, then run `bunx wrangler r2 bucket delete prozen-relay-assets`.
+  - **If tearing down an older Worker deployed before `DELETE /admin/assets` existed:** `destroy` still deletes the Worker and clears local config; if Cloudflare reports that the R2 bucket isn't empty, empty it in **Cloudflare Dashboard → Storage & Databases → R2 Object Storage → `prozen-relay-assets` → Settings → Empty bucket**, then run `wrangler r2 bucket delete prozen-relay-assets`.
   - **Zero Trust cleanup (optional):** If you created a Cloudflare Zero Trust Access Application (`Prozen Relay`) or Service Token (`prozen-host-cli`) in the Dashboard during Step 4, delete those under **Zero Trust → Access controls**.
 
 - **Stopping a self-hosted relay:** press `Ctrl+C` (or send `SIGTERM`) for `prozen relay serve`, or run `docker compose down` for Docker.
@@ -621,12 +623,12 @@ Follow the generated `./prozen-relay-docker/README.md` to copy your Linux `proze
     --host-email you@yourdomain.com \
     --cf-team-domain myresearchlab.cloudflareaccess.com \
     --cf-aud <your-application-aud-tag>
-  cd ./my-relay && bunx wrangler deploy
+  cd ./my-relay && wrangler deploy
   ```
 - **Deploy directly from a checkout of this repository:**
   ```bash
   bun install && bun run build:client
-  cd relay && bunx wrangler deploy
+  cd relay && wrangler deploy
   ```
 - **Cloudflare Workers Builds (auto-deploy on `git push`):**
   1. In Cloudflare Dashboard → **Compute (Workers) → Workers & Pages → Create → Workers → Import a repository**.
@@ -649,4 +651,4 @@ Follow the generated `./prozen-relay-docker/README.md` to copy your Linux `proze
 | `prozen pull` / `log` / `revoke` still hits an old `*.workers.dev` URL after switching to a custom domain | `~/.config/prozen/published.json` stored the previous URL for that file. Re-publish with `prozen publish paper.qmd --update --editors ...` to update it, or revoke the old session via `prozen revoke --relay https://prozen-relay.<subdomain>.workers.dev paper.qmd` and publish fresh. |
 | `No loader is configured for ".html" files: paper.html` | You ran `wrangler deploy paper.html`. `wrangler` deploys the relay Worker, not Quarto output—use `prozen relay deploy cloudflare` once, then `prozen publish paper.qmd`. |
 | `Failed to create R2 bucket "prozen-relay-assets"` | Activate R2 once in Cloudflare Dashboard (**Storage & Databases → R2 Object Storage**, Step 2), then re-run `prozen relay deploy cloudflare`. |
-| `prozen relay deploy cloudflare` didn't preserve earlier domain/Access flags | Rebuild your local binary (`bun run install:bin` if developing from source) so it includes saved `deployConfig` support, then re-run Step 5 once. |
+| `prozen relay deploy cloudflare` didn't preserve earlier domain/Access flags | Upgrade your `prozen` binary to the latest release (or re-run `bun run install:bin` if developing from source) so it includes saved `deployConfig` support, then re-run Step 5 once. |

@@ -58,7 +58,7 @@ export interface CloudflareDeployOptions {
   secretRunCmd?: SecretCmdRunner;
   /** Keep materialized files in this directory instead of an ephemeral temp dir */
   outDir?: string;
-  /** CLI command prefix override, e.g. `["wrangler"]`, `["cf"]`, `["bunx", "wrangler"]` */
+  /** CLI command prefix override, e.g. `["wrangler"]`, `["cf"]`, `["npx", "wrangler"]` */
   cliCmd?: string[];
   configDir?: string;
   onLog?: (line: string) => void;
@@ -98,7 +98,7 @@ export interface CloudflareDestroyOptions {
   keepConfig?: boolean;
   /** Optional connection overrides used when purging R2 objects via `DELETE /admin/assets`. */
   relay?: RelayOverrideInput;
-  /** CLI command prefix override, e.g. `["wrangler"]`, `["cf"]`, `["bunx", "wrangler"]`. */
+  /** CLI command prefix override, e.g. `["wrangler"]`, `["cf"]`, `["npx", "wrangler"]`. */
   cliCmd?: string[];
   configDir?: string;
   onLog?: (line: string) => void;
@@ -295,10 +295,10 @@ function defaultRunCommand(cmd: string[], options: { cwd: string; stdin?: string
 
 export function detectCloudflareCli(): string[] {
   if (Bun.which("wrangler")) return ["wrangler"];
-  if (Bun.which("bunx")) return ["bunx", "wrangler"];
   if (Bun.which("npx")) return ["npx", "wrangler"];
+  if (Bun.which("bunx")) return ["bunx", "wrangler"];
   throw new Error(
-    "Could not find `wrangler`, `bunx`, or `npx` on PATH. Install Wrangler (`npm i -g wrangler`) or pass --out-dir to export the Cloudflare bundle.",
+    "Could not find `wrangler` (or `npx`) on PATH. Install Wrangler (`brew install cloudflare-wrangler` or `npm i -g wrangler`), or pass --out-dir to export the Cloudflare bundle.",
   );
 }
 

@@ -10,22 +10,26 @@ Fast, keystroke-level (~10–30 ms) live prose previewer for Quarto HTML documen
 ## Requirements
 
 - [Quarto](https://quarto.org/) on `PATH` (for Pass-1 renders and on-demand re-syncs)
-- [Bun](https://bun.sh/) ≥ 1.2 (for development / building the standalone binary; the compiled binary has zero Node/Bun runtime dependencies)
+- **No Node.js or Bun required** — prebuilt standalone binaries have zero runtime dependencies.
 
-## Quick Start & Installing `prozen` Globally
+## Quick Start & Installing `prozen`
+
+### macOS & Linux
 
 ```bash
-# Install dependencies
-bun install
+curl -fsSL https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.sh | sh
+```
 
-# Option 1 (recommended): Compile standalone binary and symlink onto ~/.bun/bin/prozen
-bun run install:bin
+### Windows (PowerShell)
 
-# Option 2: Link directly through Bun (no compile step; re-run `bun run build:client` after client changes)
-bun run build:client
-bun link
+```powershell
+irm https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.ps1 | iex
+```
 
-# Now run from any directory:
+You can also download prebuilt archives directly from [GitHub Releases](https://github.com/arnold-c/prozen/releases) (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`).
+
+```bash
+# Run from any directory:
 prozen path/to/paper.qmd
 ```
 
@@ -57,10 +61,11 @@ Self-contained Lua plugin using built-in `vim.uv` TCP + WebSocket (no external b
 
 ```lua
 {
-  dir = "/path/to/prozen/editors/nvim",
+  "arnold-c/prozen",
+  rtp = "editors/nvim",
   ft = { "quarto", "markdown" },
   opts = {
-    bin = "prozen", -- or full path to dist/prozen
+    bin = "prozen",
     debounce_ms = 50,
     cursor_debounce_ms = 150,
     scroll_sync = true,
@@ -71,10 +76,8 @@ Self-contained Lua plugin using built-in `vim.uv` TCP + WebSocket (no external b
 Commands: `:ProzenStart [target.qmd]`, `:ProzenSync`, `:ProzenRender`, `:ProzenScrollSync`, `:ProzenStop`, `:ProzenStatus`.
 
 ### Positron / VS Code (`editors/vscode/`)
-Build with:
-```bash
-cd editors/vscode && bun install && bun run compile
-```
+Download the `.vsix` package from [GitHub Releases](https://github.com/arnold-c/prozen/releases) and install it via **Extensions → Install from VSIX…** (or build from source with `cd editors/vscode && bun install && bun run compile`).
+
 Commands: `Prozen: Start Preview`, `Prozen: Re-sync Quarto`, `Prozen: Toggle Scroll Sync`, `Prozen: Stop Preview`.
 
 ### Zed & Any Other Editor
@@ -137,10 +140,14 @@ prozen restore paper.qmd
 
 See [relay/README.md](relay/README.md) for the full Cloudflare Workers + Zero Trust Access, collaborator privilege reference, secrets management, and self-hosted Docker/S3 setup guide.
 
-## Development & Tests
+## Development & Building from Source
+
+Requires [Bun](https://bun.sh/) ≥ 1.2:
 
 ```bash
+bun install
 bun run typecheck
 bun test
-bun run build:bin
+bun run build:bin        # compiles standalone binary to dist/prozen
+bun run install:bin      # compiles and links onto ~/.bun/bin/prozen
 ```

@@ -62,8 +62,9 @@ import {
   materializeCloudflareDeployDir,
 } from "./relay-deploy.ts";
 import { renderHelp, resolveHelpKey } from "./help.ts";
+import rootPackage from "../../package.json" with { type: "json" };
 
-const VERSION = "0.1.0";
+const VERSION = rootPackage.version;
 const DEFAULT_PORT = 4343;
 
 interface CliArgs {
@@ -1513,7 +1514,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
       });
       console.log(`[prozen-relay] Exported standalone Cloudflare bundle -> ${exported.dir}`);
       for (const f of exported.files) console.log(`  • ${f}`);
-      console.log(`\nDeploy from that directory with: cd ${exported.dir} && bunx wrangler deploy`);
+      console.log(`\nDeploy from that directory with: cd ${exported.dir} && wrangler deploy  (or: npx wrangler deploy)`);
       return;
     }
 
