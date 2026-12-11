@@ -7,7 +7,8 @@
   "workspaces": [
     "shared",
     "cli",
-    "client"
+    "client",
+    "relay"
   ],
   "bin": {
     "prozen": "./cli/src/main.ts"

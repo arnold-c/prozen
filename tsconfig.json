@@ -23,6 +23,7 @@
     "shared/src/**/*.ts",
     "cli/src/**/*.ts",
     "client/src/**/*.ts",
+    "relay/src/**/*.ts",
     "client/build.ts",
     "tests/**/*.ts"
   ],
