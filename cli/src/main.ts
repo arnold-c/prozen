@@ -13,6 +13,9 @@ import {
   toPosixRel,
 } from "./quarto.ts";
 import { ProzenServer } from "./server.ts";
+import { BunRelayServer } from "../../relay/src/bun-server.ts";
+import { S3AssetStore } from "../../relay/src/s3-asset-store.ts";
+import type { RelayAuthConfig } from "../../relay/src/auth.ts";
 import {
   checkRelayStatus,
   fetchRelayLog,
@@ -61,7 +64,7 @@ Usage:
   prozen pull <document.qmd|sessionId> [pull options]
   prozen log <document.qmd|sessionId> [log options]
   prozen revoke <document.qmd|sessionId> [revoke options]
-  prozen relay <config|status> [relay options]
+  prozen relay <config|status|serve> [relay options]
 
 Preview Options:
   -p, --port <port>          Port to bind on (default: ${DEFAULT_PORT}, falling back to a free port if busy)
@@ -88,11 +91,17 @@ Remote Collaboration Commands (air-gapped Publish -> Collaborate -> Pull):
             (--branch, --rev, --dry-run, --jj, --allow-unsafe)
   log       Show the remote revision tree, branches, authors, and diff stats (--json)
   revoke    Immediately revoke a shared session on the relay
-  relay     Manage saved default relay profile and check relay health:
+  relay     Manage saved default relay profile, check health, or self-host a relay:
               prozen relay config [--url <url>] [--token <secret> | --generate-token]
                                   [--host-email <email>] [--header "Name: value"]
                                   [--provider <name>] [--clear]
               prozen relay status [--relay <url>] [--header "Name: value"]
+              prozen relay serve  [--port <8787>] [--host <0.0.0.0>] [--data-dir <./prozen-relay-data>]
+                                  [--token <secret>] [--host-email <email>]
+                                  [--s3-endpoint <url> --s3-bucket <name> --s3-access-key <id> --s3-secret-key <sec>]
+                                  [--oidc-issuer <url> --oidc-jwks-uri <url> --oidc-aud <aud>]
+                                  [--cf-team-domain <domain> --cf-aud <aud>]
+                                  [--trusted-email-header <Header-Name>]
 `);
 }
 
@@ -708,7 +717,143 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
     return;
   }
 
-  throw new Error(`Unknown relay subcommand: "${action}" (expected: config, status)`);
+  if (action === "serve") {
+    let port = Number(process.env.PORT || 8787);
+    let host = process.env.HOST || "0.0.0.0";
+    let dataDir = process.env.PROZEN_DATA_DIR || "./prozen-relay-data";
+    let hostSecret = process.env.PROZEN_HOST_SECRET || process.env.PROZEN_RELAY_TOKEN || "";
+    let hostEmail = process.env.PROZEN_HOST_EMAIL;
+    let s3Endpoint = process.env.PROZEN_S3_ENDPOINT;
+    let s3Bucket = process.env.PROZEN_S3_BUCKET;
+    let s3Region = process.env.PROZEN_S3_REGION || "us-east-1";
+    let s3AccessKey = process.env.PROZEN_S3_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID;
+    let s3SecretKey = process.env.PROZEN_S3_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY;
+    let s3Prefix = process.env.PROZEN_S3_PREFIX;
+    let s3ForcePathStyle = process.env.PROZEN_S3_PATH_STYLE !== "false";
+    let oidcIssuer = process.env.PROZEN_OIDC_ISSUER;
+    let oidcJwksUri = process.env.PROZEN_OIDC_JWKS_URI;
+    let oidcAud = process.env.PROZEN_OIDC_AUD;
+    let oidcHeader = process.env.PROZEN_OIDC_HEADER;
+    let oidcCookie = process.env.PROZEN_OIDC_COOKIE;
+    let cfTeamDomain = process.env.CF_ACCESS_TEAM_DOMAIN;
+    let cfAud = process.env.CF_ACCESS_AUD;
+    let trustedEmailHeader = process.env.PROZEN_TRUSTED_EMAIL_HEADER;
+    let trustedNameHeader = process.env.PROZEN_TRUSTED_NAME_HEADER;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!;
+      const nextVal = (flag: string) => {
+        const v = rest[++i];
+        if (!v) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (arg === "-p" || arg === "--port") port = Number(nextVal(arg));
+      else if (arg === "--host") host = nextVal(arg);
+      else if (arg === "--data-dir") dataDir = nextVal(arg);
+      else if (arg === "--token" || arg === "--host-secret") hostSecret = nextVal(arg);
+      else if (arg === "--host-email") hostEmail = nextVal(arg);
+      else if (arg === "--s3-endpoint") s3Endpoint = nextVal(arg);
+      else if (arg === "--s3-bucket") s3Bucket = nextVal(arg);
+      else if (arg === "--s3-region") s3Region = nextVal(arg);
+      else if (arg === "--s3-access-key") s3AccessKey = nextVal(arg);
+      else if (arg === "--s3-secret-key") s3SecretKey = nextVal(arg);
+      else if (arg === "--s3-prefix") s3Prefix = nextVal(arg);
+      else if (arg === "--s3-virtual-host") s3ForcePathStyle = false;
+      else if (arg === "--oidc-issuer") oidcIssuer = nextVal(arg);
+      else if (arg === "--oidc-jwks-uri") oidcJwksUri = nextVal(arg);
+      else if (arg === "--oidc-aud") oidcAud = nextVal(arg);
+      else if (arg === "--oidc-header") oidcHeader = nextVal(arg);
+      else if (arg === "--oidc-cookie") oidcCookie = nextVal(arg);
+      else if (arg === "--cf-team-domain") cfTeamDomain = nextVal(arg);
+      else if (arg === "--cf-aud") cfAud = nextVal(arg);
+      else if (arg === "--trusted-email-header") trustedEmailHeader = nextVal(arg);
+      else if (arg === "--trusted-name-header") trustedNameHeader = nextVal(arg);
+      else if (arg === "-h" || arg === "--help") {
+        printHelp();
+        return;
+      } else {
+        throw new Error(`Unknown option for "relay serve": ${arg}`);
+      }
+    }
+
+    if (!hostSecret || hostSecret.length < 16) {
+      throw new Error(
+        "Missing or too-short host secret (min 16 chars). Pass --token <secret> or set PROZEN_HOST_SECRET.",
+      );
+    }
+
+    let assets: S3AssetStore | undefined;
+    if (s3Endpoint || s3Bucket) {
+      if (!s3Endpoint || !s3Bucket || !s3AccessKey || !s3SecretKey) {
+        throw new Error(
+          "S3 asset storage requires --s3-endpoint, --s3-bucket, --s3-access-key, and --s3-secret-key.",
+        );
+      }
+      assets = new S3AssetStore({
+        endpoint: s3Endpoint,
+        bucket: s3Bucket,
+        region: s3Region,
+        accessKeyId: s3AccessKey,
+        secretAccessKey: s3SecretKey,
+        prefix: s3Prefix,
+        forcePathStyle: s3ForcePathStyle,
+      });
+    }
+
+    const auth: RelayAuthConfig = {
+      hostSecret,
+      hostEmail,
+      cfAccess:
+        cfTeamDomain && cfAud ? { teamDomain: cfTeamDomain, aud: cfAud } : undefined,
+      oidc:
+        oidcIssuer && oidcJwksUri && oidcAud
+          ? {
+              issuer: oidcIssuer,
+              jwksUri: oidcJwksUri,
+              audience: oidcAud,
+              headerName: oidcHeader,
+              cookieName: oidcCookie,
+            }
+          : undefined,
+      trustedProxyAuth: trustedEmailHeader
+        ? { emailHeader: trustedEmailHeader, nameHeader: trustedNameHeader }
+        : undefined,
+    };
+
+    const relayServer = new BunRelayServer({
+      port,
+      host,
+      dataDir: resolve(dataDir),
+      assets,
+      auth,
+      clientAssets: getBundledAssets(),
+    });
+
+    const authMode = auth.cfAccess
+      ? "Cloudflare Access JWT"
+      : auth.oidc
+        ? `OIDC JWKS (${auth.oidc.issuer})`
+        : auth.trustedProxyAuth
+          ? `Trusted Proxy Header (${auth.trustedProxyAuth.emailHeader})`
+          : "Capability Tokens";
+    const assetMode = assets ? `S3-compatible (${s3Endpoint}/${s3Bucket})` : `Local disk (${resolve(dataDir)}/assets)`;
+
+    console.log(`[prozen-relay] Listening on http://${host}:${relayServer.port}`);
+    console.log(`[prozen-relay] Sessions DB:   ${resolve(dataDir)}/sessions/`);
+    console.log(`[prozen-relay] Asset store:   ${assetMode}`);
+    console.log(`[prozen-relay] Auth mode:     ${authMode}`);
+
+    const shutdown = (sig: string) => {
+      console.log(`\n[prozen-relay] Shutting down (${sig})...`);
+      relayServer.close();
+      process.exit(0);
+    };
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    await new Promise(() => {});
+  }
+
+  throw new Error(`Unknown relay subcommand: "${action}" (expected: config, status, serve)`);
 }
 
 async function main(): Promise<void> {

@@ -23,13 +23,41 @@ export interface CfAccessConfig {
   aud: string;
 }
 
+export interface OidcJwtConfig {
+  /** Expected JWT issuer URL, e.g. `"https://accounts.google.com"` or `"https://auth.myuni.edu"` */
+  issuer: string;
+  /** JWKS URL returning RS256 public keys (`{ keys: [...] }`) */
+  jwksUri: string;
+  /** Expected JWT audience (`aud`) */
+  audience: string;
+  /** Optional custom HTTP header carrying the JWT (defaults to `X-Auth-Request-Access-Token` / `Authorization: Bearer`) */
+  headerName?: string;
+  /** Optional cookie name carrying the JWT */
+  cookieName?: string;
+}
+
+export interface TrustedProxyAuthConfig {
+  /**
+   * HTTP header injected by a trusted reverse proxy (e.g. OAuth2-Proxy `X-Forwarded-Email`,
+   * Authelia `Remote-Email`, Tailscale `Tailscale-User-Login`). ONLY enable when the relay
+   * is strictly unreachable except through that reverse proxy!
+   */
+  emailHeader: string;
+  /** Optional display name header (e.g. `Remote-Name` or `X-Forwarded-User`) */
+  nameHeader?: string;
+}
+
 export interface RelayAuthConfig {
   /** Secret bearer token required for all `/admin/*` host CLI routes */
   hostSecret: string;
-  /** Optional host email (automatically granted `"host"` role on sessions when logging in via Access) */
+  /** Optional host email (automatically granted `"host"` role on sessions when logging in via Access/OIDC/Proxy) */
   hostEmail?: string;
-  /** Optional Cloudflare Access JWT verification settings (strongly recommended in production) */
+  /** Optional Cloudflare Access JWT verification settings */
   cfAccess?: CfAccessConfig;
+  /** Optional provider-agnostic OIDC RS256 JWKS JWT verification settings */
+  oidc?: OidcJwtConfig;
+  /** Optional trusted reverse-proxy header identity (only when behind a locked-down proxy) */
+  trustedProxyAuth?: TrustedProxyAuthConfig;
   /** Optional injectable JWKS fetcher (used for testing key verification & rotation) */
   fetchJwks?: (certsUrl: string) => Promise<JwksPayload>;
   /** Optional clock override in epoch seconds (for deterministic tests) */
@@ -60,7 +88,15 @@ export interface AuthenticatedActor {
   name: string;
   email?: string;
   capabilities: SessionCapabilities;
-  authMethod: "host_secret" | "cf_access" | "cf_access+token" | "token";
+  authMethod:
+    | "host_secret"
+    | "cf_access"
+    | "cf_access+token"
+    | "oidc"
+    | "oidc+token"
+    | "proxy"
+    | "proxy+token"
+    | "token";
 }
 
 export interface JwkKey {
@@ -241,13 +277,14 @@ async function loadJwks(
 }
 
 /**
- * Cryptographically verify a Cloudflare Zero Trust Access RS256 JWT using WebCrypto.
+ * Cryptographically verify any standard RS256 OIDC / JWKS JWT using WebCrypto.
  */
-export async function verifyCloudflareAccessJwt(
+export async function verifyRs256JwksJwt(
   token: string,
-  config: CfAccessConfig,
+  config: { issuer: string; jwksUri: string; audience: string; label?: string },
   options?: { fetchJwks?: (url: string) => Promise<JwksPayload>; nowSec?: () => number },
 ): Promise<{ ok: true; claims: VerifiedCfAccessClaims } | { ok: false; reason: string }> {
+  const label = config.label ?? "OIDC";
   const parts = token.split(".");
   if (parts.length !== 3) {
     return { ok: false, reason: "Malformed JWT structure" };
@@ -266,14 +303,13 @@ export async function verifyCloudflareAccessJwt(
 
   const now = options?.nowSec ? options.nowSec() : Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== "number" || now >= payload.exp) {
-    return { ok: false, reason: "Cloudflare Access JWT has expired" };
+    return { ok: false, reason: `${label} JWT has expired` };
   }
   if (typeof payload.nbf === "number" && now < payload.nbf - 60) {
-    return { ok: false, reason: "Cloudflare Access JWT is not yet valid" };
+    return { ok: false, reason: `${label} JWT is not yet valid` };
   }
 
-  const normDomain = normalizeTeamDomain(config.teamDomain);
-  const expectedIss = `https://${normDomain}`;
+  const expectedIss = config.issuer.trim().replace(/\/+$/, "").toLowerCase();
   const actualIss = typeof payload.iss === "string" ? payload.iss.replace(/\/+$/, "").toLowerCase() : "";
   if (actualIss !== expectedIss) {
     return { ok: false, reason: `Unexpected JWT issuer: ${actualIss || "(missing)"}` };
@@ -281,27 +317,26 @@ export async function verifyCloudflareAccessJwt(
 
   const audMatches =
     typeof payload.aud === "string"
-      ? payload.aud === config.aud
+      ? payload.aud === config.audience
       : Array.isArray(payload.aud)
-        ? payload.aud.includes(config.aud)
+        ? payload.aud.includes(config.audience)
         : false;
   if (!audMatches) {
-    return { ok: false, reason: "Cloudflare Access JWT audience mismatch" };
+    return { ok: false, reason: `${label} JWT audience mismatch` };
   }
 
   const email = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
   if (!email) {
-    return { ok: false, reason: "Cloudflare Access JWT is missing email claim" };
+    return { ok: false, reason: `${label} JWT is missing email claim` };
   }
 
-  const certsUrl = `${expectedIss}/cdn-cgi/access/certs`;
   let keys: JwkKey[];
   try {
-    keys = await loadJwks(certsUrl, false, options?.fetchJwks);
+    keys = await loadJwks(config.jwksUri, false, options?.fetchJwks);
   } catch (err) {
     return {
       ok: false,
-      reason: err instanceof Error ? err.message : "Failed to load Cloudflare Access keys",
+      reason: err instanceof Error ? err.message : `Failed to load ${label} keys`,
     };
   }
 
@@ -312,7 +347,7 @@ export async function verifyCloudflareAccessJwt(
   if (candidates.length === 0 && header.kid) {
     // Key rotation fallback: refresh JWKS once
     try {
-      keys = await loadJwks(certsUrl, true, options?.fetchJwks);
+      keys = await loadJwks(config.jwksUri, true, options?.fetchJwks);
       candidates = findCandidates(keys);
     } catch {
       // Ignore refresh error; will return unknown key below
@@ -355,7 +390,29 @@ export async function verifyCloudflareAccessJwt(
     }
   }
 
-  return { ok: false, reason: "Invalid Cloudflare Access JWT signature" };
+  return { ok: false, reason: `Invalid ${label} JWT signature` };
+}
+
+/**
+ * Cryptographically verify a Cloudflare Zero Trust Access RS256 JWT using WebCrypto.
+ */
+export async function verifyCloudflareAccessJwt(
+  token: string,
+  config: CfAccessConfig,
+  options?: { fetchJwks?: (url: string) => Promise<JwksPayload>; nowSec?: () => number },
+): Promise<{ ok: true; claims: VerifiedCfAccessClaims } | { ok: false; reason: string }> {
+  const normDomain = normalizeTeamDomain(config.teamDomain);
+  const expectedIss = `https://${normDomain}`;
+  return verifyRs256JwksJwt(
+    token,
+    {
+      issuer: expectedIss,
+      jwksUri: `${expectedIss}/cdn-cgi/access/certs`,
+      audience: config.aud,
+      label: "Cloudflare Access",
+    },
+    options,
+  );
 }
 
 function displayNameFromEmail(email: string): string {
@@ -427,6 +484,79 @@ export function verifyHostAdminRequest(
   };
 }
 
+function extractOidcJwt(req: Request, oidc: OidcJwtConfig): string | null {
+  if (oidc.headerName) {
+    const val = req.headers.get(oidc.headerName)?.trim();
+    if (val) return val.startsWith("Bearer ") ? val.slice(7).trim() : val;
+  }
+  const forwarded = req.headers.get("x-auth-request-access-token")?.trim();
+  if (forwarded) return forwarded;
+  const authz = req.headers.get("authorization")?.trim();
+  if (authz && authz.toLowerCase().startsWith("bearer ")) {
+    const tok = authz.slice(7).trim();
+    if (tok.split(".").length === 3) return tok;
+  }
+  if (oidc.cookieName) {
+    const cookies = parseCookieHeader(req.headers.get("cookie"));
+    const c = cookies[oidc.cookieName]?.trim();
+    if (c) return c;
+  }
+  return null;
+}
+
+function authorizeVerifiedIdentity(
+  email: string,
+  displayName: string | undefined,
+  baseMethod: "cf_access" | "oidc" | "proxy",
+  sessionToken: string | null,
+  policy: SessionAccessPolicy,
+  config: RelayAuthConfig,
+): { ok: true; actor: AuthenticatedActor } | { ok: false; status: number; error: string } {
+  const normEmail = email.trim().toLowerCase();
+  const emailRole = resolveEmailRole(normEmail, policy, config.hostEmail);
+  const tokenRole = sessionToken ? resolveTokenRole(sessionToken, policy) : null;
+
+  if (policy.requireToken && emailRole !== "host" && !tokenRole) {
+    return { ok: false, status: 403, error: "Valid session invite token required" };
+  }
+
+  const hasEmailAllowlist =
+    policy.editors.length > 0 || policy.commenters.length > 0 || policy.viewers.length > 0;
+
+  let finalRole: SessionRole | null = null;
+  if (emailRole === "host") {
+    finalRole = "host";
+  } else if (hasEmailAllowlist && policy.requireToken) {
+    if (emailRole && tokenRole) {
+      finalRole = ROLE_RANK[emailRole] <= ROLE_RANK[tokenRole] ? emailRole : tokenRole;
+    }
+  } else if (hasEmailAllowlist) {
+    finalRole = emailRole;
+  } else {
+    finalRole = tokenRole;
+  }
+
+  if (!finalRole) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Account ${normEmail} is not authorized for this Prozen session`,
+    };
+  }
+
+  const authMethod = tokenRole ? (`${baseMethod}+token` as const) : baseMethod;
+  return {
+    ok: true,
+    actor: {
+      role: finalRole,
+      email: normEmail,
+      name: displayName || displayNameFromEmail(normEmail),
+      capabilities: capabilitiesForRelayRole(finalRole),
+      authMethod,
+    },
+  };
+}
+
 /**
  * Authenticate and authorize a collaborator (or host in browser) against a session's access policy.
  */
@@ -465,7 +595,7 @@ export async function authenticateSessionRequest(
 
   const sessionToken = extractSessionToken(req, url);
 
-  // Mode 1: Cloudflare Access OAuth / 2FA JWT verification enabled (production default)
+  // Mode 1: Cloudflare Access OAuth / 2FA JWT verification
   if (config.cfAccess) {
     const jwt = extractAccessJwt(req);
     if (!jwt) {
@@ -478,53 +608,52 @@ export async function authenticateSessionRequest(
     if (!verified.ok) {
       return { ok: false, status: 401, error: verified.reason };
     }
-
-    const email = verified.claims.email;
-    const emailRole = resolveEmailRole(email, policy, config.hostEmail);
-    const tokenRole = sessionToken ? resolveTokenRole(sessionToken, policy) : null;
-
-    if (policy.requireToken && emailRole !== "host" && !tokenRole) {
-      return { ok: false, status: 403, error: "Valid session invite token required" };
-    }
-
-    const hasEmailAllowlist =
-      policy.editors.length > 0 || policy.commenters.length > 0 || policy.viewers.length > 0;
-
-    let finalRole: SessionRole | null = null;
-    if (emailRole === "host") {
-      finalRole = "host";
-    } else if (hasEmailAllowlist && policy.requireToken) {
-      // Both email allowlist AND token required: grant the lower (more restrictive) role
-      if (emailRole && tokenRole) {
-        finalRole = ROLE_RANK[emailRole] <= ROLE_RANK[tokenRole] ? emailRole : tokenRole;
-      }
-    } else if (hasEmailAllowlist) {
-      finalRole = emailRole;
-    } else {
-      finalRole = tokenRole;
-    }
-
-    if (!finalRole) {
-      return {
-        ok: false,
-        status: 403,
-        error: `Account ${email} is not authorized for this Prozen session`,
-      };
-    }
-
-    return {
-      ok: true,
-      actor: {
-        role: finalRole,
-        email,
-        name: verified.claims.name || displayNameFromEmail(email),
-        capabilities: capabilitiesForRelayRole(finalRole),
-        authMethod: tokenRole ? "cf_access+token" : "cf_access",
-      },
-    };
+    return authorizeVerifiedIdentity(
+      verified.claims.email,
+      verified.claims.name,
+      "cf_access",
+      sessionToken,
+      policy,
+      config,
+    );
   }
 
-  // Mode 2: Capability token mode (when Cloudflare Access is not configured, e.g. dev/local relay)
+  // Mode 2: Provider-agnostic OIDC RS256 JWKS JWT verification (Auth0, Keycloak, Authentik, etc.)
+  if (config.oidc) {
+    const jwt = extractOidcJwt(req, config.oidc);
+    if (!jwt) {
+      return { ok: false, status: 401, error: "OIDC authentication required" };
+    }
+    const verified = await verifyRs256JwksJwt(jwt, config.oidc, {
+      fetchJwks: config.fetchJwks,
+      nowSec: config.nowSec,
+    });
+    if (!verified.ok) {
+      return { ok: false, status: 401, error: verified.reason };
+    }
+    return authorizeVerifiedIdentity(
+      verified.claims.email,
+      verified.claims.name,
+      "oidc",
+      sessionToken,
+      policy,
+      config,
+    );
+  }
+
+  // Mode 3: Trusted reverse-proxy identity header (OAuth2-Proxy, Authelia, Caddy, Tailscale)
+  if (config.trustedProxyAuth) {
+    const proxyEmail = req.headers.get(config.trustedProxyAuth.emailHeader)?.trim().toLowerCase();
+    if (!proxyEmail) {
+      return { ok: false, status: 401, error: "Reverse proxy authentication required" };
+    }
+    const proxyName = config.trustedProxyAuth.nameHeader
+      ? req.headers.get(config.trustedProxyAuth.nameHeader)?.trim() || undefined
+      : undefined;
+    return authorizeVerifiedIdentity(proxyEmail, proxyName, "proxy", sessionToken, policy, config);
+  }
+
+  // Mode 4: Capability token mode (when no upstream identity provider is configured)
   if (!sessionToken) {
     return { ok: false, status: 401, error: "Session invite token required" };
   }

@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type { ServerWebSocket } from "bun";
 import {
   type AuthenticatedActor,
@@ -6,6 +8,7 @@ import {
   verifyHostAdminRequest,
 } from "./auth.ts";
 import { BunSqliteStorage } from "./bun-storage.ts";
+import { FsAssetStore } from "./fs-asset-store.ts";
 import {
   type RelayClientAssets,
   type RelayWsPeer,
@@ -20,7 +23,13 @@ export interface BunRelayServerOptions {
   auth: RelayAuthConfig;
   clientAssets: RelayClientAssets;
   assets?: RelayAssetStore;
+  /** Optional directory for persistent SQLite session files & local FsAssetStore blobs */
+  dataDir?: string;
   autoCheckpointDelayMs?: number;
+}
+
+function isSafeSessionId(sessionId: string): boolean {
+  return /^[a-zA-Z0-9._-]{1,80}$/.test(sessionId) && sessionId !== "." && sessionId !== "..";
 }
 
 interface BunRelayWsData {
@@ -40,6 +49,7 @@ export class BunRelayServer {
   private readonly auth: RelayAuthConfig;
   private readonly clientAssets: RelayClientAssets;
   private readonly assets: RelayAssetStore;
+  private readonly sessionsDir: string | null;
   private readonly autoCheckpointDelayMs: number;
   private readonly sessions = new Map<
     string,
@@ -53,8 +63,27 @@ export class BunRelayServer {
   constructor(options: BunRelayServerOptions) {
     this.auth = options.auth;
     this.clientAssets = options.clientAssets;
-    this.assets = options.assets ?? new MemoryAssetStore();
+    if (options.dataDir) {
+      const absDataDir = resolve(options.dataDir);
+      this.sessionsDir = join(absDataDir, "sessions");
+      mkdirSync(this.sessionsDir, { recursive: true });
+      this.assets = options.assets ?? new FsAssetStore(join(absDataDir, "assets"));
+    } else {
+      this.sessionsDir = null;
+      this.assets = options.assets ?? new MemoryAssetStore();
+    }
     this.autoCheckpointDelayMs = options.autoCheckpointDelayMs ?? 45_000;
+
+    // Reload any previously persisted sessions on disk
+    if (this.sessionsDir) {
+      for (const file of readdirSync(this.sessionsDir)) {
+        if (!file.endsWith(".sqlite")) continue;
+        const sid = file.slice(0, -".sqlite".length);
+        if (isSafeSessionId(sid)) {
+          this.getOrCreateSession(sid);
+        }
+      }
+    }
 
     const self = this;
     this.server = Bun.serve<BunRelayWsData>({
@@ -117,11 +146,30 @@ export class BunRelayServer {
     return this.sessions.get(sessionId)?.controller.store ?? null;
   }
 
+  private getExistingSession(sessionId: string) {
+    const existing = this.sessions.get(sessionId);
+    if (existing) return existing;
+    if (this.sessionsDir && isSafeSessionId(sessionId)) {
+      const dbPath = join(this.sessionsDir, `${sessionId}.sqlite`);
+      if (existsSync(dbPath)) {
+        return this.getOrCreateSession(sessionId);
+      }
+    }
+    return undefined;
+  }
+
   private getOrCreateSession(sessionId: string) {
+    if (!isSafeSessionId(sessionId)) {
+      throw new Error(`Invalid sessionId: "${sessionId}"`);
+    }
     let entry = this.sessions.get(sessionId);
     if (entry) return entry;
 
-    const sql = new BunSqliteStorage(":memory:");
+    const dbPath = this.sessionsDir ? join(this.sessionsDir, `${sessionId}.sqlite`) : ":memory:";
+    const sql = new BunSqliteStorage(dbPath);
+    if (this.sessionsDir) {
+      sql.exec("PRAGMA journal_mode = WAL");
+    }
     let ctrlRef!: RelaySessionController;
 
     const scheduleCheckpoint = () => {
@@ -198,11 +246,14 @@ export class BunRelayServer {
     const adminSessionMatch = pathname.match(/^\/admin\/sessions\/([^/]+)/);
     if (adminSessionMatch) {
       const sessionId = adminSessionMatch[1]!;
+      if (!isSafeSessionId(sessionId)) {
+        return Response.json({ error: "Invalid sessionId" }, { status: 400 });
+      }
       if (pathname.endsWith("/publish") && req.method === "POST") {
         const entry = this.getOrCreateSession(sessionId);
         return entry.controller.handleRequest(req, sessionId);
       }
-      const entry = this.sessions.get(sessionId);
+      const entry = this.getExistingSession(sessionId);
       if (!entry) {
         const admin = verifyHostAdminRequest(req, this.auth);
         if (!admin.ok) return Response.json({ error: admin.error }, { status: admin.status });
@@ -215,7 +266,7 @@ export class BunRelayServer {
     const wsMatch = pathname.match(/^\/s\/([^/]+)\/__prozen\/ws$/);
     if (wsMatch) {
       const sessionId = wsMatch[1]!;
-      const entry = this.sessions.get(sessionId);
+      const entry = this.getExistingSession(sessionId);
       if (!entry || !entry.controller.store.isInitialized()) {
         return new Response("Session not found", { status: 404 });
       }
@@ -242,7 +293,7 @@ export class BunRelayServer {
     const sessionMatch = pathname.match(/^\/s\/([^/]+)/);
     if (sessionMatch) {
       const sessionId = sessionMatch[1]!;
-      const entry = this.sessions.get(sessionId);
+      const entry = this.getExistingSession(sessionId);
       if (!entry) return Response.json({ error: "Session not found" }, { status: 404 });
       if (pathname.endsWith("/__prozen/events")) {
         server.timeout(req, 0);
@@ -256,6 +307,13 @@ export class BunRelayServer {
   public close(): void {
     for (const entry of this.sessions.values()) {
       if (entry.alarmTimer) clearTimeout(entry.alarmTimer);
+      try {
+        if (entry.controller.store.isInitialized()) {
+          entry.controller.store.flushDirtyCheckpoints();
+        }
+      } catch {
+        // Best-effort checkpoint flush on shutdown
+      }
       entry.controller.store.close();
       entry.sql.close();
     }
