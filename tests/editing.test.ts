@@ -744,12 +744,16 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
         expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Unsaved main edit.");
         expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).not.toContain("Only on alt-intro.");
 
-        // 4. Alice switches back to alt-intro -> her unsaved alt-intro edit is ALSO preserved,
-        //    and when Bob switches to alt-intro he receives it via branch-scoped sync!
-        a2.switchBranch("alt-intro");
-        expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Only on alt-intro.");
+        // 4. Alice is back on main while Bob switches to alt-intro -> Alice's background branch
+        //    state replies to Bob's SyncStep1 so Bob immediately sees Alice's earlier alt-intro edit!
         b2.switchBranch("alt-intro");
         expect(b2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Only on alt-intro.");
+        // And Bob's main edits did not get overwritten when Alice stayed on main
+        expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Unsaved main edit.");
+
+        // 5. Alice switches back to alt-intro -> her unsaved alt-intro edit is still preserved
+        a2.switchBranch("alt-intro");
+        expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Only on alt-intro.");
       } finally {
         (globalThis as Record<string, unknown>).BroadcastChannel = prevBC;
       }

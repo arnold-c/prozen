@@ -2163,6 +2163,38 @@ export class ProzenClient {
     }
   }
 
+  private handleBackgroundSandboxBranchCrdt(branchId: string, bytes: Uint8Array): void {
+    const saved = this.sandboxBranchStates.get(branchId);
+    if (!saved || bytes.byteLength === 0 || !this.sandboxChannel) return;
+    try {
+      const decoder = decoding.createDecoder(bytes);
+      const msgType = decoding.readVarUint(decoder);
+      if (msgType !== CRDT_MSG_SYNC) return;
+
+      const tempDoc = new Y.Doc();
+      Y.applyUpdate(tempDoc, saved, REMOTE_WS_ORIGIN);
+
+      const replyEncoder = encoding.createEncoder();
+      encoding.writeVarUint(replyEncoder, CRDT_MSG_SYNC);
+      syncProtocol.readSyncMessage(decoder, replyEncoder, tempDoc, REMOTE_WS_ORIGIN);
+
+      // Persist any incoming edits for that background branch
+      this.sandboxBranchStates.set(branchId, Y.encodeStateAsUpdate(tempDoc));
+      tempDoc.destroy();
+
+      if (encoding.length(replyEncoder) > 1) {
+        this.sandboxChannel.postMessage({
+          __prozenSandboxCrdt: {
+            branchId,
+            frame: encoding.toUint8Array(replyEncoder),
+          },
+        });
+      }
+    } catch {
+      // Ignore malformed background sync frame
+    }
+  }
+
   public bootLocalSandbox(config: LocalSandboxConfig): void {
     this.connected = true;
     this.sandboxStatusLabel = config.statusLabel ?? "Live Sandbox";
@@ -2220,10 +2252,14 @@ export class ProzenClient {
           const msg = (
             data as { __prozenSandboxCrdt: { branchId: string; frame: Uint8Array | ArrayBuffer } }
           ).__prozenSandboxCrdt;
-          // Strictly isolate CRDT & awareness frames to matching branch
-          if (msg.branchId !== this.branchId) return;
           const bytes =
             msg.frame instanceof Uint8Array ? msg.frame : new Uint8Array(msg.frame);
+          if (msg.branchId !== this.branchId) {
+            // Keep background branches synced (e.g. Alice edited alt-intro earlier, returned to main,
+            // and Bob later switches to alt-intro and requests SyncStep1).
+            this.handleBackgroundSandboxBranchCrdt(msg.branchId, bytes);
+            return;
+          }
           this.handleBinaryMessage(bytes);
           return;
         }
