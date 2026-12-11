@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { defaultBranchForCapabilities, isBranchAllowedForCapabilities } from "@prozen/shared";
 import type { ServerWebSocket } from "bun";
 import {
   type AuthenticatedActor,
@@ -179,11 +180,7 @@ export class BunRelayServer {
         cur.alarmTimer = null;
         const created = cur.controller.store.flushDirtyCheckpoints();
         if (created.length > 0) {
-          cur.controller.broadcastJson({
-            type: "history_updated",
-            branches: cur.controller.store.listBranches(),
-            latestRevision: created[created.length - 1],
-          });
+          cur.controller.broadcastHistoryUpdated(created[created.length - 1]);
         }
       }, this.autoCheckpointDelayMs);
     };
@@ -325,7 +322,18 @@ export class BunRelayServer {
       if (!authRes.ok) {
         return new Response(authRes.error, { status: authRes.status });
       }
-      const branchId = url.searchParams.get("branch") || "main";
+      const branchId =
+        url.searchParams.get("branch") ||
+        defaultBranchForCapabilities(
+          authRes.actor.capabilities,
+          entry.controller.store.listBranches().map((b) => b.id),
+        );
+      if (!isBranchAllowedForCapabilities(branchId, authRes.actor.capabilities)) {
+        return new Response(
+          `Access to branch "${branchId}" is not permitted for your account`,
+          { status: 403 },
+        );
+      }
       if (!entry.controller.store.getBranch(branchId)) {
         return new Response(`Unknown branch: ${branchId}`, { status: 404 });
       }

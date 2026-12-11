@@ -1,3 +1,4 @@
+import { defaultBranchForCapabilities, isBranchAllowedForCapabilities } from "@prozen/shared";
 import type { CfDurableObjectState, CfR2Bucket, CfWebSocket, CfWebSocketPair, ProzenWorkerEnv } from "./cf-types.ts";
 import { type AuthenticatedActor, type RelayAuthConfig, authenticateSessionRequest } from "./auth.ts";
 import {
@@ -209,7 +210,18 @@ export class ProzenSessionDO {
         return new Response(authRes.error, { status: authRes.status });
       }
 
-      const branchId = url.searchParams.get("branch") || "main";
+      const branchId =
+        url.searchParams.get("branch") ||
+        defaultBranchForCapabilities(
+          authRes.actor.capabilities,
+          this.controller.store.listBranches().map((b) => b.id),
+        );
+      if (!isBranchAllowedForCapabilities(branchId, authRes.actor.capabilities)) {
+        return new Response(
+          `Access to branch "${branchId}" is not permitted for your account`,
+          { status: 403 },
+        );
+      }
       if (!this.controller.store.getBranch(branchId)) {
         return new Response(`Unknown branch: ${branchId}`, { status: 404 });
       }
@@ -262,12 +274,7 @@ export class ProzenSessionDO {
   async alarm(): Promise<void> {
     const created = this.controller.store.flushDirtyCheckpoints();
     if (created.length > 0) {
-      const branches = this.controller.store.listBranches();
-      this.controller.broadcastJson({
-        type: "history_updated",
-        branches,
-        latestRevision: created[created.length - 1],
-      });
+      this.controller.broadcastHistoryUpdated(created[created.length - 1]);
     }
   }
 }

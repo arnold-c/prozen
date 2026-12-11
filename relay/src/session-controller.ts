@@ -2,9 +2,13 @@ import {
   type ClientToServerMessage,
   type PreviewManifest,
   type RelayBranchPeerPresence,
+  type RelayRevisionSummary,
   type ServerToClientMessage,
+  type SessionCapabilities,
   Y,
+  defaultBranchForCapabilities,
   encodeSyncUpdateFrame,
+  isBranchAllowedForCapabilities,
   shortHash,
 } from "@prozen/shared";
 import {
@@ -12,6 +16,8 @@ import {
   type RelayAuthConfig,
   type SessionAccessPolicy,
   authenticateSessionRequest,
+  capabilitiesForRelayRole,
+  resolveEmailRole,
   verifyHostAdminRequest,
 } from "./auth.ts";
 import { buildSessionTokenCookie, injectRelayClientRuntime } from "./html-inject.ts";
@@ -257,12 +263,102 @@ export class RelaySessionController {
     return peers;
   }
 
+  public getActiveBranchPresenceForCapabilities(
+    capabilities: SessionCapabilities,
+  ): RelayBranchPeerPresence[] {
+    return this.getActiveBranchPresence().filter((p) =>
+      isBranchAllowedForCapabilities(p.branchId, capabilities),
+    );
+  }
+
   public broadcastBranchPresence(): void {
     const activePeers = this.getActiveBranchPresence();
     const snap = JSON.stringify(activePeers);
     if (snap === this.lastPresenceSnapshot) return;
     this.lastPresenceSnapshot = snap;
-    this.broadcastJson({ type: "branch_presence", activePeers });
+    for (const peer of this.wsPeers) {
+      const visible = activePeers.filter((p) =>
+        isBranchAllowedForCapabilities(p.branchId, peer.actor.capabilities),
+      );
+      try {
+        peer.sendText(
+          JSON.stringify({ type: "branch_presence", activePeers: visible } satisfies ServerToClientMessage),
+        );
+      } catch {
+        // Ignore broken peer
+      }
+    }
+    for (const peer of this.ssePeers.values()) {
+      const visible = activePeers.filter((p) =>
+        isBranchAllowedForCapabilities(p.branchId, peer.actor.capabilities),
+      );
+      peer.sendEvent(
+        "json",
+        JSON.stringify({ type: "branch_presence", activePeers: visible } satisfies ServerToClientMessage),
+      );
+    }
+  }
+
+  public broadcastHistoryUpdated(latestRevision?: RelayRevisionSummary): void {
+    const allBranches = this.store.listBranches();
+    const buildPayload = (capabilities: SessionCapabilities): string | null => {
+      if (capabilities.canViewHistory === false) return null;
+      const visibleBranches = allBranches.filter((b) =>
+        isBranchAllowedForCapabilities(b.id, capabilities),
+      );
+      const visibleLatest =
+        latestRevision && isBranchAllowedForCapabilities(latestRevision.branchId, capabilities)
+          ? latestRevision
+          : undefined;
+      return JSON.stringify({
+        type: "history_updated",
+        branches: visibleBranches,
+        ...(visibleLatest ? { latestRevision: visibleLatest } : {}),
+      } satisfies ServerToClientMessage);
+    };
+
+    for (const peer of this.wsPeers) {
+      const payload = buildPayload(peer.actor.capabilities);
+      if (!payload) continue;
+      try {
+        peer.sendText(payload);
+      } catch {
+        // Ignore broken peer
+      }
+    }
+    for (const peer of this.ssePeers.values()) {
+      const payload = buildPayload(peer.actor.capabilities);
+      if (!payload) continue;
+      peer.sendEvent("json", payload);
+    }
+  }
+
+  private disconnectPeersAffectedByPolicyUpdate(updated: SessionAccessPolicy): void {
+    const isPeerAffected = (actor: AuthenticatedActor, branchId: string): boolean => {
+      if (actor.role === "host") return false;
+      if (updated.revoked) return true;
+      if (actor.email) {
+        const nextRole = resolveEmailRole(actor.email, updated, this.auth.hostEmail);
+        if (!nextRole || nextRole !== actor.role) return true;
+        const nextCaps = capabilitiesForRelayRole(nextRole, updated, actor.email);
+        if (!isBranchAllowedForCapabilities(branchId, nextCaps)) return true;
+        return JSON.stringify(actor.capabilities) !== JSON.stringify(nextCaps);
+      }
+      const nextCaps = capabilitiesForRelayRole(actor.role, updated);
+      if (!isBranchAllowedForCapabilities(branchId, nextCaps)) return true;
+      return JSON.stringify(actor.capabilities) !== JSON.stringify(nextCaps);
+    };
+
+    for (const peer of Array.from(this.wsPeers)) {
+      if (isPeerAffected(peer.actor, peer.branchId)) {
+        peer.close(4001, "Access policy updated");
+      }
+    }
+    for (const peer of Array.from(this.ssePeers.values())) {
+      if (isPeerAffected(peer.actor, peer.branchId)) {
+        peer.close();
+      }
+    }
   }
 
   private buildConnectedMessage(branchId: string, actor: AuthenticatedActor): ServerToClientMessage {
@@ -274,6 +370,9 @@ export class RelaySessionController {
     if (!pass1) {
       throw new Error(`Missing Pass-1 version: ${branch.pass1VersionId}`);
     }
+    const visibleBranches = this.store
+      .listBranches()
+      .filter((b) => isBranchAllowedForCapabilities(b.id, actor.capabilities));
     return {
       type: "connected",
       manifest: pass1.manifest,
@@ -291,8 +390,8 @@ export class RelaySessionController {
       },
       sessionId: this.store.getSessionId(),
       branchId: branch.id,
-      branches: this.store.listBranches(),
-      activePeers: this.getActiveBranchPresence(),
+      branches: visibleBranches,
+      activePeers: this.getActiveBranchPresenceForCapabilities(actor.capabilities),
       capabilities: actor.capabilities,
     };
   }
@@ -489,7 +588,18 @@ export class RelaySessionController {
 
     // SSE stream (`GET /s/:id/__prozen/events?branch=...`)
     if (subPath === "/__prozen/events" && req.method === "GET") {
-      const requestedBranch = url.searchParams.get("branch") || "main";
+      const requestedBranch =
+        url.searchParams.get("branch") ||
+        defaultBranchForCapabilities(
+          actor.capabilities,
+          this.store.listBranches().map((b) => b.id),
+        );
+      if (!isBranchAllowedForCapabilities(requestedBranch, actor.capabilities)) {
+        return jsonResponse(
+          { error: `Access to branch "${requestedBranch}" is not permitted for your account` },
+          403,
+        );
+      }
       const branch = this.store.getBranch(requestedBranch);
       if (!branch) return jsonResponse({ error: `Unknown branch: ${requestedBranch}` }, 404);
       return this.handleSseConnect(req, branch.id, actor);
@@ -577,17 +687,41 @@ export class RelaySessionController {
 
     // History tree (`GET /s/:id/__prozen/history`)
     if (subPath === "/__prozen/history" && req.method === "GET") {
+      if (actor.capabilities.canViewHistory === false) {
+        return jsonResponse(
+          { error: "History viewing is disabled for your account on this session" },
+          403,
+        );
+      }
       return jsonResponse({
-        ...this.store.getHistoryTree(),
-        activePeers: this.getActiveBranchPresence(),
+        ...this.store.getHistoryTreeForCapabilities(actor.capabilities),
+        activePeers: this.getActiveBranchPresenceForCapabilities(actor.capabilities),
       });
     }
 
     // Revision detail + unified diffs (`GET /s/:id/__prozen/revisions/:revId`)
     const revMatch = subPath.match(/^\/__prozen\/revisions\/([^/]+)$/);
     if (revMatch && req.method === "GET") {
+      if (actor.capabilities.canViewHistory === false) {
+        return jsonResponse(
+          { error: "History viewing is disabled for your account on this session" },
+          403,
+        );
+      }
       const revId = revMatch[1]!;
       const compare = url.searchParams.get("compare") || undefined;
+      if (!this.store.isRevisionAllowedForCapabilities(revId, actor.capabilities)) {
+        return jsonResponse(
+          { error: "You do not have permission to view this revision" },
+          403,
+        );
+      }
+      if (compare && !this.store.isRevisionAllowedForCapabilities(compare, actor.capabilities)) {
+        return jsonResponse(
+          { error: "You do not have permission to compare against this revision" },
+          403,
+        );
+      }
       const detail = this.store.getRevisionDetail(revId, compare);
       if (!detail) return jsonResponse({ error: "Revision not found" }, 404);
       return jsonResponse(detail);
@@ -604,6 +738,12 @@ export class RelaySessionController {
         force?: boolean;
       };
       const branchId = body.branchId || url.searchParams.get("branch") || "main";
+      if (!isBranchAllowedForCapabilities(branchId, actor.capabilities)) {
+        return jsonResponse(
+          { error: `Access to branch "${branchId}" is not permitted for your account` },
+          403,
+        );
+      }
       try {
         const rev = this.store.createCheckpoint(branchId, {
           kind: "named",
@@ -611,9 +751,11 @@ export class RelaySessionController {
           message: body.message,
           force: body.force !== false,
         });
-        const branches = this.store.listBranches();
+        const branches = this.store
+          .listBranches()
+          .filter((b) => isBranchAllowedForCapabilities(b.id, actor.capabilities));
         if (rev) {
-          this.broadcastJson({ type: "history_updated", branches, latestRevision: rev });
+          this.broadcastHistoryUpdated(rev);
         }
         return jsonResponse({ ok: true, revision: rev, branches });
       } catch (err) {
@@ -635,6 +777,15 @@ export class RelaySessionController {
         return jsonResponse({ error: "Missing targetRevId" }, 400);
       }
       const branchId = body.branchId || url.searchParams.get("branch") || "main";
+      if (
+        !isBranchAllowedForCapabilities(branchId, actor.capabilities) ||
+        !this.store.isRevisionAllowedForCapabilities(body.targetRevId, actor.capabilities)
+      ) {
+        return jsonResponse(
+          { error: "You do not have permission to roll back on this branch or revision" },
+          403,
+        );
+      }
       try {
         const rev = this.store.rollbackBranch(
           branchId,
@@ -642,8 +793,10 @@ export class RelaySessionController {
           resolveAuthorLabel(req, actor),
           body.message,
         );
-        const branches = this.store.listBranches();
-        this.broadcastJson({ type: "history_updated", branches, latestRevision: rev });
+        const branches = this.store
+          .listBranches()
+          .filter((b) => isBranchAllowedForCapabilities(b.id, actor.capabilities));
+        this.broadcastHistoryUpdated(rev);
         return jsonResponse({ ok: true, revision: rev, branches });
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -668,6 +821,12 @@ export class RelaySessionController {
       let fromRevId = body.fromRevId;
       if (!fromRevId) {
         const srcBranchId = body.fromBranchId || url.searchParams.get("branch") || "main";
+        if (!isBranchAllowedForCapabilities(srcBranchId, actor.capabilities)) {
+          return jsonResponse(
+            { error: `Access to branch "${srcBranchId}" is not permitted for your account` },
+            403,
+          );
+        }
         this.store.createCheckpoint(srcBranchId, {
           kind: "auto",
           author: authorLabel,
@@ -675,17 +834,20 @@ export class RelaySessionController {
         const srcBranch = this.store.getBranch(srcBranchId);
         if (!srcBranch) return jsonResponse({ error: `Unknown branch: ${srcBranchId}` }, 404);
         fromRevId = srcBranch.headRevisionId;
+      } else if (!this.store.isRevisionAllowedForCapabilities(fromRevId, actor.capabilities)) {
+        return jsonResponse(
+          { error: "You do not have permission to branch from this revision" },
+          403,
+        );
       }
       try {
         const created = this.store.createBranch(body.name, fromRevId, authorLabel, {
           copyComments: body.copyComments !== false,
         });
-        const branches = this.store.listBranches();
-        this.broadcastJson({
-          type: "history_updated",
-          branches,
-          latestRevision: created.revision,
-        });
+        const branches = this.store
+          .listBranches()
+          .filter((b) => isBranchAllowedForCapabilities(b.id, actor.capabilities));
+        this.broadcastHistoryUpdated(created.revision);
         return jsonResponse({ ok: true, branch: created.branch, revision: created.revision, branches }, 201);
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -695,9 +857,30 @@ export class RelaySessionController {
     // Allowlisted Pass-1 static assets (`GET /s/:id/assets/*`)
     if (subPath.startsWith("/assets/") && req.method === "GET") {
       const assetRel = subPath.slice("/assets/".length);
-      const requestedBranch = url.searchParams.get("branch") || "main";
+      const requestedBranch =
+        url.searchParams.get("branch") ||
+        defaultBranchForCapabilities(
+          actor.capabilities,
+          this.store.listBranches().map((b) => b.id),
+        );
+      if (!isBranchAllowedForCapabilities(requestedBranch, actor.capabilities)) {
+        return jsonResponse(
+          { error: `Access to branch "${requestedBranch}" is not permitted for your account` },
+          403,
+        );
+      }
       const requestedPass1 = url.searchParams.get("p1");
-      const branch = this.store.getBranch(requestedBranch) ?? this.store.getBranch("main");
+      const branch = this.store.getBranch(requestedBranch);
+      if (
+        requestedPass1 &&
+        actor.capabilities.canViewHistory === false &&
+        requestedPass1 !== branch?.pass1VersionId
+      ) {
+        return jsonResponse(
+          { error: "Historical asset versions are disabled for your account" },
+          403,
+        );
+      }
       const versionId = requestedPass1 || branch?.pass1VersionId;
       if (!versionId) return new Response("Not found", { status: 404 });
 
@@ -745,7 +928,18 @@ export class RelaySessionController {
 
     // Main session HTML document (`GET /s/:id` or `/s/:id/`)
     if ((subPath === "/" || subPath === "") && req.method === "GET") {
-      const requestedBranch = url.searchParams.get("branch") || "main";
+      const requestedBranch =
+        url.searchParams.get("branch") ||
+        defaultBranchForCapabilities(
+          actor.capabilities,
+          this.store.listBranches().map((b) => b.id),
+        );
+      if (!isBranchAllowedForCapabilities(requestedBranch, actor.capabilities)) {
+        return jsonResponse(
+          { error: `Access to branch "${requestedBranch}" is not permitted for your account` },
+          403,
+        );
+      }
       const branch = this.store.getBranch(requestedBranch);
       if (!branch) {
         return jsonResponse({ error: `Unknown branch: ${requestedBranch}` }, 404);
@@ -915,7 +1109,8 @@ export class RelaySessionController {
       }
 
       if (body.accessPolicy) {
-        this.store.updateAccessPolicy(body.accessPolicy);
+        const updatedPolicy = this.store.updateAccessPolicy(body.accessPolicy);
+        this.disconnectPeersAffectedByPolicyUpdate(updatedPolicy);
       }
 
       const updInput: PublishUpdateInput = {
@@ -937,11 +1132,7 @@ export class RelaySessionController {
           bId,
         );
       }
-      this.broadcastJson({
-        type: "history_updated",
-        branches: this.store.listBranches(),
-        latestRevision: res.revision,
-      });
+      this.broadcastHistoryUpdated(res.revision);
       return jsonResponse({
         ok: true,
         mode: "updated",
@@ -972,10 +1163,22 @@ export class RelaySessionController {
       return jsonResponse(this.store.getHistoryTree());
     }
 
+    // GET /admin/sessions/:id/access
+    if (pathname.endsWith("/access") && req.method === "GET") {
+      return jsonResponse({
+        ok: true,
+        sessionId: this.store.getSessionId(),
+        accessPolicy: this.store.getAccessPolicy(),
+        branches: this.store.listBranches(),
+        summary: this.store.getSessionSummary(),
+      });
+    }
+
     // PATCH /admin/sessions/:id/access
     if (pathname.endsWith("/access") && req.method === "PATCH") {
       const patch = (await req.json()) as Partial<SessionAccessPolicy>;
       const updated = this.store.updateAccessPolicy(patch);
+      this.disconnectPeersAffectedByPolicyUpdate(updated);
       return jsonResponse({
         ok: true,
         accessPolicy: updated,

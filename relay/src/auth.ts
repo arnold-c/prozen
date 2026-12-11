@@ -546,7 +546,11 @@ function displayNameFromEmail(email: string): string {
     .join(" ") || email;
 }
 
-function resolveEmailRole(email: string, policy: SessionAccessPolicy, hostEmail?: string): SessionRole | null {
+export function resolveEmailRole(
+  email: string,
+  policy: SessionAccessPolicy,
+  hostEmail?: string,
+): SessionRole | null {
   const norm = email.trim().toLowerCase();
   if (!norm) return null;
   const effectiveHost = (policy.hostEmail || hostEmail || "").trim().toLowerCase();

@@ -230,6 +230,7 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
     const aliceJwt = await signAccessJwt(key.privateKey, "e2e-kid", "alice@uni.edu");
     const bobJwt = await signAccessJwt(key.privateKey, "e2e-kid", "bob@uni.edu");
     const reviewerJwt = await signAccessJwt(key.privateKey, "e2e-kid", "reviewer@uni.edu");
+    const readerJwt = await signAccessJwt(key.privateKey, "e2e-kid", "reader@uni.edu");
     const hostHeaders = {
       Authorization: `Bearer ${hostSecret}`,
       "Content-Type": "application/json",
@@ -279,7 +280,7 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
           hostEmail: "owner@lab.org",
           editors: ["alice@uni.edu", "bob@uni.edu"],
           commenters: ["reviewer@uni.edu"],
-          viewers: [],
+          viewers: ["reader@uni.edu"],
         },
       }),
     });
@@ -426,10 +427,85 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
         body: JSON.stringify({ name: "Alt Draft", fromRevId: rev0 }),
       });
       expect(branchRes.status).toBe(201);
-      const branchJson = (await branchRes.json()) as { branch: { id: string } };
+      const branchJson = (await branchRes.json()) as {
+        branch: { id: string };
+        revision: { id: string };
+      };
       expect(branchJson.branch.id).toBe("alt-draft");
+      const altBranchRevId = branchJson.revision.id;
 
-      // Reviewer (commenter) CAN inspect full history, view revision diffs, load alt-draft HTML, and switch to alt-draft WS!
+      // Viewer default: CAN view main HTML, CANNOT view history (403), CANNOT view alt-draft (403)
+      const readerMainHtml = await fetch(`${relay.url}/s/paper-demo`, {
+        headers: { "Cf-Access-Jwt-Assertion": readerJwt },
+      });
+      expect(readerMainHtml.status).toBe(200);
+      const readerHistRes = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
+        headers: { "Cf-Access-Jwt-Assertion": readerJwt },
+      });
+      expect(readerHistRes.status).toBe(403);
+      const readerRevRes = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/revisions/${encodeURIComponent(cpRevId)}`,
+        { headers: { "Cf-Access-Jwt-Assertion": readerJwt } },
+      );
+      expect(readerRevRes.status).toBe(403);
+      const readerAltHtml = await fetch(`${relay.url}/s/paper-demo?branch=alt-draft`, {
+        headers: { "Cf-Access-Jwt-Assertion": readerJwt },
+      });
+      expect(readerAltHtml.status).toBe(403);
+
+      // Reviewer (commenter) default: sees ONLY `main` and `main`'s history — `alt-draft` is hidden & blocked (403)!
+      const revHistMainOnlyRes = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
+        headers: { "Cf-Access-Jwt-Assertion": reviewerJwt },
+      });
+      expect(revHistMainOnlyRes.status).toBe(200);
+      const revHistMainOnly = (await revHistMainOnlyRes.json()) as RelayHistoryPayload;
+      expect(revHistMainOnly.branches.map((b) => b.id)).toEqual(["main"]);
+      expect(revHistMainOnly.revisions.some((r) => r.branchId === "alt-draft")).toBe(false);
+      expect(revHistMainOnly.displayNames?.["reviewer@uni.edu"]).toBe("Dr. Reviewer");
+
+      const revMainDetailRes = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/revisions/${encodeURIComponent(cpRevId)}`,
+        { headers: { "Cf-Access-Jwt-Assertion": reviewerJwt } },
+      );
+      expect(revMainDetailRes.status).toBe(200);
+
+      const revAltRevBlocked = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/revisions/${encodeURIComponent(altBranchRevId)}`,
+        { headers: { "Cf-Access-Jwt-Assertion": reviewerJwt } },
+      );
+      expect(revAltRevBlocked.status).toBe(403);
+
+      const revAltHtmlBlocked = await fetch(`${relay.url}/s/paper-demo?branch=alt-draft`, {
+        headers: { "Cf-Access-Jwt-Assertion": reviewerJwt },
+      });
+      expect(revAltHtmlBlocked.status).toBe(403);
+
+      const revAltSseBlocked = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/events?branch=alt-draft`,
+        { headers: { "Cf-Access-Jwt-Assertion": reviewerJwt } },
+      );
+      expect(revAltSseBlocked.status).toBe(403);
+
+      const revAltWsBlocked = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/ws?branch=alt-draft`,
+        { headers: { "Cf-Access-Jwt-Assertion": reviewerJwt } },
+      );
+      expect(revAltWsBlocked.status).toBe(403);
+
+      // Host inspects & updates access policy (`GET`/`PATCH /admin/sessions/:id/access`) to open all branches for commenters!
+      const getAccessBefore = await fetch(`${relay.url}/admin/sessions/paper-demo/access`, {
+        headers: { Authorization: `Bearer ${hostSecret}` },
+      });
+      expect(getAccessBefore.status).toBe(200);
+
+      const patchAccessRes = await fetch(`${relay.url}/admin/sessions/paper-demo/access`, {
+        method: "PATCH",
+        headers: hostHeaders,
+        body: JSON.stringify({ commenterBranches: "all" }),
+      });
+      expect(patchAccessRes.status).toBe(200);
+
+      // Now Reviewer (commenter) CAN inspect full history across all branches, load alt-draft HTML, and switch to alt-draft WS!
       const revHistRes = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
         headers: { "Cf-Access-Jwt-Assertion": reviewerJwt },
       });
@@ -438,11 +514,11 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       expect(revHist.branches.map((b) => b.id)).toEqual(["main", "alt-draft"]);
       expect(revHist.displayNames?.["reviewer@uni.edu"]).toBe("Dr. Reviewer");
 
-      const revDetailRes = await fetch(
-        `${relay.url}/s/paper-demo/__prozen/revisions/${encodeURIComponent(cpRevId)}`,
+      const revAltRevOk = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/revisions/${encodeURIComponent(altBranchRevId)}`,
         { headers: { "Cf-Access-Jwt-Assertion": reviewerJwt } },
       );
-      expect(revDetailRes.status).toBe(200);
+      expect(revAltRevOk.status).toBe(200);
 
       const revAltHtml = await fetch(`${relay.url}/s/paper-demo?branch=alt-draft`, {
         headers: { "Cf-Access-Jwt-Assertion": reviewerJwt },
@@ -457,11 +533,18 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       try {
         expect(revAltClient.connected.branchId).toBe("alt-draft");
         expect(revAltClient.connected.role).toBe("commenter");
+        expect(revAltClient.connected.capabilities?.canViewAllBranches).toBe(true);
         expect(revAltClient.connected.user?.name).toBe("Dr. Reviewer");
         expect(revAltClient.connected.user?.email).toBe("reviewer@uni.edu");
       } finally {
         revAltClient.close();
       }
+
+      // Meanwhile Viewer (`reader@uni.edu`) STILL has no history and no alt-draft access!
+      const readerStillBlocked = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
+        headers: { "Cf-Access-Jwt-Assertion": readerJwt },
+      });
+      expect(readerStillBlocked.status).toBe(403);
 
       // Inspect history tree + simultaneous cross-branch editing presence!
       const bobAltUrl =

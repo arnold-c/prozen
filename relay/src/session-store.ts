@@ -2,6 +2,7 @@ import {
   type PreviewManifest,
   type ProzenAwarenessState,
   type ProzenCommentAnchor,
+  type ProzenUserIdentity,
   type RelayBranchInfo,
   type RelayHistoryPayload,
   type RelayRevisionDetail,
@@ -9,6 +10,7 @@ import {
   type RelaySessionIndexEntry,
   type RevisionDiffStats,
   type RevisionKind,
+  type SessionCapabilities,
   CRDT_MSG_AWARENESS,
   CRDT_MSG_SYNC,
   CRDT_SCHEMA_VERSION,
@@ -18,6 +20,7 @@ import {
   computeFileDiffStats,
   computeUnifiedDiff,
   decoding,
+  effectiveCommentLevel,
   encodeAwarenessUpdateFrame,
   encodeSyncStep1Frame,
   encodeSyncUpdateFrame,
@@ -26,6 +29,7 @@ import {
   getFilesMap,
   getMetaMap,
   getOrCreateFileText,
+  isBranchAllowedForCapabilities,
   listAnchoredComments,
   normalizeLineEndings,
   sha256,
@@ -196,6 +200,132 @@ function computeSnapshotStats(
   return { filesChanged, linesAdded, linesRemoved };
 }
 
+function isCommentAuthorOwnedByActor(
+  author: ProzenUserIdentity | undefined,
+  actor: AuthenticatedActor,
+): boolean {
+  if (actor.email) {
+    const actorEmail = actor.email.trim().toLowerCase();
+    const authorEmail = author?.email?.trim().toLowerCase();
+    return Boolean(authorEmail && authorEmail === actorEmail);
+  }
+  // Anonymous capability-token users never own comments authored by verified email accounts
+  return !author?.email;
+}
+
+function checkAuthorEmailSpoof(
+  author: ProzenUserIdentity | undefined,
+  actor: AuthenticatedActor,
+): string | null {
+  if (!actor.email || !author?.email) return null;
+  if (author.email.trim().toLowerCase() !== actor.email.trim().toLowerCase()) {
+    return "Cannot author a comment or reply as another collaborator's email";
+  }
+  return null;
+}
+
+/**
+ * Validate every comment-level change between `prevComments` and `nextComments` against
+ * `actor`'s granular `commentLevel` (`none` | `own` | `resolve` | `moderate`).
+ */
+export function validateCommentMutation(
+  prevComments: ProzenCommentAnchor[],
+  nextComments: ProzenCommentAnchor[],
+  actor: AuthenticatedActor,
+): { ok: true } | { ok: false; reason: string } {
+  const level = effectiveCommentLevel(actor.capabilities);
+  if (level === "none" || !actor.capabilities.canComment) {
+    return { ok: false, reason: `Role '${actor.role}' cannot modify comments` };
+  }
+
+  const prevById = new Map(prevComments.map((c) => [c.id, c]));
+  const nextById = new Map(nextComments.map((c) => [c.id, c]));
+
+  // 1. Newly created comments
+  for (const nextC of nextComments) {
+    if (prevById.has(nextC.id)) continue;
+    const spoof = checkAuthorEmailSpoof(nextC.author, actor);
+    if (spoof) return { ok: false, reason: spoof };
+    for (const r of nextC.replies ?? []) {
+      const rSpoof = checkAuthorEmailSpoof(r.author, actor);
+      if (rSpoof) return { ok: false, reason: rSpoof };
+    }
+  }
+
+  // 2. Deleted comments
+  for (const prevC of prevComments) {
+    if (nextById.has(prevC.id)) continue;
+    if (level !== "moderate" && !isCommentAuthorOwnedByActor(prevC.author, actor)) {
+      return {
+        ok: false,
+        reason: `Comment privilege '${level}' only allows deleting your own comments`,
+      };
+    }
+  }
+
+  // 3. Modified existing comments (body/metadata, resolved flag, replies)
+  for (const prevC of prevComments) {
+    const nextC = nextById.get(prevC.id);
+    if (!nextC) continue;
+
+    const coreChanged =
+      prevC.file !== nextC.file ||
+      prevC.exactQuote !== nextC.exactQuote ||
+      prevC.body !== nextC.body ||
+      prevC.createdAt !== nextC.createdAt ||
+      JSON.stringify(prevC.author) !== JSON.stringify(nextC.author);
+    if (coreChanged) {
+      const spoof = checkAuthorEmailSpoof(nextC.author, actor);
+      if (spoof) return { ok: false, reason: spoof };
+      if (level !== "moderate" && !isCommentAuthorOwnedByActor(prevC.author, actor)) {
+        return {
+          ok: false,
+          reason: `Cannot modify another collaborator's comment`,
+        };
+      }
+    }
+
+    if (Boolean(prevC.resolved) !== Boolean(nextC.resolved)) {
+      if (level === "own" && !isCommentAuthorOwnedByActor(prevC.author, actor)) {
+        return {
+          ok: false,
+          reason: `Comment privilege 'own' only allows resolving or reopening your own comments`,
+        };
+      }
+    }
+
+    const prevReplies = prevC.replies ?? [];
+    const nextReplies = nextC.replies ?? [];
+    if (JSON.stringify(prevReplies) !== JSON.stringify(nextReplies)) {
+      const prevRepById = new Map(prevReplies.map((r) => [r.id, r]));
+      const nextRepById = new Map(nextReplies.map((r) => [r.id, r]));
+
+      for (const nr of nextReplies) {
+        if (!prevRepById.has(nr.id)) {
+          const spoof = checkAuthorEmailSpoof(nr.author, actor);
+          if (spoof) return { ok: false, reason: spoof };
+        }
+      }
+      for (const pr of prevReplies) {
+        const nr = nextRepById.get(pr.id);
+        if (!nr) {
+          if (level !== "moderate" && !isCommentAuthorOwnedByActor(pr.author, actor)) {
+            return { ok: false, reason: "Cannot delete another collaborator's reply" };
+          }
+        } else if (JSON.stringify(pr) !== JSON.stringify(nr)) {
+          const spoof = checkAuthorEmailSpoof(nr.author, actor);
+          if (spoof) return { ok: false, reason: spoof };
+          if (level !== "moderate" && !isCommentAuthorOwnedByActor(pr.author, actor)) {
+            return { ok: false, reason: "Cannot edit another collaborator's reply" };
+          }
+        }
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 function autoSummaryMessage(
   prevFiles: Record<string, string>,
   nextFiles: Record<string, string>,
@@ -339,7 +469,36 @@ export class RelaySessionStore {
 
   public updateAccessPolicy(patch: Partial<SessionAccessPolicy>): SessionAccessPolicy {
     const cur = this.getAccessPolicy() ?? { editors: [], commenters: [], viewers: [] };
-    const next: SessionAccessPolicy = { ...cur, ...patch };
+    const next: SessionAccessPolicy = { ...cur };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      (next as unknown as Record<string, unknown>)[k] = v;
+    }
+    if (next.collaboratorPermissions) {
+      const normalized: NonNullable<SessionAccessPolicy["collaboratorPermissions"]> = {};
+      for (const [rawEmail, override] of Object.entries(next.collaboratorPermissions)) {
+        const normEmail = rawEmail.trim().toLowerCase();
+        if (!normEmail || !override || typeof override !== "object") continue;
+        const cleanOverride: typeof override = {};
+        if (typeof override.canViewHistory === "boolean") {
+          cleanOverride.canViewHistory = override.canViewHistory;
+        }
+        if (override.branches !== undefined) {
+          cleanOverride.branches = override.branches;
+        }
+        if (override.commentLevel !== undefined) {
+          cleanOverride.commentLevel = override.commentLevel;
+        }
+        if (Object.keys(cleanOverride).length > 0) {
+          normalized[normEmail] = cleanOverride;
+        }
+      }
+      if (Object.keys(normalized).length > 0) {
+        next.collaboratorPermissions = normalized;
+      } else {
+        delete next.collaboratorPermissions;
+      }
+    }
     this.setMeta("accessPolicy", JSON.stringify(next));
     return next;
   }
@@ -862,6 +1021,68 @@ export class RelaySessionStore {
     };
   }
 
+  /**
+   * Compute the set of revision IDs visible to an actor with `capabilities`.
+   * Returns `null` when all branches are allowed (unrestricted).
+   * For restricted branch scopes (e.g. `"main"` or `["main", "draft-2"]`), walks
+   * each allowed branch's ancestor lineage so hidden branches never leak.
+   */
+  public getAllowedRevisionIds(capabilities: SessionCapabilities): Set<string> | null {
+    if (!capabilities.allowedBranches || capabilities.allowedBranches === "all") {
+      return null;
+    }
+    const allowedBranches = this.listBranches().filter((b) =>
+      isBranchAllowedForCapabilities(b.id, capabilities),
+    );
+    const allRevs = this.listRevisions();
+    const revById = new Map(allRevs.map((r) => [r.id, r]));
+    const allowed = new Set<string>();
+    for (const branch of allowedBranches) {
+      let curId: string | null = branch.headRevisionId;
+      while (curId && !allowed.has(curId)) {
+        const rev = revById.get(curId);
+        if (!rev) break;
+        allowed.add(rev.id);
+        curId = rev.parentId;
+      }
+    }
+    return allowed;
+  }
+
+  public isRevisionAllowedForCapabilities(
+    revId: string,
+    capabilities: SessionCapabilities,
+  ): boolean {
+    const allowed = this.getAllowedRevisionIds(capabilities);
+    return allowed === null || allowed.has(revId);
+  }
+
+  public getHistoryTreeForCapabilities(capabilities: SessionCapabilities): RelayHistoryPayload {
+    const full = this.getHistoryTree();
+    if (!capabilities.allowedBranches || capabilities.allowedBranches === "all") {
+      return full;
+    }
+    const allowedBranches = full.branches.filter((b) =>
+      isBranchAllowedForCapabilities(b.id, capabilities),
+    );
+    const revById = new Map(full.revisions.map((r) => [r.id, r]));
+    const allowedRevIds = new Set<string>();
+    for (const branch of allowedBranches) {
+      let curId: string | null = branch.headRevisionId;
+      while (curId && !allowedRevIds.has(curId)) {
+        const rev = revById.get(curId);
+        if (!rev) break;
+        allowedRevIds.add(rev.id);
+        curId = rev.parentId;
+      }
+    }
+    return {
+      ...full,
+      branches: allowedBranches,
+      revisions: full.revisions.filter((r) => allowedRevIds.has(r.id)),
+    };
+  }
+
   public getRevisionSummary(revId: string): RelayRevisionSummary | null {
     const rows = this.sql.exec<{
       id: string;
@@ -1101,9 +1322,12 @@ export class RelaySessionStore {
         return { ok: true };
       }
 
-      // Mutations (SyncStep2 / Update): viewers are strictly read-only
-      if (actor.role === "viewer") {
-        return { ok: false, rejected: { reason: "Read-only viewer role cannot modify this document" } };
+      // Mutations (SyncStep2 / Update): strictly read-only actors cannot mutate the Y.Doc
+      if (!actor.capabilities.canEdit && !actor.capabilities.canComment) {
+        return {
+          ok: false,
+          rejected: { reason: `Read-only ${actor.role} role cannot modify this document` },
+        };
       }
 
       // Shadow-apply update to inspect exact resulting files + comments BEFORE touching live Y.Doc!
@@ -1119,8 +1343,10 @@ export class RelaySessionStore {
       const nextFiles = extractFilesFromYDoc(shadow);
       const prevCommentsLen = getCommentsArray(rt.doc).length;
       const nextCommentsLen = getCommentsArray(shadow).length;
-      const commentsBeforeJson = JSON.stringify(listAnchoredComments(rt.doc));
-      const commentsAfterJson = JSON.stringify(listAnchoredComments(shadow));
+      const prevComments = listAnchoredComments(rt.doc);
+      const nextComments = listAnchoredComments(shadow);
+      const commentsBeforeJson = JSON.stringify(prevComments);
+      const commentsAfterJson = JSON.stringify(nextComments);
       const mutatedComments =
         prevCommentsLen !== nextCommentsLen || commentsBeforeJson !== commentsAfterJson;
 
@@ -1152,11 +1378,14 @@ export class RelaySessionStore {
         }
       }
 
-      if (mutatedComments && !actor.capabilities.canComment) {
-        return {
-          ok: false,
-          rejected: { reason: `Role '${actor.role}' cannot modify comments` },
-        };
+      if (mutatedComments) {
+        const commentCheck = validateCommentMutation(prevComments, nextComments, actor);
+        if (!commentCheck.ok) {
+          return {
+            ok: false,
+            rejected: { reason: commentCheck.reason },
+          };
+        }
       }
 
       // Validation passed — apply to live branch Y.Doc and persist immediately!

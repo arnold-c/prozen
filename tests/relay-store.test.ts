@@ -5,12 +5,19 @@ import {
   Y,
   addAnchoredComment,
   applyTextDiffToYText,
+  deleteAnchoredComment,
   encodeSyncUpdateFrame,
   getFilesMap,
   getOrCreateFileText,
   listAnchoredComments,
+  replyToAnchoredComment,
+  setCommentResolved,
 } from "@prozen/shared";
-import { type AuthenticatedActor, capabilitiesForRelayRole } from "../relay/src/auth.ts";
+import {
+  type AuthenticatedActor,
+  type SessionAccessPolicy,
+  capabilitiesForRelayRole,
+} from "../relay/src/auth.ts";
 import { BunSqliteStorage } from "../relay/src/bun-storage.ts";
 import { RelaySessionStore } from "../relay/src/session-store.ts";
 
@@ -334,6 +341,223 @@ describe("Slice 3: SQLite revision DAG, branching, checkpoints, rollback & prose
       const tree = store.getHistoryTree();
       expect(tree.branches.length).toBe(2);
       expect(tree.revisions.length).toBeGreaterThanOrEqual(7);
+
+      // Filtered history tree for main-only commenter hides alt-intro and its revisions completely
+      const mainOnlyCaps = capabilitiesForRelayRole("commenter");
+      const filteredMain = store.getHistoryTreeForCapabilities(mainOnlyCaps);
+      expect(filteredMain.branches.map((b) => b.id)).toEqual(["main"]);
+      expect(filteredMain.revisions.some((r) => r.branchId === altBranch.id)).toBe(false);
+      expect(store.isRevisionAllowedForCapabilities(bobRev.id, mainOnlyCaps)).toBe(false);
+      expect(store.isRevisionAllowedForCapabilities(rev1.id, mainOnlyCaps)).toBe(true);
+    } finally {
+      store.close();
+      sql.close();
+    }
+  });
+
+  test("enforces granular comment permission levels (own, resolve, moderate) and blocks email spoofing", () => {
+    const sql = new BunSqliteStorage(":memory:");
+    const store = new RelaySessionStore(sql, {
+      onBroadcastBinary: () => {},
+    });
+
+    try {
+      const policy: SessionAccessPolicy = {
+        hostEmail: "owner@lab.org",
+        editors: ["alice@uni.edu"],
+        commenters: ["own@uni.edu", "resolver@uni.edu", "mod@uni.edu"],
+        viewers: ["viewer@uni.edu"],
+        collaboratorPermissions: {
+          "own@uni.edu": { commentLevel: "own" },
+          "resolver@uni.edu": { commentLevel: "resolve" },
+          "mod@uni.edu": { commentLevel: "moderate" },
+        },
+      };
+
+      store.publishInitial({
+        sessionId: "comment-perms",
+        rootFile: "paper.qmd",
+        htmlKey: "assets/html-v1",
+        assets: {},
+        manifest: makeManifest(),
+        files: initialFiles,
+        accessPolicy: policy,
+      });
+
+      const mkActor = (role: "editor" | "commenter" | "viewer", email: string): AuthenticatedActor => ({
+        role,
+        email,
+        name: email.split("@")[0]!,
+        capabilities: capabilitiesForRelayRole(role, policy, email),
+        authMethod: "cf_access",
+      });
+
+      const alice = mkActor("editor", "alice@uni.edu");
+      const ownUser = mkActor("commenter", "own@uni.edu");
+      const resolverUser = mkActor("commenter", "resolver@uni.edu");
+      const modUser = mkActor("commenter", "mod@uni.edu");
+      const rt = store.getOrLoadBranchRuntime("main");
+
+      // Alice adds a comment
+      let aliceCommentId = "";
+      const aliceAdd = store.applyClientBinary(
+        "main",
+        "ws-alice",
+        alice,
+        makeClientUpdate(rt.doc, (d) => {
+          const c = addAnchoredComment(d, {
+            file: "sections/_intro.qmd",
+            startOffset: 0,
+            endOffset: 14,
+            exactQuote: "# Introduction",
+            body: "Alice note",
+            author: { name: "Alice", color: "#2563eb", email: "alice@uni.edu" },
+          });
+          aliceCommentId = c!.id;
+        }),
+        () => {},
+      );
+      expect(aliceAdd.ok).toBe(true);
+
+      // `own` commenter CAN add their own comment & reply to Alice's comment
+      let ownCommentId = "";
+      const ownAdd = store.applyClientBinary(
+        "main",
+        "ws-own",
+        ownUser,
+        makeClientUpdate(rt.doc, (d) => {
+          const c = addAnchoredComment(d, {
+            file: "sections/_intro.qmd",
+            startOffset: 0,
+            endOffset: 14,
+            exactQuote: "# Introduction",
+            body: "Own note",
+            author: { name: "Own", color: "#10b981", email: "own@uni.edu" },
+          });
+          ownCommentId = c!.id;
+        }),
+        () => {},
+      );
+      expect(ownAdd.ok).toBe(true);
+
+      const ownReply = store.applyClientBinary(
+        "main",
+        "ws-own",
+        ownUser,
+        makeClientUpdate(rt.doc, (d) => {
+          replyToAnchoredComment(d, aliceCommentId, {
+            author: { name: "Own", color: "#10b981", email: "own@uni.edu" },
+            body: "Replying to Alice",
+          });
+        }),
+        () => {},
+      );
+      expect(ownReply.ok).toBe(true);
+
+      // `own` commenter CANNOT spoof Alice's email on a new comment
+      const spoofAttempt = store.applyClientBinary(
+        "main",
+        "ws-own",
+        ownUser,
+        makeClientUpdate(rt.doc, (d) => {
+          addAnchoredComment(d, {
+            file: "sections/_intro.qmd",
+            startOffset: 0,
+            endOffset: 5,
+            exactQuote: "# Int",
+            body: "Spoofed!",
+            author: { name: "Alice", color: "#2563eb", email: "alice@uni.edu" },
+          });
+        }),
+        () => {},
+      );
+      expect(spoofAttempt.ok).toBe(false);
+      expect(spoofAttempt.rejected?.reason).toContain("another collaborator's email");
+
+      // `own` commenter CANNOT resolve Alice's comment, CAN resolve own comment
+      const ownResolveAlice = store.applyClientBinary(
+        "main",
+        "ws-own",
+        ownUser,
+        makeClientUpdate(rt.doc, (d) => {
+          setCommentResolved(d, aliceCommentId, true);
+        }),
+        () => {},
+      );
+      expect(ownResolveAlice.ok).toBe(false);
+      expect(ownResolveAlice.rejected?.reason).toContain("your own comments");
+
+      const ownResolveSelf = store.applyClientBinary(
+        "main",
+        "ws-own",
+        ownUser,
+        makeClientUpdate(rt.doc, (d) => {
+          setCommentResolved(d, ownCommentId, true);
+        }),
+        () => {},
+      );
+      expect(ownResolveSelf.ok).toBe(true);
+
+      // `own` commenter CANNOT delete Alice's comment, CAN delete own comment
+      const ownDeleteAlice = store.applyClientBinary(
+        "main",
+        "ws-own",
+        ownUser,
+        makeClientUpdate(rt.doc, (d) => {
+          deleteAnchoredComment(d, aliceCommentId);
+        }),
+        () => {},
+      );
+      expect(ownDeleteAlice.ok).toBe(false);
+      expect(ownDeleteAlice.rejected?.reason).toContain("deleting your own comments");
+
+      const ownDeleteSelf = store.applyClientBinary(
+        "main",
+        "ws-own",
+        ownUser,
+        makeClientUpdate(rt.doc, (d) => {
+          deleteAnchoredComment(d, ownCommentId);
+        }),
+        () => {},
+      );
+      expect(ownDeleteSelf.ok).toBe(true);
+
+      // `resolve` commenter CAN resolve Alice's comment, CANNOT delete Alice's comment
+      const resolverResolveAlice = store.applyClientBinary(
+        "main",
+        "ws-resolver",
+        resolverUser,
+        makeClientUpdate(rt.doc, (d) => {
+          setCommentResolved(d, aliceCommentId, true);
+        }),
+        () => {},
+      );
+      expect(resolverResolveAlice.ok).toBe(true);
+
+      const resolverDeleteAlice = store.applyClientBinary(
+        "main",
+        "ws-resolver",
+        resolverUser,
+        makeClientUpdate(rt.doc, (d) => {
+          deleteAnchoredComment(d, aliceCommentId);
+        }),
+        () => {},
+      );
+      expect(resolverDeleteAlice.ok).toBe(false);
+      expect(resolverDeleteAlice.rejected?.reason).toContain("deleting your own comments");
+
+      // `moderate` commenter CAN delete Alice's comment!
+      const modDeleteAlice = store.applyClientBinary(
+        "main",
+        "ws-mod",
+        modUser,
+        makeClientUpdate(rt.doc, (d) => {
+          deleteAnchoredComment(d, aliceCommentId);
+        }),
+        () => {},
+      );
+      expect(modDeleteAlice.ok).toBe(true);
+      expect(listAnchoredComments(rt.doc).length).toBe(0);
     } finally {
       store.close();
       sql.close();
