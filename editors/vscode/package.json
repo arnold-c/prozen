@@ -3,6 +3,7 @@
   "displayName": "Prozen — Quarto Live Prose Preview",
   "description": "Keystroke-level live prose preview bridge for Prozen (VS Code & Positron)",
   "version": "0.1.0",
+  "license": "MIT",
   "publisher": "prozen",
   "engines": {
     "vscode": "^1.85.0"

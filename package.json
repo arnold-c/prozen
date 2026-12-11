@@ -1,6 +1,7 @@
 {
   "name": "prozen",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "description": "Fast keystroke-level live prose previewer for Quarto HTML documents with zero code-engine re-execution",
   "type": "module",
