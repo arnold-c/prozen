@@ -23,7 +23,7 @@
   --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
 
   --content-width: 780px;
-  --wide-width: 920px;
+  --wide-width: 1060px;
   --gutter: clamp(1.25rem, 4vw, 2.25rem);
 }
 
@@ -137,6 +137,121 @@ pre code {
   max-width: var(--wide-width);
   margin: 0 auto;
   padding: 0 var(--gutter);
+}
+
+/* ==========================================================================
+   DOC SHELL + SIDE TABLE OF CONTENTS
+   ========================================================================== */
+.doc-shell {
+  width: 100%;
+  max-width: var(--wide-width);
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 210px;
+  gap: clamp(2rem, 4.5vw, 4rem);
+  align-items: start;
+}
+
+.doc-main {
+  min-width: 0;
+  max-width: var(--content-width);
+}
+
+.doc-toc {
+  position: sticky;
+  top: 88px;
+  padding-top: clamp(3rem, 6vw, 4.75rem);
+  font-size: 0.82rem;
+}
+
+.toc-heading {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin: 0 0 0.75rem;
+}
+
+.toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-left: 1px solid var(--border);
+}
+
+.toc-list li {
+  margin: 0;
+}
+
+.toc-link {
+  display: block;
+  padding: 0.3rem 0 0.3rem 0.85rem;
+  margin-left: -1px;
+  border-left: 2px solid transparent;
+  text-decoration: none;
+  color: var(--text-muted);
+  line-height: 1.4;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+
+.toc-link:hover {
+  color: var(--text);
+}
+
+.toc-link.is-sub {
+  padding-left: 1.55rem;
+  font-size: 0.78rem;
+}
+
+.toc-link.active {
+  color: var(--text);
+  font-weight: 600;
+  border-left-color: var(--accent);
+}
+
+.toc-mobile {
+  display: none;
+  margin: 1.5rem 0 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  font-size: 0.86rem;
+}
+
+.toc-mobile summary {
+  padding: 0.6rem 0.9rem;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.toc-mobile .toc-list {
+  border-left: 0;
+  border-top: 1px solid var(--border);
+  padding: 0.5rem 0.9rem 0.7rem;
+}
+
+.toc-mobile .toc-link {
+  padding-left: 0.5rem;
+  margin-left: 0;
+}
+
+.toc-mobile .toc-link.is-sub {
+  padding-left: 1.25rem;
+}
+
+section[id],
+header[id],
+h2[id],
+h3[id] {
+  scroll-margin-top: 84px;
 }
 
 main {
@@ -710,6 +825,21 @@ tr:last-child td {
 /* ==========================================================================
    RESPONSIVE
    ========================================================================== */
+@media (max-width: 1020px) {
+  .doc-shell {
+    grid-template-columns: 1fr;
+    max-width: var(--content-width);
+  }
+
+  .doc-toc {
+    display: none;
+  }
+
+  .toc-mobile {
+    display: block;
+  }
+}
+
 @media (max-width: 760px) {
   .pass-diagram,
   .two-col {

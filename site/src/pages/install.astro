@@ -1,137 +1,139 @@
 ---
-import Layout from "../layouts/Layout.astro";
+import Layout, { type TocItem } from "../layouts/Layout.astro";
 import CopyCommand from "../components/CopyCommand.astro";
+
+const toc: TocItem[] = [
+  { id: "binary", label: "Standalone binary" },
+  { id: "editors", label: "Editor integrations" },
+  { id: "neovim", label: "Neovim", depth: 3 },
+  { id: "positron-vscode", label: "Positron & VS Code", depth: 3 },
+  { id: "zed", label: "Zed & others", depth: 3 },
+  { id: "source", label: "Building from source" },
+];
 ---
 
 <Layout
   title="Install — Prozen"
   description="Install the standalone Prozen binary on macOS, Linux, or Windows without Bun or Node.js, and configure editor integrations."
+  toc={toc}
 >
   <article>
     <header class="article-header">
-      <div class="wrap">
-        <div class="meta-line">
-          <span>macOS · Linux · Windows</span>
-          <span class="meta-sep">/</span>
-          <span>Requires Quarto on PATH</span>
-        </div>
-        <h1>Install</h1>
-        <p class="lede">
-          Prebuilt releases package the CLI, embedded browser client, KaTeX fonts, Lua filter, and
-          relay server into a single binary. Neither Bun nor Node.js is required at runtime.
-        </p>
+      <div class="meta-line">
+        <span>macOS · Linux · Windows</span>
+        <span class="meta-sep">/</span>
+        <span>Requires Quarto on PATH</span>
       </div>
+      <h1>Install</h1>
+      <p class="lede">
+        Prebuilt releases package the CLI, embedded browser client, KaTeX fonts, Lua filter, and
+        relay server into a single binary. Neither Bun nor Node.js is required at runtime.
+      </p>
     </header>
 
-    <section class="article-section" style="padding-top: 2rem;">
-      <div class="wrap">
-        <span class="section-index">01 / Standalone Binary</span>
-        <h2>Download &amp; install</h2>
+    <section id="binary" class="article-section" style="padding-top: 2rem;">
+      <span class="section-index">01 / Standalone Binary</span>
+      <h2>Download &amp; install</h2>
 
-        <div class="two-col">
-          <div>
-            <h3>macOS &amp; Linux</h3>
-            <p class="muted" style="font-size: 0.92rem;">
-              Detects <code>darwin-arm64</code>, <code>darwin-x64</code>, <code>linux-x64</code>, or{" "}
-              <code>linux-arm64</code>, checks <code>SHA256SUMS.txt</code>, and installs to{" "}
-              <code>~/.local/bin/prozen</code>.
-            </p>
-            <CopyCommand
-              id="install-unix"
-              label="POSIX sh"
-              code="curl -fsSL https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.sh | sh"
-            />
-          </div>
-
-          <div>
-            <h3>Windows (PowerShell)</h3>
-            <p class="muted" style="font-size: 0.92rem;">
-              Downloads <code>prozen-windows-x64.zip</code>, verifies its SHA-256 checksum, extracts{" "}
-              <code>prozen.exe</code> to <code>%USERPROFILE%\.local\bin</code>, and adds it to your
-              user <code>PATH</code>.
-            </p>
-            <CopyCommand
-              id="install-win"
-              label="PowerShell"
-              code="irm https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.ps1 | iex"
-            />
-          </div>
+      <div class="two-col">
+        <div>
+          <h3>macOS &amp; Linux</h3>
+          <p class="muted" style="font-size: 0.92rem;">
+            Detects <code>darwin-arm64</code>, <code>darwin-x64</code>, <code>linux-x64</code>, or{" "}
+            <code>linux-arm64</code>, checks <code>SHA256SUMS.txt</code>, and installs to{" "}
+            <code>~/.local/bin/prozen</code>.
+          </p>
+          <CopyCommand
+            id="install-unix"
+            label="POSIX sh"
+            code="curl -fsSL https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.sh | sh"
+          />
         </div>
 
-        <p class="muted" style="font-size: 0.9rem;">
-          You can also download archives directly from{" "}
-          <a href="https://github.com/arnold-c/prozen/releases" target="_blank" rel="noreferrer">
-            GitHub Releases
-          </a>
-          .
-        </p>
-
-        <CopyCommand
-          id="verify-install"
-          label="Verify installation"
-          code={`prozen --version\nprozen path/to/paper.qmd --open`}
-        />
+        <div>
+          <h3>Windows (PowerShell)</h3>
+          <p class="muted" style="font-size: 0.92rem;">
+            Downloads <code>prozen-windows-x64.zip</code>, verifies its SHA-256 checksum, extracts{" "}
+            <code>prozen.exe</code> to <code>%USERPROFILE%\.local\bin</code>, and adds it to your
+            user <code>PATH</code>.
+          </p>
+          <CopyCommand
+            id="install-win"
+            label="PowerShell"
+            code="irm https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.ps1 | iex"
+          />
+        </div>
       </div>
+
+      <p class="muted" style="font-size: 0.9rem;">
+        You can also download archives directly from{" "}
+        <a href="https://github.com/arnold-c/prozen/releases" target="_blank" rel="noreferrer">
+          GitHub Releases
+        </a>
+        .
+      </p>
+
+      <CopyCommand
+        id="verify-install"
+        label="Verify installation"
+        code={`prozen --version\nprozen path/to/paper.qmd --open`}
+      />
     </section>
 
     <section id="editors" class="article-section">
-      <div class="wrap">
-        <span class="section-index">02 / Editor Integrations</span>
-        <h2>Connect an editor</h2>
-        <p>
-          Browser-only editing works out of the box. To sync keystrokes and scroll position with an
-          external editor, install one of the bridges below.
-        </p>
+      <span class="section-index">02 / Editor Integrations</span>
+      <h2>Connect an editor</h2>
+      <p>
+        Browser-only editing works out of the box. To sync keystrokes and scroll position with an
+        external editor, install one of the bridges below.
+      </p>
 
-        <h3 style="margin-top: 1.5rem;">Neovim</h3>
-        <p class="muted" style="font-size: 0.92rem;">
-          Self-contained Lua plugin using built-in <code>vim.uv</code> TCP + WebSockets. Commands:{" "}
-          <code>:ProzenStart</code>, <code>:ProzenSync</code>, <code>:ProzenRender</code>,{" "}
-          <code>:ProzenScrollSync</code>, <code>:ProzenStop</code>, <code>:ProzenStatus</code>.
-        </p>
-        <CopyCommand
-          id="nvim-lazy"
-          label="lazy.nvim spec"
-          code={`{\n  "arnold-c/prozen",\n  rtp = "editors/nvim",\n  ft = { "quarto", "markdown" },\n  opts = {\n    bin = "prozen",\n    scroll_sync = true,\n  },\n}`}
-        />
+      <h3 id="neovim" style="margin-top: 1.5rem;">Neovim</h3>
+      <p class="muted" style="font-size: 0.92rem;">
+        Self-contained Lua plugin using built-in <code>vim.uv</code> TCP + WebSockets. Commands:{" "}
+        <code>:ProzenStart</code>, <code>:ProzenSync</code>, <code>:ProzenRender</code>,{" "}
+        <code>:ProzenScrollSync</code>, <code>:ProzenStop</code>, <code>:ProzenStatus</code>.
+      </p>
+      <CopyCommand
+        id="nvim-lazy"
+        label="lazy.nvim spec"
+        code={`{\n  "arnold-c/prozen",\n  rtp = "editors/nvim",\n  ft = { "quarto", "markdown" },\n  opts = {\n    bin = "prozen",\n    scroll_sync = true,\n  },\n}`}
+      />
 
-        <h3 style="margin-top: 1.75rem;">Positron &amp; VS Code</h3>
-        <p class="muted" style="font-size: 0.92rem;">
-          Download <code>prozen-vscode-*.vsix</code> from{" "}
-          <a href="https://github.com/arnold-c/prozen/releases" target="_blank" rel="noreferrer">
-            GitHub Releases
-          </a>{" "}
-          and install it via <strong>Extensions → Install from VSIX…</strong> or from the terminal:
-        </p>
-        <CopyCommand
-          id="vscode-cli"
-          label="Install VSIX"
-          code={`code --install-extension prozen-vscode-0.1.0.vsix\n# or for Positron:\npositron --install-extension prozen-vscode-0.1.0.vsix`}
-        />
+      <h3 id="positron-vscode" style="margin-top: 1.75rem;">Positron &amp; VS Code</h3>
+      <p class="muted" style="font-size: 0.92rem;">
+        Download <code>prozen-vscode-*.vsix</code> from{" "}
+        <a href="https://github.com/arnold-c/prozen/releases" target="_blank" rel="noreferrer">
+          GitHub Releases
+        </a>{" "}
+        and install it via <strong>Extensions → Install from VSIX…</strong> or from the terminal:
+      </p>
+      <CopyCommand
+        id="vscode-cli"
+        label="Install VSIX"
+        code={`code --install-extension prozen-vscode-0.1.0.vsix\n# or for Positron:\npositron --install-extension prozen-vscode-0.1.0.vsix`}
+      />
 
-        <h3 style="margin-top: 1.75rem;">Zed &amp; other editors</h3>
-        <p class="muted" style="font-size: 0.92rem;">
-          Any editor works through Prozen's OS file watcher (including atomic rename saves). In Zed,
-          setting <code>autosave: {`{ after_delay: { milliseconds: 200 } }`}</code> updates the
-          preview shortly after you pause typing.
-        </p>
-      </div>
+      <h3 id="zed" style="margin-top: 1.75rem;">Zed &amp; other editors</h3>
+      <p class="muted" style="font-size: 0.92rem;">
+        Any editor works through Prozen's OS file watcher (including atomic rename saves). In Zed,
+        setting <code>autosave: {`{ after_delay: { milliseconds: 200 } }`}</code> updates the
+        preview shortly after you pause typing.
+      </p>
     </section>
 
-    <section class="article-section">
-      <div class="wrap">
-        <span class="section-index">03 / Source Builds</span>
-        <h2>Building from source</h2>
-        <p class="muted" style="font-size: 0.92rem;">
-          Only required when developing Prozen itself. Requires{" "}
-          <a href="https://bun.sh/" target="_blank" rel="noreferrer">Bun</a> ≥ 1.2.
-        </p>
-        <CopyCommand
-          id="build-source"
-          label="Build from git checkout"
-          code={`git clone https://github.com/arnold-c/prozen.git\ncd prozen\nbun install\nbun run build:bin     # outputs dist/prozen\nbun run install:bin   # compiles and symlinks ~/.bun/bin/prozen`}
-        />
-      </div>
+    <section id="source" class="article-section">
+      <span class="section-index">03 / Source Builds</span>
+      <h2>Building from source</h2>
+      <p class="muted" style="font-size: 0.92rem;">
+        Only required when developing Prozen itself. Requires{" "}
+        <a href="https://bun.sh/" target="_blank" rel="noreferrer">Bun</a> ≥ 1.2.
+      </p>
+      <CopyCommand
+        id="build-source"
+        label="Build from git checkout"
+        code={`git clone https://github.com/arnold-c/prozen.git\ncd prozen\nbun install\nbun run build:bin     # outputs dist/prozen\nbun run install:bin   # compiles and symlinks ~/.bun/bin/prozen`}
+      />
     </section>
   </article>
 </Layout>

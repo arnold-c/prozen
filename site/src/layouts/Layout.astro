@@ -1,18 +1,27 @@
 ---
 import "../styles/global.css";
 
+export interface TocItem {
+  id: string;
+  label: string;
+  depth?: 2 | 3;
+}
+
 interface Props {
   title: string;
   description?: string;
+  toc?: TocItem[];
 }
 
 const {
   title,
   description = "Live prose preview and air-gapped remote collaboration for Quarto HTML documents without re-executing code cells.",
+  toc = [],
 } = Astro.props;
 
 const pathname = Astro.url.pathname;
 const repoUrl = "https://github.com/arnold-c/prozen";
+const hasToc = toc.length > 0;
 ---
 
 <!doctype html>
@@ -104,7 +113,46 @@ const repoUrl = "https://github.com/arnold-c/prozen";
     </header>
 
     <main>
-      <slot />
+      {hasToc ? (
+        <div class="doc-shell">
+          <div class="doc-main">
+            <details class="toc-mobile">
+              <summary>On this page</summary>
+              <ul class="toc-list">
+                {toc.map((item) => (
+                  <li>
+                    <a
+                      class:list={["toc-link", item.depth === 3 && "is-sub"]}
+                      href={`#${item.id}`}
+                    >
+                      {item.label}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </details>
+            <slot />
+          </div>
+          <aside class="doc-toc" aria-label="On this page">
+            <p class="toc-heading">On this page</p>
+            <ul class="toc-list">
+              {toc.map((item) => (
+                <li>
+                  <a
+                    class:list={["toc-link", item.depth === 3 && "is-sub"]}
+                    href={`#${item.id}`}
+                    data-toc-id={item.id}
+                  >
+                    {item.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </aside>
+        </div>
+      ) : (
+        <slot />
+      )}
     </main>
 
     <footer class="site-footer">
@@ -182,6 +230,41 @@ const repoUrl = "https://github.com/arnold-c/prozen";
           }
         }
       });
+
+      // Scroll-spy active highlighting for side TOC
+      const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>(".doc-toc [data-toc-id]"));
+      if (tocLinks.length > 0) {
+        const targets = tocLinks
+          .map((link) => {
+            const id = link.getAttribute("data-toc-id");
+            const el = id ? document.getElementById(id) : null;
+            return el ? { id: id!, el, link } : null;
+          })
+          .filter((item): item is { id: string; el: HTMLElement; link: HTMLAnchorElement } => item !== null);
+
+        const setActive = (activeId: string) => {
+          for (const { id, link } of targets) {
+            link.classList.toggle("active", id === activeId);
+          }
+        };
+
+        if (targets.length > 0) {
+          setActive(targets[0]!.id);
+          const updateOnScroll = () => {
+            const offset = 120;
+            let current = targets[0]!.id;
+            for (const { id, el } of targets) {
+              if (el.getBoundingClientRect().top <= offset) {
+                current = id;
+              }
+            }
+            setActive(current);
+          };
+
+          window.addEventListener("scroll", updateOnScroll, { passive: true });
+          updateOnScroll();
+        }
+      }
     </script>
   </body>
 </html>
