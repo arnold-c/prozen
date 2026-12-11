@@ -297,7 +297,20 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       headers: { "Cf-Access-Jwt-Assertion": aliceJwt },
     });
     expect(figRes.status).toBe(200);
+    expect(figRes.headers.get("cache-control")).toBe("private, no-cache");
+    expect(figRes.headers.get("etag")).toBe(`"${figSha}"`);
+    expect(figRes.headers.get("vary")).toContain("Cf-Access-Jwt-Assertion");
     expect(await figRes.text()).toBe("<svg>PLOT_V1</svg>");
+
+    // Conditional revalidation returns 304 Not Modified without re-downloading
+    const fig304 = await fetch(`${relay.url}/s/paper-demo/assets/figs/plot.svg`, {
+      headers: {
+        "Cf-Access-Jwt-Assertion": aliceJwt,
+        "If-None-Match": `"${figSha}"`,
+      },
+    });
+    expect(fig304.status).toBe(304);
+    expect(fig304.headers.get("cache-control")).toBe("private, no-cache");
 
     const secretRes = await fetch(`${relay.url}/s/paper-demo/assets/../.env`, {
       headers: { "Cf-Access-Jwt-Assertion": aliceJwt },
@@ -390,14 +403,25 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       const hist = (await histRes.json()) as RelayHistoryPayload;
       expect(hist.branches.map((b) => b.id)).toEqual(["main", "alt-draft"]);
 
-      // Host pushes updated Pass-1 HTML (new figure/render) -> connected browsers receive sync_complete
-      // AND Alice's prose edit stays preserved!
+      // Host uploads updated figure V2 & pushes updated Pass-1 HTML -> connected browsers receive
+      // sync_complete, ETag invalidates cached plot.svg, AND Alice's prose edit stays preserved!
+      const figV2Bytes = new TextEncoder().encode("<svg>PLOT_V2</svg>");
+      const figV2Sha = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", figV2Bytes)))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      const putV2Res = await fetch(`${relay.url}/admin/assets/${figV2Sha}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${hostSecret}`, "Content-Type": "image/svg+xml" },
+        body: figV2Bytes,
+      });
+      expect(putV2Res.status).toBe(201);
+
       const updRes = await fetch(`${relay.url}/admin/sessions/paper-demo/publish`, {
         method: "POST",
         headers: hostHeaders,
         body: JSON.stringify({
           html: '<html><head></head><body><img src="figs/plot.svg" /><p>Hello V2</p></body></html>',
-          assets: { "figs/plot.svg": { sha256: figSha, contentType: "image/svg+xml" } },
+          assets: { "figs/plot.svg": { sha256: figV2Sha, contentType: "image/svg+xml" } },
           manifest: { ...manifest, renderedAt: "2026-12-11T01:00:00Z" },
           files: { "paper.qmd": baseQmd },
           message: "Refreshed plots",
@@ -407,6 +431,17 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
       expect(updRes.status).toBe(200);
       const syncComplete = await aliceClient.waitForJson((m) => m.type === "sync_complete");
       expect(syncComplete.type).toBe("sync_complete");
+
+      // Revalidating with old V1 ETag returns 200 with updated V2 figure & new ETag
+      const figUpdatedRes = await fetch(`${relay.url}/s/paper-demo/assets/figs/plot.svg`, {
+        headers: {
+          "Cf-Access-Jwt-Assertion": aliceJwt,
+          "If-None-Match": `"${figSha}"`,
+        },
+      });
+      expect(figUpdatedRes.status).toBe(200);
+      expect(figUpdatedRes.headers.get("etag")).toBe(`"${figV2Sha}"`);
+      expect(await figUpdatedRes.text()).toBe("<svg>PLOT_V2</svg>");
 
       // Rollback main to rev0 and verify live clients revert non-destructively
       const rbRes = await fetch(`${relay.url}/s/paper-demo/__prozen/rollback`, {

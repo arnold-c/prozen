@@ -79,6 +79,18 @@ function fontMime(name: string): string {
   return "application/octet-stream";
 }
 
+function matchesIfNoneMatch(headerVal: string | null, expectedEtag: string): boolean {
+  if (!headerVal) return false;
+  const trimmed = headerVal.trim();
+  if (trimmed === "*") return true;
+  const stripWeak = (tag: string) => tag.trim().replace(/^W\//i, "");
+  const expectedNorm = stripWeak(expectedEtag);
+  for (const part of trimmed.split(",")) {
+    if (stripWeak(part) === expectedNorm) return true;
+  }
+  return false;
+}
+
 /**
  * Runtime-agnostic controller handling all HTTP, SSE, and WebSocket operations for a
  * single published Prozen session (used identically by Cloudflare Durable Object and Bun relay).
@@ -499,12 +511,24 @@ export class RelaySessionController {
         // Strictly block any asset not in the published Pass-1 allowlist
         return new Response("Not found", { status: 404 });
       }
+      const etag = `"${ref.sha256}"`;
+      const cacheHeaders = {
+        "Cache-Control": "private, no-cache",
+        ETag: etag,
+        Vary: "Cookie, Cf-Access-Jwt-Assertion",
+      };
+      if (matchesIfNoneMatch(req.headers.get("if-none-match"), etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: cacheHeaders,
+        });
+      }
       const stored = await this.assets.get(`blob/${ref.sha256}`);
       if (!stored) return new Response("Asset missing", { status: 404 });
       return new Response(new Uint8Array(stored.body), {
         headers: {
           "Content-Type": ref.contentType || stored.contentType,
-          "Cache-Control": "public, max-age=31536000, immutable",
+          ...cacheHeaders,
         },
       });
     }
