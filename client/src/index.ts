@@ -221,6 +221,12 @@ export interface LocalSandboxConfig {
   files: Record<string, string>;
   /** Optional custom status pill label (defaults to "Live Sandbox") */
   statusLabel?: string;
+  /** Optional per-instance display name (does not overwrite localStorage) */
+  userName?: string;
+  /** Optional per-instance accent color (does not overwrite localStorage) */
+  userColor?: string;
+  /** Optional BroadcastChannel name for live multi-tab / side-by-side CRDT sync */
+  broadcastChannel?: string;
 }
 
 export class ProzenClient {
@@ -268,6 +274,7 @@ export class ProzenClient {
 
   private connected = false;
   private sandboxStatusLabel: string | null = null;
+  private sandboxChannel: BroadcastChannel | null = null;
   private syncing = false;
   private rendering = false;
   private renderNotice: string | null = null;
@@ -1439,6 +1446,14 @@ export class ProzenClient {
   }
 
   private sendBinary(frame: Uint8Array): void {
+    if (this.sandboxChannel) {
+      try {
+        this.sandboxChannel.postMessage(frame);
+      } catch {
+        // Ignore BroadcastChannel closed errors
+      }
+      return;
+    }
     if (this.transport === "ws" && this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(frame);
       return;
@@ -1975,6 +1990,13 @@ export class ProzenClient {
     this.sandboxStatusLabel = config.statusLabel ?? "Live Sandbox";
     this.scrollBtn.style.display = "none";
 
+    if (config.userName) {
+      this.prefs = { ...this.prefs, userName: config.userName };
+    }
+    if (config.userColor) {
+      this.prefs = { ...this.prefs, userColor: config.userColor };
+    }
+
     this.handleMessage({
       type: "connected",
       manifest: config.manifest,
@@ -2008,6 +2030,24 @@ export class ProzenClient {
     }, REMOTE_WS_ORIGIN);
 
     this.onInitialCrdtSynced();
+
+    if (config.broadcastChannel && typeof BroadcastChannel !== "undefined") {
+      const channel = new BroadcastChannel(config.broadcastChannel);
+      this.sandboxChannel = channel;
+      channel.addEventListener("message", (ev) => {
+        if (ev.data instanceof Uint8Array) {
+          this.handleBinaryMessage(ev.data);
+        } else if (ev.data instanceof ArrayBuffer) {
+          this.handleBinaryMessage(new Uint8Array(ev.data));
+        }
+      });
+      this.sendBinary(encodeSyncStep1Frame(this.ydoc));
+      this.sendBinary(encodeAwarenessUpdateFrame(this.awareness, [this.awareness.clientID]));
+      window.addEventListener("beforeunload", () => {
+        this.awareness.setLocalState(null);
+        channel.close();
+      });
+    }
   }
 
   public resetLocalSandbox(files: Record<string, string>): void {
@@ -2031,7 +2071,7 @@ export class ProzenClient {
       if (commentsArray.length > 0) {
         commentsArray.delete(0, commentsArray.length);
       }
-    }, REMOTE_WS_ORIGIN);
+    }, LOCAL_EDIT_ORIGIN);
     this.commentsPanel.refreshMarkers();
     this.updateCommentsBadge();
   }
