@@ -5,6 +5,7 @@ import {
   type PreviewManifest,
   MANIFEST_VERSION,
   computeInlineHash,
+  makeInlineId,
   makeRegionId,
   scanQuartoDocument,
 } from "../../shared/src/index.ts";
@@ -86,6 +87,7 @@ for (const cell of scanned.cells) {
 const inlineMatch = scanned.inlines[0];
 const inlineSource = inlineMatch?.source ?? "round(optimal_h, 2)";
 const inlineHash = inlineMatch?.hash ?? computeInlineHash("{r}", inlineSource);
+const inlineId = makeInlineId(inlineHash);
 const regionId = makeRegionId(demoFile, 0);
 const primaryCellId = scanned.cells[0]?.cellId ?? "";
 if (!primaryCellId) {
@@ -101,17 +103,19 @@ const manifest: PreviewManifest = {
   watchedFiles: [demoFile],
   knitrInlineR: true,
   regions: {
-    [regionId]: {
-      id: regionId,
-      file: demoFile,
-      chunkIndex: 0,
-      startLine: 1,
-      endLine: demoQmd.split("\n").length,
-    },
+    [demoFile]: [
+      {
+        id: regionId,
+        file: demoFile,
+        chunkIndex: 0,
+        startLine: 1,
+        endLine: demoQmd.split("\n").length,
+      },
+    ],
   },
   cells,
   inlines: {
-    [inlineHash]: {
+    [inlineId]: {
       hash: inlineHash,
       source: inlineSource,
       html: `<span class="prozen-inline" data-prozen-inline-hash="${inlineHash}">0.42</span>`,
@@ -120,42 +124,48 @@ const manifest: PreviewManifest = {
   xrefs: {
     "sec-intro": {
       id: "sec-intro",
+      type: "sec",
       label: "Section 1",
+      number: "1",
       href: "#sec-intro",
-      title: "Bandwidth Sensitivity in Kernel Smoothing",
     },
     "sec-tradeoff": {
       id: "sec-tradeoff",
+      type: "sec",
       label: "Section 1.1",
+      number: "1.1",
       href: "#sec-tradeoff",
-      title: "Interpreting the bias–variance tradeoff",
     },
     "fig-kde": {
       id: "fig-kde",
+      type: "fig",
       label: "Figure 1",
+      number: "1",
       href: "#fig-kde",
-      title: "Interactive Gaussian kernel density estimate for a bimodal sample (n = 36).",
     },
     "tbl-summary": {
       id: "tbl-summary",
+      type: "tbl",
       label: "Table 1",
+      number: "1",
       href: "#tbl-summary",
-      title: "Bandwidth comparison on the bimodal sample.",
     },
   },
   citations: {
     silverman1986: {
       key: "silverman1986",
-      authorsShort: "Silverman",
-      year: "1986",
-      formattedHtml:
+      inline: "Silverman (1986)",
+      paren: "Silverman 1986",
+      href: "#ref-silverman1986",
+      hoverHtml:
         "Silverman, B. W. (1986). <em>Density Estimation for Statistics and Data Analysis</em>. Chapman &amp; Hall.",
     },
     wand1995: {
       key: "wand1995",
-      authorsShort: "Wand & Jones",
-      year: "1995",
-      formattedHtml:
+      inline: "Wand &amp; Jones (1995)",
+      paren: "Wand &amp; Jones 1995",
+      href: "#ref-wand1995",
+      hoverHtml:
         "Wand, M. P., &amp; Jones, M. C. (1995). <em>Kernel Smoothing</em>. Chapman &amp; Hall/CRC.",
     },
   },

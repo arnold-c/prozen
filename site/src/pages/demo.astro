@@ -4,10 +4,10 @@ import Layout from "../layouts/Layout.astro";
 
 <Layout
   title="Interactive Demo — Prozen"
-  description="Try Prozen's inline Markdown editing, split views, KaTeX math, citations, and frozen interactive plot preservation directly in your browser."
+  description="Try Prozen's inline Markdown editing, split views, KaTeX math, citations, frozen interactive plot preservation, and live two-user CRDT collaboration in your browser."
 >
   <section class="demo-page">
-    <div class="wrap-wide">
+    <div class="demo-container" id="demo-container">
       <div class="demo-intro">
         <div>
           <div class="meta-line">
@@ -18,10 +18,18 @@ import Layout from "../layouts/Layout.astro";
           <h1>Interactive demo</h1>
           <p class="lede" style="margin-bottom: 1rem;">
             This runs Prozen's browser client (CodeMirror 6, Yjs, <code>markdown-it</code>, KaTeX,
-            and Idiomorph) entirely inside your browser. Nothing is sent to or stored on a server.
+            and Idiomorph) entirely in your browser. Switch to <strong>2 collaborators</strong> to
+            test live multi-user CRDT sync, presence badges, and anchored comments side by side over{" "}
+            <code>BroadcastChannel</code>—still with zero server traffic.
           </p>
         </div>
         <div class="demo-actions">
+          <div class="demo-mode-group" role="group" aria-label="Sandbox mode">
+            <button type="button" class="demo-btn active" id="mode-single">1 user</button>
+            <button type="button" class="demo-btn" id="mode-collab">
+              2 collaborators (live CRDT)
+            </button>
+          </div>
           <button type="button" class="demo-btn" id="demo-reset-prose">
             Reset prose &amp; comments
           </button>
@@ -33,38 +41,86 @@ import Layout from "../layouts/Layout.astro";
 
       <ol class="demo-hints">
         <li>
-          <strong>Move the slider</strong> in Figure 1 away from <code>0.42</code> to set your own
+          <strong>Move the slider</strong> in Figure 1 away from <code>0.42</code> to set a custom
           bandwidth state.
         </li>
         <li>
-          <strong>Click any paragraph, equation, or table</strong> to open the inline editor—toggle{" "}
-          <code>H-Split</code> / <code>V-Split</code> / <code>MD</code> and notice the plot stays
-          untouched.
+          <strong>Click any paragraph, equation, or table</strong> to edit—toggle{" "}
+          <code>H-Split</code> / <code>V-Split</code> / <code>MD</code> and notice the plot never
+          resets.
         </li>
         <li>
-          <strong>Highlight text</strong> and click <code>Comments</code> in the bottom-right status
-          pill to attach an anchored margin comment.
+          <strong>Try 2 collaborators</strong> (or open <em>standalone</em> in two tabs) to see live
+          Yjs keystrokes, editing presence badges, and synced margin comments.
         </li>
       </ol>
 
-      <div class="demo-viewport">
-        <iframe
-          id="demo-iframe"
-          src="/demo-frame/"
-          title="Prozen live editing interactive sandbox"
-          loading="eager"
-        ></iframe>
+      <div class="demo-grid" id="demo-grid">
+        <div class="demo-pane">
+          <div class="demo-pane-bar" id="pane-a-bar" hidden>
+            <span class="pane-dot" style="background: #2563eb;"></span>
+            <strong>Alice</strong>
+            <span class="muted">Editor · synced via BroadcastChannel</span>
+          </div>
+          <div class="demo-viewport">
+            <iframe
+              id="demo-iframe-a"
+              src="/demo-frame/?user=Alice&color=%232563eb&channel=prozen-demo-crdt-v1"
+              title="Prozen live editing sandbox (Alice)"
+              loading="eager"
+            ></iframe>
+          </div>
+        </div>
+
+        <div class="demo-pane" id="pane-b" hidden>
+          <div class="demo-pane-bar">
+            <span class="pane-dot" style="background: #059669;"></span>
+            <strong>Bob</strong>
+            <span class="muted">Collaborator · synced via BroadcastChannel</span>
+          </div>
+          <div class="demo-viewport">
+            <iframe
+              id="demo-iframe-b"
+              data-src="/demo-frame/?user=Bob&color=%23059669&channel=prozen-demo-crdt-v1"
+              title="Prozen live editing sandbox (Bob)"
+            ></iframe>
+          </div>
+        </div>
       </div>
     </div>
   </section>
 
   <script>
+    const container = document.getElementById("demo-container");
+    const grid = document.getElementById("demo-grid");
+    const paneABar = document.getElementById("pane-a-bar");
+    const paneB = document.getElementById("pane-b");
+    const iframeA = document.getElementById("demo-iframe-a") as HTMLIFrameElement | null;
+    const iframeB = document.getElementById("demo-iframe-b") as HTMLIFrameElement | null;
+    const btnSingle = document.getElementById("mode-single");
+    const btnCollab = document.getElementById("mode-collab");
     const resetBtn = document.getElementById("demo-reset-prose");
-    const iframe = document.getElementById("demo-iframe") as HTMLIFrameElement | null;
-    if (resetBtn && iframe) {
-      resetBtn.addEventListener("click", () => {
-        iframe.contentWindow?.postMessage({ type: "prozen-demo-reset" }, window.location.origin);
-      });
+
+    function setCollabMode(enabled: boolean) {
+      btnSingle?.classList.toggle("active", !enabled);
+      btnCollab?.classList.toggle("active", enabled);
+      container?.classList.toggle("is-collab", enabled);
+      grid?.classList.toggle("is-collab", enabled);
+      if (paneABar) paneABar.hidden = !enabled;
+      if (paneB) paneB.hidden = !enabled;
+      if (enabled && iframeB && !iframeB.getAttribute("src")) {
+        const targetSrc = iframeB.getAttribute("data-src");
+        if (targetSrc) iframeB.setAttribute("src", targetSrc);
+      } else if (!enabled && iframeB && iframeB.getAttribute("src")) {
+        iframeB.removeAttribute("src");
+      }
     }
+
+    btnSingle?.addEventListener("click", () => setCollabMode(false));
+    btnCollab?.addEventListener("click", () => setCollabMode(true));
+
+    resetBtn?.addEventListener("click", () => {
+      iframeA?.contentWindow?.postMessage({ type: "prozen-demo-reset" }, window.location.origin);
+    });
   </script>
 </Layout>

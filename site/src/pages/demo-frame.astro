@@ -520,7 +520,17 @@ const regionHtml = [
     </script>
 
     <!-- Boot real Prozen browser client in 100% offline in-browser sandbox mode -->
-    <script is:inline set:html={`window.__PROZEN_SANDBOX__ = ${sandboxConfigJson};`}></script>
+    <script is:inline set:html={`(function () {
+      var base = ${sandboxConfigJson};
+      var params = new URLSearchParams(window.location.search);
+      var user = params.get("user");
+      var color = params.get("color");
+      var channel = params.get("channel") || "prozen-demo-crdt-v1";
+      if (user) base.userName = user;
+      if (color) base.userColor = color;
+      if (channel !== "none") base.broadcastChannel = channel;
+      window.__PROZEN_SANDBOX__ = base;
+    })();`}></script>
     <script src="/__prozen/client.js" defer></script>
     <script is:inline>
       window.addEventListener("message", function (ev) {
