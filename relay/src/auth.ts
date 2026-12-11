@@ -1,4 +1,11 @@
-import type { SessionCapabilities, SessionRole } from "@prozen/shared";
+import {
+  type BranchAccessScope,
+  type CollaboratorPermissionOverride,
+  type CommentPermissionLevel,
+  type SessionCapabilities,
+  type SessionRole,
+  normalizeBranchScope,
+} from "@prozen/shared";
 
 /**
  * Runtime-agnostic WebCrypto authentication & authorization for the Prozen Relay
@@ -81,6 +88,36 @@ export interface SessionAccessPolicy {
   expiresAt?: string | null;
   /** True once revoked by host */
   revoked?: boolean;
+  /**
+   * Default branch visibility for `commenter` role.
+   * Defaults to `"main"` (commenters see only `main` unless opened to `"all"` or named branches).
+   */
+  commenterBranches?: BranchAccessScope;
+  /**
+   * Whether `commenter` role can inspect revision history on their allowed branch(es).
+   * Defaults to `true`.
+   */
+  commenterHistory?: boolean;
+  /**
+   * Default comment action level for `commenter` role (`"own"` | `"resolve"` | `"moderate"` | `"none"`).
+   * Defaults to `"own"` (create, reply, and resolve/delete own comments).
+   */
+  commenterCommentLevel?: CommentPermissionLevel;
+  /**
+   * Default branch visibility for `viewer` role.
+   * Defaults to `"main"` (viewers see only `main` unless opened via explicit flag).
+   */
+  viewerBranches?: BranchAccessScope;
+  /**
+   * Whether `viewer` role can inspect revision history.
+   * Defaults to `false` (viewers see only the live document with no version history unless opted in).
+   */
+  viewerHistory?: boolean;
+  /**
+   * Optional per-collaborator overrides keyed by lowercase email address.
+   * Allows assigning distinct branch scopes, history access, and comment action levels per person.
+   */
+  collaboratorPermissions?: Record<string, CollaboratorPermissionOverride>;
 }
 
 export interface AuthenticatedActor {
@@ -144,40 +181,125 @@ export function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export function capabilitiesForRelayRole(role: SessionRole): SessionCapabilities {
-  switch (role) {
-    case "host":
-    case "editor":
-      return {
-        canEdit: true,
-        canComment: true,
-        canResync: false,
-        canFullRender: false,
-        canCheckpoint: true,
-        canRollback: true,
-        canBranch: true,
-      };
-    case "commenter":
-      return {
-        canEdit: false,
-        canComment: true,
-        canResync: false,
-        canFullRender: false,
-        canCheckpoint: false,
-        canRollback: false,
-        canBranch: false,
-      };
-    case "viewer":
-      return {
-        canEdit: false,
-        canComment: false,
-        canResync: false,
-        canFullRender: false,
-        canCheckpoint: false,
-        canRollback: false,
-        canBranch: false,
-      };
+function findCollaboratorOverride(
+  policy: SessionAccessPolicy | undefined,
+  email: string | undefined,
+): CollaboratorPermissionOverride | undefined {
+  if (!policy?.collaboratorPermissions || !email) return undefined;
+  const norm = email.trim().toLowerCase();
+  if (!norm) return undefined;
+  const direct = policy.collaboratorPermissions[norm];
+  if (direct) return direct;
+  for (const [key, val] of Object.entries(policy.collaboratorPermissions)) {
+    if (key.trim().toLowerCase() === norm) return val;
   }
+  return undefined;
+}
+
+function isValidCommentLevel(val: unknown): val is CommentPermissionLevel {
+  return val === "none" || val === "own" || val === "resolve" || val === "moderate";
+}
+
+export function capabilitiesForRelayRole(
+  role: SessionRole,
+  policy?: SessionAccessPolicy,
+  email?: string,
+): SessionCapabilities {
+  if (role === "host") {
+    return {
+      canEdit: true,
+      canComment: true,
+      canResync: false,
+      canFullRender: false,
+      canCheckpoint: true,
+      canRollback: true,
+      canBranch: true,
+      canViewHistory: true,
+      canViewAllBranches: true,
+      allowedBranches: "all",
+      commentLevel: "moderate",
+      canResolveAnyComment: true,
+      canDeleteAnyComment: true,
+    };
+  }
+
+  const override = findCollaboratorOverride(policy, email);
+
+  if (role === "editor") {
+    const canViewHistory = override?.canViewHistory ?? true;
+    const allowedBranches = normalizeBranchScope(override?.branches, "all");
+    const commentLevel: CommentPermissionLevel = isValidCommentLevel(override?.commentLevel)
+      ? override.commentLevel
+      : "moderate";
+    return {
+      canEdit: true,
+      canComment: commentLevel !== "none",
+      canResync: false,
+      canFullRender: false,
+      canCheckpoint: true,
+      canRollback: canViewHistory,
+      canBranch: canViewHistory,
+      canViewHistory,
+      canViewAllBranches: allowedBranches === "all",
+      allowedBranches,
+      commentLevel,
+      canResolveAnyComment: commentLevel === "resolve" || commentLevel === "moderate",
+      canDeleteAnyComment: commentLevel === "moderate",
+    };
+  }
+
+  if (role === "commenter") {
+    const canViewHistory = override?.canViewHistory ?? policy?.commenterHistory ?? true;
+    const allowedBranches = normalizeBranchScope(
+      override?.branches ?? policy?.commenterBranches,
+      "main",
+    );
+    const defaultCommentLevel: CommentPermissionLevel = isValidCommentLevel(
+      policy?.commenterCommentLevel,
+    )
+      ? policy.commenterCommentLevel
+      : "own";
+    const commentLevel: CommentPermissionLevel = isValidCommentLevel(override?.commentLevel)
+      ? override.commentLevel
+      : defaultCommentLevel;
+    return {
+      canEdit: false,
+      canComment: commentLevel !== "none",
+      canResync: false,
+      canFullRender: false,
+      canCheckpoint: false,
+      canRollback: false,
+      canBranch: false,
+      canViewHistory,
+      canViewAllBranches: allowedBranches === "all",
+      allowedBranches,
+      commentLevel,
+      canResolveAnyComment: commentLevel === "resolve" || commentLevel === "moderate",
+      canDeleteAnyComment: commentLevel === "moderate",
+    };
+  }
+
+  // role === "viewer" (always strictly read-only; no commenting unless assigned commenter role)
+  const canViewHistory = override?.canViewHistory ?? policy?.viewerHistory ?? false;
+  const allowedBranches = normalizeBranchScope(
+    override?.branches ?? policy?.viewerBranches,
+    "main",
+  );
+  return {
+    canEdit: false,
+    canComment: false,
+    canResync: false,
+    canFullRender: false,
+    canCheckpoint: false,
+    canRollback: false,
+    canBranch: false,
+    canViewHistory,
+    canViewAllBranches: allowedBranches === "all",
+    allowedBranches,
+    commentLevel: "none",
+    canResolveAnyComment: false,
+    canDeleteAnyComment: false,
+  };
 }
 
 function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> {
@@ -551,7 +673,7 @@ function authorizeVerifiedIdentity(
       role: finalRole,
       email: normEmail,
       name: displayName || displayNameFromEmail(normEmail),
-      capabilities: capabilitiesForRelayRole(finalRole),
+      capabilities: capabilitiesForRelayRole(finalRole, policy, normEmail),
       authMethod,
     },
   };
@@ -667,7 +789,7 @@ export async function authenticateSessionRequest(
     actor: {
       role: tokenRole,
       name: tokenRole === "viewer" ? "Viewer" : "Collaborator",
-      capabilities: capabilitiesForRelayRole(tokenRole),
+      capabilities: capabilitiesForRelayRole(tokenRole, policy),
       authMethod: "token",
     },
   };

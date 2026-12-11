@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  defaultBranchForCapabilities,
+  isBranchAllowedForCapabilities,
+} from "@prozen/shared";
+import {
   type JwksPayload,
   type RelayAuthConfig,
   type SessionAccessPolicy,
   authenticateSessionRequest,
+  capabilitiesForRelayRole,
   clearJwksCache,
   verifyCloudflareAccessJwt,
   verifyHostAdminRequest,
@@ -276,5 +281,197 @@ describe("Slice 2: Cloudflare Access RS256 JWKS auth, host admin gating, and ses
     );
     expect(revokedRes.ok).toBe(false);
     if (!revokedRes.ok) expect(revokedRes.status).toBe(410);
+  });
+
+  test("enforces role viewing defaults, session opt-in flags, and per-collaborator permission overrides", async () => {
+    const key = await generateTestRsaKey("kid-perms");
+    const now = 1_700_005_000;
+
+    const config: RelayAuthConfig = {
+      hostSecret: "super-secret-host-token-9999",
+      hostEmail: "owner@lab.org",
+      cfAccess: {
+        teamDomain: "labteam.cloudflareaccess.com",
+        aud: "aud-prozen-perms",
+      },
+      fetchJwks: async () => ({ keys: [key.jwk] }),
+      nowSec: () => now,
+    };
+
+    const makeJwt = (email: string) =>
+      signJwt(
+        key.privateKey,
+        { alg: "RS256", kid: "kid-perms" },
+        {
+          iss: "https://labteam.cloudflareaccess.com",
+          aud: ["aud-prozen-perms"],
+          email,
+          exp: now + 3600,
+        },
+      );
+
+    // 1. Default policy (no explicit viewing/comment overrides)
+    const defaultPolicy: SessionAccessPolicy = {
+      hostEmail: "owner@lab.org",
+      editors: ["alice@uni.edu"],
+      commenters: ["bob@uni.edu"],
+      viewers: ["dave@uni.edu"],
+    };
+
+    const hostCaps = capabilitiesForRelayRole("host", defaultPolicy, "owner@lab.org");
+    expect(hostCaps.canViewHistory).toBe(true);
+    expect(hostCaps.allowedBranches).toBe("all");
+    expect(hostCaps.commentLevel).toBe("moderate");
+    expect(hostCaps.canResolveAnyComment).toBe(true);
+    expect(hostCaps.canDeleteAnyComment).toBe(true);
+
+    const aliceCaps = capabilitiesForRelayRole("editor", defaultPolicy, "alice@uni.edu");
+    expect(aliceCaps.canViewHistory).toBe(true);
+    expect(aliceCaps.allowedBranches).toBe("all");
+    expect(aliceCaps.commentLevel).toBe("moderate");
+
+    // Commenter default: main branch only, main history visible, "own" comment level
+    const bobRes = await authenticateSessionRequest(
+      new Request("https://prozen.example.com/s/demo", {
+        headers: { "Cf-Access-Jwt-Assertion": await makeJwt("bob@uni.edu") },
+      }),
+      defaultPolicy,
+      config,
+    );
+    expect(bobRes.ok).toBe(true);
+    if (bobRes.ok) {
+      expect(bobRes.actor.role).toBe("commenter");
+      expect(bobRes.actor.capabilities.canViewHistory).toBe(true);
+      expect(bobRes.actor.capabilities.allowedBranches).toBe("main");
+      expect(bobRes.actor.capabilities.canViewAllBranches).toBe(false);
+      expect(bobRes.actor.capabilities.commentLevel).toBe("own");
+      expect(bobRes.actor.capabilities.canResolveAnyComment).toBe(false);
+      expect(bobRes.actor.capabilities.canDeleteAnyComment).toBe(false);
+      expect(isBranchAllowedForCapabilities("main", bobRes.actor.capabilities)).toBe(true);
+      expect(isBranchAllowedForCapabilities("alt-draft", bobRes.actor.capabilities)).toBe(false);
+    }
+
+    // Viewer default: main branch only, NO history, NO commenting
+    const daveRes = await authenticateSessionRequest(
+      new Request("https://prozen.example.com/s/demo", {
+        headers: { "Cf-Access-Jwt-Assertion": await makeJwt("dave@uni.edu") },
+      }),
+      defaultPolicy,
+      config,
+    );
+    expect(daveRes.ok).toBe(true);
+    if (daveRes.ok) {
+      expect(daveRes.actor.role).toBe("viewer");
+      expect(daveRes.actor.capabilities.canViewHistory).toBe(false);
+      expect(daveRes.actor.capabilities.allowedBranches).toBe("main");
+      expect(daveRes.actor.capabilities.canViewAllBranches).toBe(false);
+      expect(daveRes.actor.capabilities.canComment).toBe(false);
+      expect(daveRes.actor.capabilities.commentLevel).toBe("none");
+    }
+
+    // 2. Session-level opt-ins + distinct per-collaborator overrides
+    const customPolicy: SessionAccessPolicy = {
+      hostEmail: "owner@lab.org",
+      editors: ["alice@uni.edu"],
+      commenters: ["bob@uni.edu", "carol@uni.edu", "erin@uni.edu"],
+      viewers: ["dave@uni.edu", "frank@uni.edu"],
+      commenterBranches: "all",
+      commenterCommentLevel: "resolve",
+      viewerHistory: false,
+      viewerBranches: "main",
+      collaboratorPermissions: {
+        "CAROL@uni.edu": {
+          branches: ["reviewer-pass"],
+          canViewHistory: false,
+          commentLevel: "own",
+        },
+        "erin@uni.edu": {
+          branches: ["main", "draft-2"],
+          commentLevel: "moderate",
+        },
+        "frank@uni.edu": {
+          canViewHistory: true,
+          branches: "all",
+          // Viewers stay strictly read-only even if commentLevel were present
+          commentLevel: "moderate",
+        },
+      },
+    };
+
+    // Bob inherits session-level commenter defaults (all branches + resolve level)
+    const bobCustom = await authenticateSessionRequest(
+      new Request("https://prozen.example.com/s/demo", {
+        headers: { "Cf-Access-Jwt-Assertion": await makeJwt("bob@uni.edu") },
+      }),
+      customPolicy,
+      config,
+    );
+    expect(bobCustom.ok).toBe(true);
+    if (bobCustom.ok) {
+      expect(bobCustom.actor.capabilities.allowedBranches).toBe("all");
+      expect(bobCustom.actor.capabilities.canViewAllBranches).toBe(true);
+      expect(bobCustom.actor.capabilities.canViewHistory).toBe(true);
+      expect(bobCustom.actor.capabilities.commentLevel).toBe("resolve");
+      expect(bobCustom.actor.capabilities.canResolveAnyComment).toBe(true);
+      expect(bobCustom.actor.capabilities.canDeleteAnyComment).toBe(false);
+    }
+
+    // Carol gets her case-insensitive override: single named branch, no history, own comments
+    const carolCustom = await authenticateSessionRequest(
+      new Request("https://prozen.example.com/s/demo", {
+        headers: { "Cf-Access-Jwt-Assertion": await makeJwt("carol@uni.edu") },
+      }),
+      customPolicy,
+      config,
+    );
+    expect(carolCustom.ok).toBe(true);
+    if (carolCustom.ok) {
+      expect(carolCustom.actor.capabilities.canViewHistory).toBe(false);
+      expect(carolCustom.actor.capabilities.allowedBranches).toEqual(["reviewer-pass"]);
+      expect(carolCustom.actor.capabilities.commentLevel).toBe("own");
+      expect(isBranchAllowedForCapabilities("main", carolCustom.actor.capabilities)).toBe(false);
+      expect(isBranchAllowedForCapabilities("reviewer-pass", carolCustom.actor.capabilities)).toBe(
+        true,
+      );
+      expect(
+        defaultBranchForCapabilities(carolCustom.actor.capabilities, ["main", "reviewer-pass"]),
+      ).toBe("reviewer-pass");
+    }
+
+    // Erin gets named branches (main + draft-2) + moderate comment actions
+    const erinCustom = await authenticateSessionRequest(
+      new Request("https://prozen.example.com/s/demo", {
+        headers: { "Cf-Access-Jwt-Assertion": await makeJwt("erin@uni.edu") },
+      }),
+      customPolicy,
+      config,
+    );
+    expect(erinCustom.ok).toBe(true);
+    if (erinCustom.ok) {
+      expect(erinCustom.actor.capabilities.allowedBranches).toEqual(["main", "draft-2"]);
+      expect(erinCustom.actor.capabilities.commentLevel).toBe("moderate");
+      expect(erinCustom.actor.capabilities.canDeleteAnyComment).toBe(true);
+      expect(isBranchAllowedForCapabilities("draft-2", erinCustom.actor.capabilities)).toBe(true);
+      expect(isBranchAllowedForCapabilities("secret-branch", erinCustom.actor.capabilities)).toBe(
+        false,
+      );
+    }
+
+    // Frank (viewer) gets history + all branches via override, while remaining strictly read-only
+    const frankCustom = await authenticateSessionRequest(
+      new Request("https://prozen.example.com/s/demo", {
+        headers: { "Cf-Access-Jwt-Assertion": await makeJwt("frank@uni.edu") },
+      }),
+      customPolicy,
+      config,
+    );
+    expect(frankCustom.ok).toBe(true);
+    if (frankCustom.ok) {
+      expect(frankCustom.actor.role).toBe("viewer");
+      expect(frankCustom.actor.capabilities.canViewHistory).toBe(true);
+      expect(frankCustom.actor.capabilities.allowedBranches).toBe("all");
+      expect(frankCustom.actor.capabilities.canComment).toBe(false);
+      expect(frankCustom.actor.capabilities.commentLevel).toBe("none");
+    }
   });
 });

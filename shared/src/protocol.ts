@@ -38,6 +38,34 @@ export interface ProzenUserIdentity {
 
 export type SessionRole = "host" | "editor" | "commenter" | "viewer";
 
+/**
+ * Granular commenting privilege level:
+ * - `"none"`: Read-only view of comments (cannot create, reply, resolve, or delete).
+ * - `"own"`: Can create comments, reply to threads, and resolve/reopen or delete own comments.
+ * - `"resolve"`: Everything in `"own"` plus resolve/reopen any comment thread.
+ * - `"moderate"`: Everything in `"resolve"` plus delete any comment thread.
+ */
+export type CommentPermissionLevel = "none" | "own" | "resolve" | "moderate";
+
+/**
+ * Branch visibility scope for a collaborator:
+ * - `"main"`: Only the `"main"` branch is visible and accessible.
+ * - `"all"`: All branches in the session are visible and accessible.
+ * - `string[]`: Explicit allowlist of branch IDs.
+ */
+export type BranchAccessScope = "main" | "all" | string[];
+
+/**
+ * Per-collaborator privilege overrides keyed by lowercase email in `SessionAccessPolicy`.
+ * Configures history visibility, branch scope, and comment action granularity without
+ * ever relaxing prose-only security or admin route isolation.
+ */
+export interface CollaboratorPermissionOverride {
+  canViewHistory?: boolean;
+  branches?: BranchAccessScope;
+  commentLevel?: CommentPermissionLevel;
+}
+
 export interface SessionCapabilities {
   canEdit: boolean;
   canComment: boolean;
@@ -46,6 +74,70 @@ export interface SessionCapabilities {
   canCheckpoint: boolean;
   canRollback: boolean;
   canBranch: boolean;
+  /** Whether the actor may inspect revision history and unified diffs */
+  canViewHistory?: boolean;
+  /** True when the actor can view all branches (equivalent to `allowedBranches === "all"`) */
+  canViewAllBranches?: boolean;
+  /** Enforced branch scope (`"main"`, `"all"`, or explicit list of branch IDs) */
+  allowedBranches?: BranchAccessScope;
+  /** Granular comment permission level enforced by both relay and client UI */
+  commentLevel?: CommentPermissionLevel;
+  /** True when the actor may resolve/reopen other collaborators' comment threads */
+  canResolveAnyComment?: boolean;
+  /** True when the actor may delete other collaborators' comment threads */
+  canDeleteAnyComment?: boolean;
+}
+
+export function normalizeBranchScope(
+  scope: BranchAccessScope | undefined,
+  fallback: BranchAccessScope = "main",
+): BranchAccessScope {
+  if (scope === undefined) return fallback;
+  if (scope === "main" || scope === "all") return scope;
+  if (Array.isArray(scope)) {
+    const cleaned = Array.from(
+      new Set(scope.map((b) => String(b).trim()).filter(Boolean)),
+    );
+    if (cleaned.includes("*")) return "all";
+    if (cleaned.length === 0) return fallback;
+    if (cleaned.length === 1 && cleaned[0] === "main") return "main";
+    return cleaned;
+  }
+  return fallback;
+}
+
+export function isBranchAllowedForCapabilities(
+  branchId: string,
+  capabilities: SessionCapabilities,
+): boolean {
+  const scope = capabilities.allowedBranches;
+  if (!scope || scope === "all") return true;
+  if (scope === "main") return branchId === "main";
+  return scope.includes(branchId);
+}
+
+export function defaultBranchForCapabilities(
+  capabilities: SessionCapabilities,
+  availableBranchIds?: string[],
+): string {
+  if (isBranchAllowedForCapabilities("main", capabilities)) return "main";
+  const scope = capabilities.allowedBranches;
+  if (Array.isArray(scope) && scope.length > 0) {
+    if (availableBranchIds && availableBranchIds.length > 0) {
+      const match = scope.find((id) => availableBranchIds.includes(id));
+      if (match) return match;
+    }
+    return scope[0]!;
+  }
+  return "main";
+}
+
+export function effectiveCommentLevel(capabilities: SessionCapabilities): CommentPermissionLevel {
+  if (capabilities.commentLevel) return capabilities.commentLevel;
+  if (!capabilities.canComment) return "none";
+  if (capabilities.canDeleteAnyComment) return "moderate";
+  if (capabilities.canResolveAnyComment) return "resolve";
+  return capabilities.canEdit ? "moderate" : "own";
 }
 
 export type RevisionKind = "publish" | "auto" | "named" | "rollback" | "branch";
