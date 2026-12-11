@@ -221,11 +221,25 @@ describe("Slice 1: Prose-only security guard, diff/merge, and anchored CRDT comm
     // Sticky anchor shifted down by 2 lines and still points at "Target sentence"!
     const resolved = resolveCommentRange(docA, comments[0]!);
     expect(resolved).not.toBeNull();
+    expect(resolved!.collapsed).toBe(false);
     const currentText = yTextA.toString();
     expect(currentText.slice(resolved!.offsets.startOffset, resolved!.offsets.endOffset)).toBe(
       "Target sentence",
     );
     expect(resolved!.lines.startLine).toBe(7);
+
+    // Deleting the commented text and inserting a new sentence collapses the comment
+    // to a single zero-width pin at that spot rather than highlighting or expanding over new text.
+    const delStart = currentText.indexOf("Target sentence");
+    docA.transact(() => {
+      yTextA.delete(delStart, "Target sentence".length);
+      yTextA.insert(delStart, "Brand new replacement sentence.");
+    });
+    const afterDelete = resolveCommentRange(docA, comments[0]!);
+    expect(afterDelete).not.toBeNull();
+    expect(afterDelete!.collapsed).toBe(true);
+    expect(afterDelete!.offsets.startOffset).toBe(delStart);
+    expect(afterDelete!.offsets.endOffset).toBe(delStart);
 
     // Resolve and delete
     expect(setCommentResolved(docA, created!.id, true)).toBe(true);

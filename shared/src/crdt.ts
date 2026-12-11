@@ -223,6 +223,33 @@ export function createSliceAnchors(
 }
 
 /**
+ * Create inward-sticky Yjs RelativePosition anchors for an anchored comment `[startOffset, endOffset)`.
+ *
+ * Unlike `createSliceAnchors` (which expands across boundary insertions for block editors),
+ * comment anchors stick *inward* to the quoted text (`startRel` uses `assoc = 0`, `endRel`
+ * uses `assoc = -1`). If the entire quoted passage is deleted and new text is typed at that
+ * spot, the anchors cross/collapse to a single zero-width location rather than expanding over
+ * the newly inserted text.
+ */
+export function createCommentAnchors(
+  yText: Y.Text,
+  startOffset: number,
+  endOffset: number,
+): SliceAnchors {
+  const len = yText.length;
+  const s = Math.max(0, Math.min(len, startOffset));
+  const e = Math.max(s, Math.min(len, endOffset));
+  if (e === s) {
+    const pos = Y.createRelativePositionFromTypeIndex(yText, s, -1);
+    return { startRel: pos, endRel: pos };
+  }
+  return {
+    startRel: Y.createRelativePositionFromTypeIndex(yText, s, 0),
+    endRel: Y.createRelativePositionFromTypeIndex(yText, e, -1),
+  };
+}
+
+/**
  * Resolve sticky slice anchors back to current absolute offsets in `yText`.
  */
 export function resolveSliceAnchors(
@@ -554,7 +581,7 @@ export function addAnchoredComment(
   const yText = getFilesMap(doc).get(input.file);
   if (!yText) return null;
 
-  const anchors = createSliceAnchors(yText, input.startOffset, input.endOffset);
+  const anchors = createCommentAnchors(yText, input.startOffset, input.endOffset);
   const startRel = relPosToArray(anchors.startRel);
   const endRel = relPosToArray(anchors.endRel);
   const id = input.id ?? makeCommentId();
@@ -695,20 +722,43 @@ export function listAnchoredComments(doc: Y.Doc): ProzenCommentAnchor[] {
 
 /**
  * Resolve an anchored comment's sticky relative positions back to current offsets and 1-based line range.
+ * When the originally quoted characters have been deleted (causing inward-sticky anchors to
+ * meet or cross if new text was inserted), collapses to a single zero-width point at the
+ * original location (`collapsed: true`) instead of expanding across newly inserted text.
  */
 export function resolveCommentRange(
   doc: Y.Doc,
   comment: ProzenCommentAnchor,
-): { offsets: OffsetRange; lines: LineRange } | null {
+): { offsets: OffsetRange; lines: LineRange; collapsed: boolean } | null {
   const yText = getFilesMap(doc).get(comment.file);
   if (!yText) return null;
   const startRel = arrayToRelPos(comment.startRel);
   const endRel = arrayToRelPos(comment.endRel);
   if (!startRel || !endRel) return null;
-  const offsets = resolveSliceAnchors(doc, yText, { startRel, endRel });
-  if (!offsets) return null;
+
+  const startAbs = Y.createAbsolutePositionFromRelativePosition(startRel, doc);
+  const endAbs = Y.createAbsolutePositionFromRelativePosition(endRel, doc);
+  if (!startAbs || !endAbs) return null;
+  if (startAbs.type !== yText || endAbs.type !== yText) return null;
+
+  const len = yText.length;
+  const rawStart = Math.max(0, Math.min(len, startAbs.index));
+  const rawEnd = Math.max(0, Math.min(len, endAbs.index));
+
+  if (rawEnd <= rawStart) {
+    // Original quoted text was deleted (and possibly replaced by new text between rawEnd and rawStart).
+    // Pin to the single location `rawEnd` rather than highlighting or expanding over new text.
+    const pinOffset = rawEnd;
+    return {
+      offsets: { startOffset: pinOffset, endOffset: pinOffset },
+      lines: offsetsToLineRange(yText.toString(), pinOffset, pinOffset),
+      collapsed: true,
+    };
+  }
+
   return {
-    offsets,
-    lines: offsetsToLineRange(yText.toString(), offsets.startOffset, offsets.endOffset),
+    offsets: { startOffset: rawStart, endOffset: rawEnd },
+    lines: offsetsToLineRange(yText.toString(), rawStart, rawEnd),
+    collapsed: false,
   };
 }
