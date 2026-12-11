@@ -26,6 +26,7 @@ import {
   publishToRelay,
   pullAllBranchesFromRelay,
   pullFromRelay,
+  resetRelayData,
   restoreRelaySession,
   revokeRelaySession,
 } from "./relay-client.ts";
@@ -1119,6 +1120,104 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
     );
   }
 
+  if (action === "reset" || action === "purge") {
+    let yes = false;
+    let session: string | undefined;
+    let keepLocal = false;
+    let relayUrl: string | undefined;
+    let hostToken: string | undefined;
+    const headers: Record<string, string> = {};
+    let cfClientId: string | undefined;
+    let cfClientSecret: string | undefined;
+
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!;
+      const nextVal = (flag: string) => {
+        const v = rest[++i];
+        if (!v) throw new Error(`Missing value for ${flag}`);
+        return v;
+      };
+      if (arg === "--yes" || arg === "-y") yes = true;
+      else if (arg === "--session") session = nextVal(arg);
+      else if (arg === "--keep-local") keepLocal = true;
+      else if (arg === "--relay" || arg === "--url") relayUrl = nextVal(arg);
+      else if (arg === "--token") hostToken = nextVal(arg);
+      else if (arg === "-H" || arg === "--header") {
+        const [k, v] = parseHeaderSpec(nextVal(arg));
+        headers[k] = v;
+      } else if (arg === "--cf-client-id") cfClientId = nextVal(arg);
+      else if (arg === "--cf-client-secret") cfClientSecret = nextVal(arg);
+      else if (arg === "-h" || arg === "--help") {
+        printHelp(["relay", "reset"]);
+        return;
+      } else if (!arg.startsWith("-") && !session) {
+        session = arg;
+      } else {
+        throw new Error(`Unknown option for "relay ${action}": ${arg}`);
+      }
+    }
+
+    const res = await resetRelayData({
+      yes,
+      session,
+      keepLocal,
+      relay: {
+        relayUrl,
+        hostToken,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        cfAccessClientId: cfClientId,
+        cfAccessClientSecret: cfClientSecret,
+      },
+      onLog: (line) => console.error(`[prozen-relay] ${line}`),
+    });
+
+    if (res.dryRun) {
+      console.log(
+        `[prozen-relay] Dry run — nothing was deleted on ${res.relayUrl}. Planned reset:`,
+      );
+      if (res.scope === "session") {
+        console.log(`  • Purge session history, branches, and comments: ${res.targetSessions.join(", ")}`);
+        console.log(`  • Keep shared asset blobs untouched (single-session purge)`);
+      } else {
+        console.log(
+          `  • Purge ${res.targetSessions.length} session(s) (revision history, branches, comments)${
+            res.targetSessions.length > 0 ? `: ${res.targetSessions.join(", ")}` : ""
+          }`,
+        );
+        console.log(`  • Delete all stored Pass-1 assets & session index objects in R2 / asset store`);
+      }
+      if (!keepLocal) {
+        console.log(`  • Remove matching entries from local published.json`);
+      }
+      console.log("\nKept intact (no re-setup needed):");
+      console.log(`  • Worker deployment, custom domain, private R2 bucket, PROZEN_HOST_SECRET`);
+      console.log(`  • Cloudflare Zero Trust Access application, policies, & Service Token`);
+      console.log(`  • Local relay profile & secrets config (${getRelayConfigPath()})`);
+      for (const w of res.warnings) console.warn(`  Warning: ${w}`);
+      console.log("\nRe-run with --yes to execute:");
+      console.log(
+        `  prozen relay reset --yes${session ? ` --session ${session}` : ""}${keepLocal ? " --keep-local" : ""}`,
+      );
+      return;
+    }
+
+    console.log(`[prozen-relay] Reset complete on ${res.relayUrl}:`);
+    console.log(`  Purged sessions: ${res.purgedSessions}`);
+    if (res.scope === "all") {
+      console.log(`  Purged assets:   ${res.purgedAssets}`);
+    }
+    if (!keepLocal) {
+      console.log(`  Cleared local:   ${res.removedLocalEntries} published.json record(s)`);
+    }
+    for (const w of res.warnings) {
+      console.warn(`  WARNING: ${w}`);
+    }
+    console.log(
+      "\nWorker, R2 bucket, Zero Trust Access, and local relay config are intact — ready for fresh 'prozen publish'.",
+    );
+    return;
+  }
+
   if (action === "destroy") {
     let provider: string | undefined;
     let workerName: string | undefined;
@@ -1244,7 +1343,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
   }
 
   throw new Error(
-    `Unknown relay subcommand: "${action}" (expected: config, status, serve, deploy, destroy, export)`,
+    `Unknown relay subcommand: "${action}" (expected: config, status, serve, deploy, reset, destroy, export)`,
   );
 }
 

@@ -87,8 +87,18 @@ describe("CLI color-coded, nested per-subcommand --help", () => {
       },
       {
         path: ["relay"],
-        mustContain: ["prozen relay", "config", "status", "serve", "deploy", "destroy", "export"],
+        mustContain: ["prozen relay", "config", "status", "serve", "deploy", "reset", "destroy", "export"],
         mustNotContain: ["--quarto-bin", "--all-branches"],
+      },
+      {
+        path: ["relay", "reset"],
+        mustContain: ["prozen relay reset", "-y, --yes", "--session", "--keep-local"],
+        mustNotContain: ["--keep-bucket", "--s3-endpoint"],
+      },
+      {
+        path: ["relay", "purge"],
+        mustContain: ["prozen relay reset", "-y, --yes"],
+        mustNotContain: ["--keep-bucket"],
       },
       {
         path: ["relay", "config"],

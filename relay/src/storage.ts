@@ -32,6 +32,7 @@ export interface RelayAssetStore {
   put(key: string, body: Uint8Array, contentType: string): Promise<void>;
   putStream?(key: string, body: ReadableStream<Uint8Array>, contentType: string): Promise<void>;
   delete(key: string): Promise<void>;
+  purgeAll?(prefix?: string): Promise<number>;
 }
 
 /**
@@ -95,6 +96,17 @@ export class MemoryAssetStore implements RelayAssetStore {
 
   async delete(key: string): Promise<void> {
     this.store.delete(key);
+  }
+
+  async purgeAll(prefix?: string): Promise<number> {
+    let deleted = 0;
+    for (const k of Array.from(this.store.keys())) {
+      if (!prefix || k.startsWith(prefix)) {
+        this.store.delete(k);
+        deleted++;
+      }
+    }
+    return deleted;
   }
 
   public size(): number {

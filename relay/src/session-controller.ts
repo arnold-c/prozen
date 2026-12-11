@@ -983,8 +983,25 @@ export class RelaySessionController {
       });
     }
 
-    // DELETE /admin/sessions/:id
+    // DELETE /admin/sessions/:id (revoke by default; `?purge=1` permanently wipes all SQLite state)
     if (req.method === "DELETE") {
+      const purge =
+        url.searchParams.get("purge") === "1" || url.searchParams.get("purge") === "true";
+      if (purge) {
+        const sid = sessionIdFromPath || this.store.getSessionId();
+        for (const peer of Array.from(this.wsPeers)) {
+          peer.close(4000, "Session purged by host");
+        }
+        for (const peer of Array.from(this.ssePeers.values())) {
+          peer.close();
+        }
+        this.store.purge();
+        return jsonResponse({
+          ok: true,
+          purged: true,
+          sessionId: sid,
+        });
+      }
       this.store.revoke();
       for (const peer of Array.from(this.wsPeers)) {
         peer.close(4000, "Session revoked by host");

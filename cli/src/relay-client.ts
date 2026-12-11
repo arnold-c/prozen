@@ -2011,3 +2011,196 @@ export function formatSessionListTable(sessions: ListedRelaySession[]): string {
     ...rows.map((r) => pad(r)),
   ].join("\n");
 }
+
+// --- Command 7: `prozen relay reset` ---
+
+export interface ResetRelayOptions {
+  /** Must be true to execute destructive wipe; when false returns a dry-run plan. */
+  yes?: boolean;
+  /** Optional single session ID or `.qmd` path to purge instead of resetting the entire relay. */
+  session?: string;
+  /** Keep local `~/.config/prozen/published.json` entries intact. */
+  keepLocal?: boolean;
+  relay?: Partial<RelayConnectionConfig>;
+  configDir?: string;
+  onLog?: (line: string) => void;
+  fetchFn?: typeof fetch;
+}
+
+export interface ResetRelayResult {
+  dryRun: boolean;
+  relayUrl: string;
+  scope: "all" | "session";
+  targetSessions: string[];
+  purgedSessions: number;
+  purgedAssets: number;
+  removedLocalEntries: number;
+  warnings: string[];
+}
+
+/**
+ * Wipe published sessions (Durable Object SQLite history, branches, comments) and
+ * R2/storage assets so you can start fresh WITHOUT tearing down the Cloudflare Worker,
+ * custom domain, R2 bucket, Zero Trust Access configuration, or `~/.config/prozen/relay.json`.
+ */
+export async function resetRelayData(options: ResetRelayOptions = {}): Promise<ResetRelayResult> {
+  const doFetch = options.fetchFn ?? fetch;
+  const warnings: string[] = [];
+
+  let relayUrl: string;
+  let relay: RelayConnectionConfig;
+  let targetSessions: string[] = [];
+  const scope: "all" | "session" = options.session ? "session" : "all";
+
+  if (options.session) {
+    const resolved = resolveRelayConfigForTarget(
+      options.session,
+      "reset",
+      options.relay,
+      options.configDir,
+    );
+    relayUrl = resolved.relay.relayUrl;
+    relay = resolved.relay;
+    targetSessions = [resolved.sessionId];
+  } else {
+    const resolved = resolveEffectiveRelayConnection(options.relay, options.configDir);
+    if (!resolved.relayUrl) {
+      throw new Error(
+        "Missing relay URL. Configure one via 'prozen relay config --url <url> --token <token>', set PROZEN_RELAY_URL, or pass --relay <url>.",
+      );
+    }
+    if (!resolved.hostToken) {
+      throw new Error(
+        "Missing relay host token. Configure one via 'prozen relay config', set PROZEN_RELAY_TOKEN, or pass --token <secret>.",
+      );
+    }
+    relayUrl = resolved.relayUrl;
+    relay = {
+      relayUrl: resolved.relayUrl,
+      hostToken: resolved.hostToken,
+      headers: resolved.headers,
+    };
+
+    const sessionSet = new Set<string>();
+    const reg = readPublishedRegistry(options.configDir);
+    for (const rec of Object.values(reg.sessions)) {
+      if (normalizeRelayUrl(rec.relayUrl) === relayUrl) {
+        sessionSet.add(rec.sessionId);
+      }
+    }
+
+    // Also query remote `/admin/sessions` index so sessions published from other machines are wiped too
+    try {
+      const idxRes = await doFetch(`${relayUrl}/admin/sessions`, {
+        method: "GET",
+        headers: buildAdminHeaders(relay),
+      });
+      if (idxRes.ok) {
+        const payload = (await idxRes.json()) as { sessions?: RelaySessionIndexEntry[] };
+        for (const s of payload.sessions ?? []) {
+          if (s && typeof s.sessionId === "string" && s.sessionId) {
+            sessionSet.add(s.sessionId);
+          }
+        }
+      } else if (idxRes.status !== 404) {
+        warnings.push(`Could not list remote sessions (HTTP ${idxRes.status}).`);
+      }
+    } catch (err) {
+      warnings.push(
+        `Could not reach remote session index (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+
+    targetSessions = Array.from(sessionSet).sort();
+  }
+
+  if (!options.yes) {
+    return {
+      dryRun: true,
+      relayUrl,
+      scope,
+      targetSessions,
+      purgedSessions: 0,
+      purgedAssets: 0,
+      removedLocalEntries: 0,
+      warnings,
+    };
+  }
+
+  let purgedSessions = 0;
+  for (const sid of targetSessions) {
+    options.onLog?.(`Purging session "${sid}" history & branches...`);
+    try {
+      const delRes = await doFetch(
+        `${relayUrl}/admin/sessions/${encodeURIComponent(sid)}?purge=1`,
+        {
+          method: "DELETE",
+          headers: buildAdminHeaders(relay),
+        },
+      );
+      if (delRes.ok) {
+        purgedSessions++;
+      } else if (delRes.status !== 404) {
+        warnings.push(`Session "${sid}" purge returned HTTP ${delRes.status}.`);
+      }
+    } catch (err) {
+      warnings.push(
+        `Failed to purge session "${sid}" (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  }
+
+  // Only purge the shared asset bucket when resetting the entire relay (never on single-session purge)
+  let purgedAssets = 0;
+  if (scope === "all") {
+    options.onLog?.(`Purging all stored Pass-1 assets & index entries via ${relayUrl}/admin/assets...`);
+    try {
+      for (let page = 0; page < 20; page++) {
+        const res = await doFetch(`${relayUrl}/admin/assets`, {
+          method: "DELETE",
+          headers: buildAdminHeaders(relay),
+        });
+        if (!res.ok) {
+          warnings.push(
+            `Asset purge returned HTTP ${res.status} (re-deploy Worker if older than DELETE /admin/assets).`,
+          );
+          break;
+        }
+        const json = (await res.json().catch(() => null)) as
+          | { ok?: boolean; deleted?: number; truncated?: boolean }
+          | null;
+        if (!json || typeof json.deleted !== "number") break;
+        purgedAssets += json.deleted;
+        if (!json.truncated) break;
+      }
+    } catch (err) {
+      warnings.push(
+        `Asset purge failed (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  }
+
+  let removedLocalEntries = 0;
+  if (!options.keepLocal) {
+    if (scope === "session") {
+      for (const sid of targetSessions) {
+        if (removePublishedSession(sid, options.configDir)) {
+          removedLocalEntries++;
+        }
+      }
+    } else {
+      removedLocalEntries = removePublishedSessionsByRelayUrl(relayUrl, options.configDir);
+    }
+  }
+
+  return {
+    dryRun: false,
+    relayUrl,
+    scope,
+    targetSessions,
+    purgedSessions,
+    purgedAssets,
+    removedLocalEntries,
+    warnings,
+  };
+}

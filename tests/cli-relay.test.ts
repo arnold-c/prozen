@@ -25,6 +25,7 @@ import {
   publishToRelay,
   pullAllBranchesFromRelay,
   pullFromRelay,
+  resetRelayData,
   restoreRelaySession,
   revokeRelaySession,
   sanitizeVcsBranchName,
@@ -762,5 +763,71 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
       )
       .trim();
     expect(lastCommitMsg).toContain(`Prozen pull: ${gitSetup.pub.sessionId}`);
+  });
+
+  test("resetRelayData wipes sessions, assets, and published.json while keeping relay server & relay.json intact", async () => {
+    const docDir = makeTempDir("prozen-reset-doc-");
+    const cfgDir = makeTempDir("prozen-reset-cfg-");
+    const hostToken = "reset-relay-test-host-secret-token";
+
+    const relay = new BunRelayServer({
+      port: 0,
+      auth: { hostSecret: hostToken, hostEmail: "host@lab.org" },
+      clientAssets: {
+        clientJs: "",
+        clientCss: "",
+        katexCss: "",
+        getKatexFont: () => null,
+      },
+    });
+    activeRelay = relay;
+
+    const { saveRelayConfig, readRelayConfig } = await import("../cli/src/relay-config.ts");
+    saveRelayConfig(
+      { relayUrl: relay.url, hostToken, hostEmail: "host@lab.org", provider: "self-hosted" },
+      cfgDir,
+    );
+
+    const paper1 = join(docDir, "p1.qmd");
+    const html1 = join(docDir, "p1.html");
+    const paper2 = join(docDir, "p2.qmd");
+    const html2 = join(docDir, "p2.html");
+    writeFileSync(paper1, "# Paper 1\n\nBody 1.\n");
+    writeFileSync(html1, "<html><body><p>Body 1.</p></body></html>");
+    writeFileSync(paper2, "# Paper 2\n\nBody 2.\n");
+    writeFileSync(html2, "<html><body><p>Body 2.</p></body></html>");
+
+    const pub1 = await publishToRelay({ docPath: paper1, reuseHtmlPath: html1, configDir: cfgDir });
+    const pub2 = await publishToRelay({ docPath: paper2, reuseHtmlPath: html2, configDir: cfgDir });
+
+    // Dry run deletes nothing
+    const dry = await resetRelayData({ yes: false, configDir: cfgDir });
+    expect(dry.dryRun).toBe(true);
+    expect(dry.targetSessions).toEqual([pub1.sessionId, pub2.sessionId].sort());
+    expect((await listRelaySessions({ configDir: cfgDir })).sessions.length).toBe(2);
+
+    // Single-session purge removes only pub1
+    const single = await resetRelayData({ yes: true, session: pub1.sessionId, configDir: cfgDir });
+    expect(single.dryRun).toBe(false);
+    expect(single.scope).toBe("session");
+    expect(single.purgedSessions).toBe(1);
+    expect(single.purgedAssets).toBe(0);
+    expect((await listRelaySessions({ configDir: cfgDir })).sessions.map((s) => s.sessionId)).toEqual([
+      pub2.sessionId,
+    ]);
+
+    // Full reset purges remaining sessions AND assets, while keeping relay.json intact!
+    const full = await resetRelayData({ yes: true, configDir: cfgDir });
+    expect(full.dryRun).toBe(false);
+    expect(full.scope).toBe("all");
+    expect(full.purgedSessions).toBe(1);
+    expect(full.purgedAssets).toBeGreaterThanOrEqual(2);
+    expect((await listRelaySessions({ configDir: cfgDir })).sessions.length).toBe(0);
+    expect(readRelayConfig(cfgDir)?.relayUrl).toBe(relay.url);
+    expect(readRelayConfig(cfgDir)?.hostToken).toBe(hostToken);
+
+    // Relay is immediately ready for a clean re-publish!
+    const repub = await publishToRelay({ docPath: paper1, reuseHtmlPath: html1, configDir: cfgDir });
+    expect(repub.mode).toBe("created");
   });
 });

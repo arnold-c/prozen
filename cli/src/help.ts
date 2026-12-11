@@ -435,6 +435,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
             { name: "status", description: "Check relay health, configured URL, token, and auth headers" },
             { name: "serve", description: "Self-host a persistent Prozen relay (local disk or S3 + OIDC/Access)" },
             { name: "deploy", description: "Deploy Worker + SQLite Durable Objects + R2 bucket to Cloudflare" },
+            { name: "reset", description: "Purge all session histories & R2 assets while keeping Worker & Zero Trust" },
             { name: "destroy", description: "Purge R2 & tear down a deployed Cloudflare relay + local config" },
             { name: "export", description: "Export standalone Cloudflare or Docker + Caddy deployment bundles" },
           ],
@@ -606,7 +607,38 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
         "prozen relay deploy cloudflare --domain prozen.yourdomain.com --host-email you@yourdomain.com",
         "prozen relay deploy cloudflare --skip-bucket --skip-secret  # upgrade keeping saved settings",
       ],
-      footer: "See 'prozen relay destroy --help' to tear down, or 'prozen relay export --help' to eject files.",
+      footer: "See 'prozen relay reset --help' to wipe data only, 'prozen relay destroy --help' to tear down, or 'prozen relay export --help' to eject files.",
+    },
+
+    "relay reset": {
+      title: "prozen relay reset",
+      summary: "Wipe session histories, branches, comments, and R2/storage assets while keeping Worker, Zero Trust, & config intact",
+      usage: ["prozen relay reset [sessionId|document.qmd] [options]"],
+      notes: [
+        "Runs in safe dry-run mode unless --yes (-y) is passed.",
+        "Alias: 'prozen relay purge'. Pass --session to erase a single document's history without touching other sessions or shared assets.",
+      ],
+      sections: [
+        {
+          title: "Reset Options",
+          kind: "options",
+          items: [
+            { flags: "-y, --yes", description: "Confirm and permanently wipe session histories & stored assets" },
+            { flags: "--session", arg: "<id|file>", description: "Purge only one specific session (keeps shared R2 blobs & other sessions)" },
+            { flags: "--keep-local", description: "Keep local ~/.config/prozen/published.json records intact" },
+          ],
+        },
+        {
+          title: "Relay Connection",
+          kind: "options",
+          items: [...RELAY_CONNECTION_OPTIONS, HELP_FLAG],
+        },
+      ],
+      examples: [
+        "prozen relay reset                            # dry-run preview of full reset",
+        "prozen relay reset --yes                      # wipe all sessions & R2 assets; keep Worker",
+        "prozen relay reset --session paper.qmd --yes  # purge one session's history only",
+      ],
     },
 
     "relay destroy": {
@@ -734,6 +766,7 @@ const PATH_ALIASES: Record<string, string> = {
   list: "ls",
   "relay deploy cloudflare": "relay deploy",
   "relay destroy cloudflare": "relay destroy",
+  "relay purge": "relay reset",
 };
 
 export function resolveHelpKey(commandPath: string[]): string | null {

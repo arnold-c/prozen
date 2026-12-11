@@ -348,6 +348,19 @@ export class RelaySessionStore {
     this.updateAccessPolicy({ revoked: true });
   }
 
+  /**
+   * Permanently wipe all SQLite tables and in-memory CRDT state for this session
+   * (used by `prozen relay reset` to start fresh without deleting the Worker or bucket).
+   */
+  public purge(): void {
+    this.close();
+    this.sql.exec("DELETE FROM branches");
+    this.sql.exec("DELETE FROM revisions");
+    this.sql.exec("DELETE FROM pass1_versions");
+    this.sql.exec("DELETE FROM blobs");
+    this.sql.exec("DELETE FROM session_meta");
+  }
+
   public getDisplayNames(): Record<string, string> {
     const raw = this.getMeta("displayNames");
     if (!raw) return {};

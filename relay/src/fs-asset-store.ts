@@ -1,8 +1,10 @@
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -134,5 +136,44 @@ export class FsAssetStore implements RelayAssetStore {
         // Ignore missing
       }
     }
+  }
+
+  async purgeAll(prefix?: string): Promise<number> {
+    if (!existsSync(this.rootDir)) return 0;
+    let deleted = 0;
+    const walk = (dir: string, relBase: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          walk(full, rel);
+          try {
+            if (readdirSync(full).length === 0) rmSync(full, { recursive: true, force: true });
+          } catch {
+            // Ignore cleanup failure
+          }
+        } else if (entry.isFile()) {
+          if (entry.name.endsWith(".meta.json")) {
+            const baseRel = rel.slice(0, -".meta.json".length);
+            if (!prefix || baseRel.startsWith(prefix)) {
+              try {
+                unlinkSync(full);
+              } catch {
+                // Ignore
+              }
+            }
+          } else if (!prefix || rel.startsWith(prefix)) {
+            try {
+              unlinkSync(full);
+              deleted++;
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+    };
+    walk(this.rootDir, "");
+    return deleted;
   }
 }

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ServerWebSocket } from "bun";
 import {
@@ -219,6 +219,21 @@ export class BunRelayServer {
       return Response.json({ status: "ok", mode: "prozen-relay-bun" });
     }
 
+    // Host-admin asset purge (`DELETE /admin/assets`) used by `prozen relay reset`
+    if (pathname === "/admin/assets") {
+      const admin = verifyHostAdminRequest(req, this.auth);
+      if (!admin.ok) return Response.json({ error: admin.error }, { status: admin.status });
+      if (req.method !== "DELETE") {
+        return Response.json({ error: "Method not allowed" }, { status: 405 });
+      }
+      const prefix = url.searchParams.get("prefix") ?? undefined;
+      if (!this.assets.purgeAll) {
+        return Response.json({ error: "Asset store purge unavailable" }, { status: 501 });
+      }
+      const deleted = await this.assets.purgeAll(prefix);
+      return Response.json({ ok: true, deleted, truncated: false });
+    }
+
     // Content-addressed asset upload/check (`/admin/assets/:sha256`)
     const assetMatch = pathname.match(/^\/admin\/assets\/([a-f0-9]{64})$/i);
     if (assetMatch) {
@@ -270,7 +285,29 @@ export class BunRelayServer {
         if (!admin.ok) return Response.json({ error: admin.error }, { status: admin.status });
         return Response.json({ error: "Session not found" }, { status: 404 });
       }
-      return entry.controller.handleRequest(req, sessionId);
+      const res = await entry.controller.handleRequest(req, sessionId);
+      if (
+        req.method === "DELETE" &&
+        res.ok &&
+        (url.searchParams.get("purge") === "1" || url.searchParams.get("purge") === "true")
+      ) {
+        if (entry.alarmTimer) clearTimeout(entry.alarmTimer);
+        entry.sql.close();
+        this.sessions.delete(sessionId);
+        if (this.sessionsDir) {
+          for (const suffix of [".sqlite", ".sqlite-wal", ".sqlite-shm"]) {
+            const p = join(this.sessionsDir, `${sessionId}${suffix}`);
+            if (existsSync(p)) {
+              try {
+                unlinkSync(p);
+              } catch {
+                // Best-effort file cleanup
+              }
+            }
+          }
+        }
+      }
+      return res;
     }
 
     // WebSocket upgrade on `/s/:id/__prozen/ws`

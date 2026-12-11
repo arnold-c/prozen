@@ -164,8 +164,13 @@ export default {
       // Keep the lightweight private R2 session index updated on host mutations
       if (res.ok && (req.method === "POST" || req.method === "PATCH" || req.method === "DELETE")) {
         try {
-          const payload = (await res.clone().json()) as { summary?: Record<string, unknown> };
-          if (payload?.summary && typeof payload.summary.sessionId === "string") {
+          const payload = (await res.clone().json()) as {
+            purged?: boolean;
+            summary?: Record<string, unknown>;
+          };
+          if (req.method === "DELETE" && payload?.purged) {
+            await env.ASSETS_BUCKET.delete(`_index/sessions/${sessionId}.json`);
+          } else if (payload?.summary && typeof payload.summary.sessionId === "string") {
             await env.ASSETS_BUCKET.put(
               `_index/sessions/${sessionId}.json`,
               JSON.stringify(payload.summary),
