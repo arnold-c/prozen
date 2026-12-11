@@ -642,6 +642,114 @@ describe("Block mapping, active editor slot rendering, Pass-1 annotation, and DO
         expect(
           (bob as unknown as { awareness: awarenessProtocol.Awareness }).awareness.getStates().size,
         ).toBe(2);
+
+        // Now test per-branch isolation, working-copy persistence, and cross-branch presence
+        peers.clear();
+        const altQmd = qmd.replace("Original prose.", "Alt branch prose.");
+        const historySeed = {
+          rootFile: file,
+          initialBranchId: "main",
+          branches: [
+            {
+              id: "main",
+              name: "main",
+              baseRevisionId: "rev_1",
+              headRevisionId: "rev_1",
+              pass1VersionId: "p1",
+              createdBy: "Alice",
+              createdAt: "2026-04-01T00:00:00Z",
+              status: "active" as const,
+            },
+            {
+              id: "alt-intro",
+              name: "alt-intro",
+              baseRevisionId: "rev_1",
+              headRevisionId: "rev_2",
+              pass1VersionId: "p1",
+              createdBy: "Bob",
+              createdAt: "2026-04-01T00:01:00Z",
+              status: "active" as const,
+            },
+          ],
+          revisions: [
+            {
+              id: "rev_1",
+              parentId: null,
+              branchId: "main",
+              kind: "publish" as const,
+              message: "Initial",
+              authors: ["Alice"],
+              createdAt: "2026-04-01T00:00:00Z",
+              files: { [file]: qmd },
+            },
+            {
+              id: "rev_2",
+              parentId: "rev_1",
+              branchId: "alt-intro",
+              kind: "named" as const,
+              message: "Alt intro",
+              authors: ["Bob"],
+              createdAt: "2026-04-01T00:01:00Z",
+              files: { [file]: altQmd },
+            },
+          ],
+        };
+
+        const alice2 = new ProzenClient({ autoConnect: false });
+        alice2.bootLocalSandbox({
+          manifest,
+          files: { [file]: qmd },
+          userName: "Alice",
+          userColor: "#2563eb",
+          broadcastChannel: "test-branches",
+          history: historySeed,
+        });
+        const bob2 = new ProzenClient({ autoConnect: false });
+        bob2.bootLocalSandbox({
+          manifest,
+          files: { [file]: qmd },
+          userName: "Bob",
+          userColor: "#059669",
+          broadcastChannel: "test-branches",
+          history: historySeed,
+        });
+
+        type SandboxInternal = {
+          ydoc: Y.Doc;
+          switchBranch: (id: string) => void;
+          getSandboxActivePeers: () => Array<{ name: string; branchId: string }>;
+        };
+        const a2 = alice2 as unknown as SandboxInternal;
+        const b2 = bob2 as unknown as SandboxInternal;
+
+        // 1. Alice edits main, then switches to alt-intro
+        const mainTextA = a2.ydoc.getMap<Y.Text>("files").get(file)!;
+        mainTextA.insert(mainTextA.length, "\nUnsaved main edit.");
+        expect(b2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Unsaved main edit.");
+
+        a2.switchBranch("alt-intro");
+
+        // Cross-branch presence reports Alice on alt-intro and Bob on main!
+        const bobSeenPeers = b2.getSandboxActivePeers();
+        expect(bobSeenPeers.find((p) => p.name === "Alice")?.branchId).toBe("alt-intro");
+        expect(bobSeenPeers.find((p) => p.name === "Bob")?.branchId).toBe("main");
+
+        // 2. Alice edits alt-intro -> MUST NOT leak into Bob's main branch
+        const altTextA = a2.ydoc.getMap<Y.Text>("files").get(file)!;
+        altTextA.insert(altTextA.length, "\nOnly on alt-intro.");
+        expect(b2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).not.toContain("Only on alt-intro.");
+
+        // 3. Alice switches back to main -> her unsaved main edit is preserved!
+        a2.switchBranch("main");
+        expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Unsaved main edit.");
+        expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).not.toContain("Only on alt-intro.");
+
+        // 4. Alice switches back to alt-intro -> her unsaved alt-intro edit is ALSO preserved,
+        //    and when Bob switches to alt-intro he receives it via branch-scoped sync!
+        a2.switchBranch("alt-intro");
+        expect(a2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Only on alt-intro.");
+        b2.switchBranch("alt-intro");
+        expect(b2.ydoc.getMap<Y.Text>("files").get(file)!.toString()).toContain("Only on alt-intro.");
       } finally {
         (globalThis as Record<string, unknown>).BroadcastChannel = prevBC;
       }

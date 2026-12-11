@@ -4,6 +4,7 @@ import {
   type ProzenAwarenessState,
   type ProzenUserIdentity,
   type RelayBranchInfo,
+  type RelayBranchPeerPresence,
   type RelayRevisionDetail,
   type ServerToClientMessage,
   type SessionCapabilities,
@@ -283,6 +284,9 @@ export class ProzenClient {
   private sandboxStatusLabel: string | null = null;
   private sandboxChannel: BroadcastChannel | null = null;
   private sandboxHistory: SandboxHistoryStore | null = null;
+  private sandboxPeerId = `peer_${Math.random().toString(36).slice(2, 10)}`;
+  private sandboxPeers = new Map<string, RelayBranchPeerPresence>();
+  private sandboxBranchStates = new Map<string, Uint8Array>();
   private syncing = false;
   private rendering = false;
   private renderNotice: string | null = null;
@@ -843,13 +847,25 @@ export class ProzenClient {
 
   private switchBranch(nextBranchId: string, options?: { keepHistoryOpen?: boolean }): void {
     if (this.sandboxHistory) {
-      const files = this.sandboxHistory.setBranch(nextBranchId);
-      if (!files) return;
+      if (nextBranchId === this.branchId) return;
+      const prevBranchId = this.branchId;
+      // Persist unsaved working copy (prose + comments) of the branch we are leaving
+      this.sandboxBranchStates.set(prevBranchId, Y.encodeStateAsUpdate(this.ydoc));
+
+      const headFiles = this.sandboxHistory.setBranch(nextBranchId);
+      if (!headFiles) return;
+
       this.exitRevisionPreview();
+      // Notify peers on the old branch that we left before switching branchId
+      this.awareness.setLocalState(null);
+
       this.branchId = this.sandboxHistory.getBranchId();
       this.branches = this.sandboxHistory.getBranches();
-      this.replaceSandboxFiles(files);
+      this.mountFreshSandboxYDoc(this.branchId, headFiles);
+
       this.historyPanel?.updateBranches(this.branches, this.branchId);
+      this.broadcastSandboxPresence(false);
+      this.historyPanel?.updateActivePeers(this.getSandboxActivePeers());
       void this.historyPanel?.refresh();
       this.syncCapabilitiesUI();
       this.showToast(`Switched to branch "${this.branchId}"`, "info");
@@ -1493,7 +1509,12 @@ export class ProzenClient {
   private sendBinary(frame: Uint8Array): void {
     if (this.sandboxChannel) {
       try {
-        this.sandboxChannel.postMessage(frame);
+        this.sandboxChannel.postMessage({
+          __prozenSandboxCrdt: {
+            branchId: this.branchId,
+            frame,
+          },
+        });
       } catch {
         // Ignore BroadcastChannel closed errors
       }
@@ -2064,34 +2085,90 @@ export class ProzenClient {
     this.commentsPanel.refreshMarkers();
   }
 
-  private getSandboxActivePeers() {
-    const peers: Array<{
-      id: string;
-      branchId: string;
-      name: string;
-      color: string;
-      email?: string;
-      role: SessionRole;
-    }> = [];
-    for (const [clientId, raw] of this.awareness.getStates().entries()) {
-      const st = raw as ProzenAwarenessState | undefined;
-      if (!st?.user?.name) continue;
-      peers.push({
-        id: String(clientId),
-        branchId: this.branchId,
-        name: st.user.name,
-        color: st.user.color || "#2563eb",
-        email: st.user.email,
-        role: "editor",
+  private getSelfSandboxPresence(): RelayBranchPeerPresence {
+    return {
+      id: this.sandboxPeerId,
+      branchId: this.branchId,
+      name: this.userIdentity.name,
+      color: this.userIdentity.color,
+      email: this.userIdentity.email,
+      role: "editor",
+    };
+  }
+
+  private broadcastSandboxPresence(requestReply: boolean): void {
+    const self = this.getSelfSandboxPresence();
+    this.sandboxPeers.set(self.id, self);
+    if (!this.sandboxChannel) return;
+    try {
+      this.sandboxChannel.postMessage({
+        __prozenSandboxPresence: self,
+        requestReply,
       });
+    } catch {
+      // Ignore closed BroadcastChannel
     }
-    return peers;
+  }
+
+  private getSandboxActivePeers(): RelayBranchPeerPresence[] {
+    const self = this.getSelfSandboxPresence();
+    this.sandboxPeers.set(self.id, self);
+    return Array.from(this.sandboxPeers.values());
+  }
+
+  private mountFreshSandboxYDoc(branchId: string, fallbackFiles: Record<string, string>): void {
+    if (this.activeEditor) {
+      this.closeBlockEditor();
+    }
+    this.commentsPanel?.destroy();
+    this.ydoc.destroy();
+
+    this.ydoc = new Y.Doc();
+    this.awareness = new awarenessProtocol.Awareness(this.ydoc);
+    this.observedYTexts = new WeakSet<Y.Text>();
+    this.crdtSynced = false;
+
+    this.setupCrdtListeners();
+    this.mountCollaborationPanels();
+    this.commentsPanel.setCapabilities(this.capabilities);
+
+    const savedState = this.sandboxBranchStates.get(branchId);
+    if (savedState) {
+      Y.applyUpdate(this.ydoc, savedState, REMOTE_WS_ORIGIN);
+    } else {
+      // Seed initial file contents using a deterministic clientID (1) so multiple sandbox
+      // tabs/iframes on the same branch share identical Lamport IDs and never duplicate text.
+      const seedDoc = new Y.Doc();
+      seedDoc.clientID = 1;
+      const seedFiles = getFilesMap(seedDoc);
+      for (const relFile of Object.keys(fallbackFiles).sort()) {
+        const yText = new Y.Text();
+        yText.insert(0, fallbackFiles[relFile] ?? "");
+        seedFiles.set(relFile, yText);
+      }
+      Y.applyUpdate(this.ydoc, Y.encodeStateAsUpdate(seedDoc), REMOTE_WS_ORIGIN);
+      seedDoc.destroy();
+    }
+
+    for (const relFile of getFilesMap(this.ydoc).keys()) {
+      this.staleFiles.add(relFile);
+    }
+
+    this.publishBaseAwareness();
+    this.onInitialCrdtSynced();
+
+    if (this.sandboxChannel) {
+      this.sendBinary(encodeSyncStep1Frame(this.ydoc));
+      this.sendBinary(encodeAwarenessUpdateFrame(this.awareness, [this.awareness.clientID]));
+    }
   }
 
   public bootLocalSandbox(config: LocalSandboxConfig): void {
     this.connected = true;
     this.sandboxStatusLabel = config.statusLabel ?? "Live Sandbox";
     this.scrollBtn.style.display = "none";
+    this.sandboxBranchStates.clear();
+    this.sandboxPeers.clear();
 
     if (config.userName) {
       this.prefs = { ...this.prefs, userName: config.userName };
@@ -2132,61 +2209,92 @@ export class ProzenClient {
       },
     });
 
-    // Seed initial file contents using a deterministic clientID (1) so multiple sandbox
-    // tabs/iframes share identical Lamport IDs for the base document and never duplicate text on sync.
-    const seedDoc = new Y.Doc();
-    seedDoc.clientID = 1;
-    const seedFiles = getFilesMap(seedDoc);
-    for (const relFile of Object.keys(config.files).sort()) {
-      const yText = new Y.Text();
-      yText.insert(0, config.files[relFile] ?? "");
-      seedFiles.set(relFile, yText);
-    }
-    Y.applyUpdate(this.ydoc, Y.encodeStateAsUpdate(seedDoc), REMOTE_WS_ORIGIN);
-    for (const relFile of Object.keys(config.files)) {
-      this.staleFiles.add(relFile);
-    }
-
-    this.onInitialCrdtSynced();
-
     if (config.broadcastChannel && typeof BroadcastChannel !== "undefined") {
       const channel = new BroadcastChannel(config.broadcastChannel);
       this.sandboxChannel = channel;
       channel.addEventListener("message", (ev) => {
-        if (ev.data instanceof Uint8Array) {
-          this.handleBinaryMessage(ev.data);
-        } else if (ev.data instanceof ArrayBuffer) {
-          this.handleBinaryMessage(new Uint8Array(ev.data));
-        } else if (
-          ev.data &&
-          typeof ev.data === "object" &&
-          "__prozenSandboxHistory" in ev.data &&
-          this.sandboxHistory
-        ) {
+        const data = ev.data;
+        if (!data || typeof data !== "object") return;
+
+        if ("__prozenSandboxCrdt" in data) {
+          const msg = (
+            data as { __prozenSandboxCrdt: { branchId: string; frame: Uint8Array | ArrayBuffer } }
+          ).__prozenSandboxCrdt;
+          // Strictly isolate CRDT & awareness frames to matching branch
+          if (msg.branchId !== this.branchId) return;
+          const bytes =
+            msg.frame instanceof Uint8Array ? msg.frame : new Uint8Array(msg.frame);
+          this.handleBinaryMessage(bytes);
+          return;
+        }
+
+        if ("__prozenSandboxPresence" in data) {
+          const payload = data as {
+            __prozenSandboxPresence: RelayBranchPeerPresence;
+            requestReply?: boolean;
+          };
+          const peer = payload.__prozenSandboxPresence;
+          if (peer?.id) {
+            this.sandboxPeers.set(peer.id, peer);
+            this.historyPanel?.updateActivePeers(this.getSandboxActivePeers());
+            if (payload.requestReply) {
+              this.broadcastSandboxPresence(false);
+            }
+          }
+          return;
+        }
+
+        if ("__prozenSandboxPresenceLeave" in data) {
+          const leavingId = (data as { __prozenSandboxPresenceLeave: string })
+            .__prozenSandboxPresenceLeave;
+          if (leavingId && this.sandboxPeers.delete(leavingId)) {
+            this.historyPanel?.updateActivePeers(this.getSandboxActivePeers());
+          }
+          return;
+        }
+
+        if ("__prozenSandboxHistory" in data && this.sandboxHistory) {
           this.sandboxHistory.mergeRemoteWireState(
-            (ev.data as { __prozenSandboxHistory: SandboxHistoryWireState }).__prozenSandboxHistory,
+            (data as { __prozenSandboxHistory: SandboxHistoryWireState }).__prozenSandboxHistory,
           );
           this.branches = this.sandboxHistory.getBranches();
           this.historyPanel?.updateBranches(this.branches, this.branchId);
           if (this.historyPanel?.isOpen()) {
             void this.historyPanel.refresh();
           }
+          return;
+        }
+
+        if ("__prozenSandboxReset" in data) {
+          this.resetLocalSandbox(
+            (data as { __prozenSandboxReset: Record<string, string> }).__prozenSandboxReset,
+            false,
+          );
         }
       });
-      this.sendBinary(encodeSyncStep1Frame(this.ydoc));
-      this.sendBinary(encodeAwarenessUpdateFrame(this.awareness, [this.awareness.clientID]));
+
       window.addEventListener("beforeunload", () => {
         this.awareness.setLocalState(null);
+        try {
+          channel.postMessage({ __prozenSandboxPresenceLeave: this.sandboxPeerId });
+        } catch {
+          // Ignore
+        }
         channel.close();
       });
     }
+
+    this.mountFreshSandboxYDoc(this.branchId, config.files);
+    this.broadcastSandboxPresence(true);
+    this.historyPanel?.updateActivePeers(this.getSandboxActivePeers());
   }
 
-  public resetLocalSandbox(files: Record<string, string>): void {
+  public resetLocalSandbox(files: Record<string, string>, broadcast = true): void {
     if (this.activeEditor) {
       this.closeBlockEditor();
     }
     this.exitRevisionPreview();
+    this.sandboxBranchStates.clear();
     if (this.sandboxHistory) {
       this.sandboxHistory.reset();
       this.branchId = this.sandboxHistory.getBranchId();
@@ -2197,24 +2305,16 @@ export class ProzenClient {
       }
       this.syncCapabilitiesUI();
     }
-    const filesMap = getFilesMap(this.ydoc);
-    const commentsArray = getCommentsArray(this.ydoc);
-    this.ydoc.transact(() => {
-      for (const [relFile, content] of Object.entries(files)) {
-        let yText = filesMap.get(relFile);
-        if (!yText) {
-          yText = new Y.Text();
-          filesMap.set(relFile, yText);
-        }
-        if (yText.length > 0) {
-          yText.delete(0, yText.length);
-        }
-        yText.insert(0, content);
+    this.mountFreshSandboxYDoc(this.branchId, files);
+    this.broadcastSandboxPresence(false);
+    this.historyPanel?.updateActivePeers(this.getSandboxActivePeers());
+    if (broadcast && this.sandboxChannel) {
+      try {
+        this.sandboxChannel.postMessage({ __prozenSandboxReset: files });
+      } catch {
+        // Ignore closed BroadcastChannel
       }
-      if (commentsArray.length > 0) {
-        commentsArray.delete(0, commentsArray.length);
-      }
-    }, LOCAL_EDIT_ORIGIN);
+    }
     this.commentsPanel.refreshMarkers();
     this.updateCommentsBadge();
   }
