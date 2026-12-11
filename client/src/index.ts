@@ -25,7 +25,7 @@ import {
 } from "@prozen/shared";
 import { ProzenCommentsPanel } from "./comments-ui.ts";
 import { LOCAL_EDIT_ORIGIN, ProzenBlockEditor } from "./editor.ts";
-import { ProzenHistoryPanel } from "./history-ui.ts";
+import { HISTORY_KEEP_OPEN_KEY, ProzenHistoryPanel } from "./history-ui.ts";
 import { hydrateDocument, morphRegion, type HydratedState } from "./morph.ts";
 import { annotatePass1Region } from "./pass1-annotate.ts";
 import { type ActiveEditRange, createQuartoRenderer, renderQuartoChunk } from "./renderer.ts";
@@ -610,9 +610,22 @@ export class ProzenClient {
       capabilities: this.capabilities,
       onPreviewSnapshot: (detail) => this.enterRevisionPreview(detail),
       onExitPreview: () => this.exitRevisionPreview(),
-      onSwitchBranch: (nextBranchId) => this.switchBranch(nextBranchId),
+      onSwitchBranch: (nextBranchId, opts) => this.switchBranch(nextBranchId, opts),
       onToast: (msg, tone) => this.showToast(msg, tone),
     });
+    this.restoreHistoryOpenAfterSwitch();
+  }
+
+  private restoreHistoryOpenAfterSwitch(): void {
+    try {
+      if (sessionStorage.getItem(HISTORY_KEEP_OPEN_KEY) === "1") {
+        sessionStorage.removeItem(HISTORY_KEEP_OPEN_KEY);
+        this.historyPanel?.open();
+        this.historyBtn?.classList.add("active");
+      }
+    } catch {
+      // Ignore storage errors
+    }
   }
 
   private enterRevisionPreview(detail: RelayRevisionDetail): void {
@@ -637,7 +650,14 @@ export class ProzenClient {
     this.updatePillUI();
   }
 
-  private switchBranch(nextBranchId: string): void {
+  private switchBranch(nextBranchId: string, options?: { keepHistoryOpen?: boolean }): void {
+    try {
+      if (options?.keepHistoryOpen || this.historyPanel?.isOpen()) {
+        sessionStorage.setItem(HISTORY_KEEP_OPEN_KEY, "1");
+      }
+    } catch {
+      // Ignore storage errors
+    }
     const url = new URL(window.location.href);
     url.searchParams.set("branch", nextBranchId);
     window.location.href = url.toString();
@@ -861,7 +881,7 @@ export class ProzenClient {
       // Ignore clicks inside Prozen chrome, drawers, active editor, or frozen code cells
       if (
         target.closest(
-          `.prozen-pill, .prozen-config-popover, .prozen-popover, .prozen-drawer, .prozen-preview-banner, .prozen-selection-comment-btn, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
+          `.prozen-pill, .prozen-config-popover, .prozen-popover, .prozen-drawer, .prozen-preview-banner, .prozen-graph-tooltip, .prozen-selection-comment-btn, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
         )
       ) {
         return;

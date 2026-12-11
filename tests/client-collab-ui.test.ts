@@ -10,7 +10,12 @@ import {
   listAnchoredComments,
 } from "@prozen/shared";
 import { ProzenCommentsPanel, lineRangeToOffsets, offsetToLine } from "../client/src/comments-ui.ts";
-import { ProzenHistoryPanel } from "../client/src/history-ui.ts";
+import {
+  HISTORY_KEEP_OPEN_KEY,
+  ProzenHistoryPanel,
+  buildActiveBranchTimeline,
+  computeGitGraphLayout,
+} from "../client/src/history-ui.ts";
 
 // Prevent client/src/index.ts from auto-booting when imported under tests
 (globalThis as { __PROZEN_NO_AUTOBOOT__?: boolean }).__PROZEN_NO_AUTOBOOT__ = true;
@@ -40,7 +45,7 @@ afterEach(() => {
 });
 
 describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Gating UI", () => {
-  test("ProzenHistoryPanel renders revision tree, unified diff, preview banner, checkpoint, rollback, and branching", async () => {
+  test("ProzenHistoryPanel renders active-branch lineage, nested branch forks, inline details, GitKraken-style graph, hover popup, and double-click switch", async () => {
     installDom("<!doctype html><html><head></head><body><main><p>Doc</p></main></body></html>");
 
     const historyPayload: RelayHistoryPayload = {
@@ -61,7 +66,7 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
           id: "alt-draft",
           name: "Alt Draft",
           baseRevisionId: "rev_0",
-          headRevisionId: "rev_2",
+          headRevisionId: "rev_3",
           pass1VersionId: "p1_1",
           createdBy: "bob@uni.edu",
           createdAt: "2026-12-11T00:05:00Z",
@@ -105,8 +110,35 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
           restoredFrom: null,
           createdAt: "2026-12-11T00:05:00Z",
         },
+        {
+          id: "rev_3",
+          parentId: "rev_2",
+          branchId: "alt-draft",
+          pass1VersionId: "p1_1",
+          kind: "named",
+          authors: ["bob@uni.edu"],
+          message: "Alternative framing",
+          stats: { filesChanged: 1, linesAdded: 3, linesRemoved: 1 },
+          restoredFrom: null,
+          createdAt: "2026-12-11T00:07:00Z",
+        },
       ],
     };
+
+    // Pure helper checks: active branch lineage only includes rev_1 & rev_0 with alt-draft nested at rev_0
+    const tl = buildActiveBranchTimeline(historyPayload, "main");
+    expect(tl.rows.map((r) => r.rev.id)).toEqual(["rev_1", "rev_0"]);
+    expect(tl.rows[0]!.isCurrentHead).toBe(true);
+    expect(tl.rows[1]!.nestedBranches.length).toBe(1);
+    expect(tl.rows[1]!.nestedBranches[0]!.branch.id).toBe("alt-draft");
+    expect(tl.rows[1]!.nestedBranches[0]!.commitCount).toBe(2);
+
+    // Pure helper checks: Git graph places all 4 revisions topologically with smooth fork curve into rev_0
+    const graph = computeGitGraphLayout(historyPayload, "main");
+    expect(graph.laneCount).toBe(2);
+    expect(graph.rows.map((r) => r.rev.id)).toEqual(["rev_3", "rev_2", "rev_1", "rev_0"]);
+    const rev0Graph = graph.rows.find((r) => r.rev.id === "rev_0")!;
+    expect(rev0Graph.segments.some((s) => s.kind === "curve-in" && s.fromLane === 1 && s.toLane === 0)).toBe(true);
 
     const detailPayload: RelayRevisionDetail = {
       revision: historyPayload.revisions[1]!,
@@ -134,6 +166,13 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
       if (url.includes("/__prozen/revisions/rev_1")) {
         return Response.json(detailPayload);
       }
+      if (url.includes("/__prozen/revisions/rev_3")) {
+        return Response.json({
+          revision: historyPayload.revisions[3]!,
+          files: { "paper.qmd": "# Title\n\nAlternative framing.\n" },
+          diffs: [],
+        });
+      }
       if (url.endsWith("/__prozen/checkpoints")) {
         return Response.json({ ok: true, revision: historyPayload.revisions[1], branches: historyPayload.branches });
       }
@@ -148,10 +187,10 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
               id: "reviewer-pass",
               name: "Reviewer Pass",
               baseRevisionId: "rev_1",
-              headRevisionId: "rev_3",
+              headRevisionId: "rev_4",
               pass1VersionId: "p1_1",
               createdBy: "alice@uni.edu",
-              createdAt: "2026-12-11T00:06:00Z",
+              createdAt: "2026-12-11T00:08:00Z",
               status: "active",
             },
           },
@@ -163,7 +202,7 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
 
     let previewed: RelayRevisionDetail | null = null;
     let exitedPreview = false;
-    let switchedBranch: string | null = null;
+    const switches: Array<{ id: string; keepOpen?: boolean }> = [];
 
     const panel = new ProzenHistoryPanel({
       basePath: "/s/paper-demo",
@@ -184,35 +223,78 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
       onExitPreview: () => {
         exitedPreview = true;
       },
-      onSwitchBranch: (id) => {
-        switchedBranch = id;
+      onSwitchBranch: (id, opts) => {
+        switches.push({ id, keepOpen: opts?.keepHistoryOpen });
       },
     });
 
     panel.open();
     await panel.refresh();
 
-    // Renders all 3 revisions + branch selector options
+    // 1. Default Branch view shows ONLY active branch's 2 revisions (rev_1, rev_0), NOT alt-draft commits!
     const items = panel.drawerEl.querySelectorAll(".prozen-rev-item");
-    expect(items.length).toBe(3);
+    expect(items.length).toBe(2);
     expect(panel.drawerEl.querySelectorAll(".prozen-branch-select option").length).toBe(2);
-    expect(panel.drawerEl.textContent).toContain("Polished abstract");
-    expect(panel.drawerEl.textContent).toContain("alice@uni.edu");
 
-    // Select rev_1 -> renders unified diff with + and - lines
+    // Highlighted current revision band & current row badge
+    const currentBand = panel.drawerEl.querySelector<HTMLElement>(".prozen-current-rev-band")!;
+    expect(currentBand.style.display).not.toBe("none");
+    expect(currentBand.textContent).toContain("rev_1");
+    expect(items[0]!.classList.contains("is-current")).toBe(true);
+    expect(items[0]!.textContent).toContain("CURRENT");
+
+    // Nested depth-1 fork tag appears inside originating node rev_0
+    const rev0Wrapper = panel.drawerEl.querySelector<HTMLElement>('.prozen-rev-wrapper[data-rev-id="rev_0"]')!;
+    const nestedTag = rev0Wrapper.querySelector<HTMLButtonElement>('.prozen-nested-branch-tag[data-branch-id="alt-draft"]')!;
+    expect(nestedTag).not.toBeNull();
+    expect(nestedTag.textContent).toContain("Alt Draft (2)");
+
+    // Single-clicking nested tag does NOT switch branch; double-clicking DOES switch & keeps History open!
+    nestedTag.click();
+    expect(switches.length).toBe(0);
+    nestedTag.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    expect(switches[0]).toEqual({ id: "alt-draft", keepOpen: true });
+    expect(sessionStorage.getItem(HISTORY_KEEP_OPEN_KEY)).toBe("1");
+
+    // 2. Clicking rev_1 expands Change Details INLINE immediately underneath rev_1 (inside rev_1's wrapper, above rev_0!)
     await panel.selectRevision("rev_1");
-    expect(panel.drawerEl.querySelectorAll(".prozen-diff-line.add").length).toBe(1);
-    expect(panel.drawerEl.querySelectorAll(".prozen-diff-line.del").length).toBe(1);
+    const rev1Wrapper = panel.drawerEl.querySelector<HTMLElement>('.prozen-rev-wrapper[data-rev-id="rev_1"]')!;
+    const inlineDetail = rev1Wrapper.querySelector<HTMLElement>('.prozen-inline-detail[data-detail-for="rev_1"]')!;
+    expect(inlineDetail).not.toBeNull();
+    expect(inlineDetail.previousElementSibling?.getAttribute("data-rev-id")).toBe("rev_1");
+    expect(inlineDetail.querySelectorAll(".prozen-diff-line.add").length).toBe(1);
+    expect(inlineDetail.querySelectorAll(".prozen-diff-line.del").length).toBe(1);
 
-    // Enter & exit time-travel preview
-    panel.drawerEl.querySelector<HTMLButtonElement>(".prozen-detail-preview-btn")!.click();
+    // Enter & exit time-travel preview from inline details
+    inlineDetail.querySelector<HTMLButtonElement>(".prozen-detail-preview-btn")!.click();
     expect(previewed).not.toBeNull();
     expect(panel.previewBannerEl.style.display).not.toBe("none");
     panel.previewBannerEl.querySelector<HTMLButtonElement>(".prozen-preview-exit-btn")!.click();
     expect(exitedPreview).toBe(true);
     expect(panel.previewBannerEl.style.display).toBe("none");
 
-    // Save checkpoint, rollback, and create branch
+    // 3. Toggle to GitKraken-style Graph view -> renders all 4 revisions with SVG nodes & fork curves
+    panel.setViewMode("graph");
+    const graphRows = panel.drawerEl.querySelectorAll(".prozen-graph-row");
+    expect(graphRows.length).toBe(4);
+    expect(panel.drawerEl.querySelectorAll(".prozen-graph-svg circle.prozen-graph-node-dot").length).toBe(4);
+    expect(panel.drawerEl.querySelectorAll(".prozen-graph-svg path").length).toBeGreaterThanOrEqual(1);
+
+    // Hovering a graph node shows tooltip with edit time & authors; mouseleave hides it
+    const rev3Row = panel.drawerEl.querySelector<HTMLElement>('.prozen-graph-row[data-rev-id="rev_3"]')!;
+    rev3Row.dispatchEvent(new window.MouseEvent("mouseenter", { bubbles: false }));
+    expect(panel.tooltipEl.style.display).not.toBe("none");
+    expect(panel.tooltipEl.textContent).toContain("bob@uni.edu");
+    expect(panel.tooltipEl.textContent).toContain("Edited:");
+    rev3Row.dispatchEvent(new window.MouseEvent("mouseleave", { bubbles: false }));
+    expect(panel.tooltipEl.style.display).toBe("none");
+
+    // Clicking a graph node opens inline details right underneath that node!
+    await panel.selectRevision("rev_3");
+    const rev3Wrapper = panel.drawerEl.querySelector<HTMLElement>('.prozen-graph-wrapper[data-rev-id="rev_3"]')!;
+    expect(rev3Wrapper.querySelector('.prozen-inline-detail[data-detail-for="rev_3"]')).not.toBeNull();
+
+    // 4. Save checkpoint, rollback, and create branch
     await panel.saveCheckpoint("Before figures");
     await panel.rollbackTo("rev_0");
     await panel.createBranchFrom("rev_1", "Reviewer Pass");
@@ -220,9 +302,10 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(calls.some((c) => c.url === "/s/paper-demo/__prozen/checkpoints" && c.method === "POST")).toBe(true);
     expect(calls.some((c) => c.url === "/s/paper-demo/__prozen/rollback" && c.method === "POST")).toBe(true);
     expect(calls.some((c) => c.url === "/s/paper-demo/__prozen/branches" && c.method === "POST")).toBe(true);
-    expect(switchedBranch === "reviewer-pass").toBe(true);
+    expect(switches[switches.length - 1]?.id).toBe("reviewer-pass");
 
     // Downgrade to viewer capabilities -> checkpoint form, restore, and branch UI hidden
+    await panel.selectRevision("rev_1");
     panel.updateCapabilities({
       canComment: false,
       canEdit: false,
@@ -325,7 +408,11 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     const meta = readRelayMetaFromDocument(document);
     expect(meta).toEqual({ mode: "relay", basePath: "/s/paper-demo", branchId: "alt-draft" });
 
+    // Simulate landing on the switched branch after double-clicking a branch tag -> History drawer stays open!
+    sessionStorage.setItem(HISTORY_KEEP_OPEN_KEY, "1");
     const client = new ProzenClient({ autoConnect: false });
+    expect(document.querySelector(".prozen-history-drawer")?.classList.contains("open")).toBe(true);
+    expect(sessionStorage.getItem(HISTORY_KEEP_OPEN_KEY)).toBeNull();
 
     const manifest: PreviewManifest = {
       version: MANIFEST_VERSION,

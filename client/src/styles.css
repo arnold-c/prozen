@@ -798,6 +798,100 @@
   font-size: 12px;
 }
 
+.prozen-history-drawer {
+  width: 430px;
+}
+
+.prozen-history-view-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.07);
+  margin-right: 4px;
+}
+
+.prozen-view-tab {
+  appearance: none;
+  border: none;
+  border-radius: 5px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  background: transparent;
+  color: #52525b;
+  cursor: pointer;
+}
+
+.prozen-view-tab.active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+/* Clearly highlighted band showing the revision ID currently active */
+.prozen-current-rev-band {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.16), rgba(37, 99, 235, 0.1));
+  border-bottom: 1.5px solid rgba(16, 185, 129, 0.4);
+  font-size: 11.5px;
+  color: #065f46;
+  flex-shrink: 0;
+}
+
+.prozen-current-rev-band.is-previewing {
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.2), rgba(217, 119, 6, 0.1));
+  border-bottom-color: rgba(217, 119, 6, 0.5);
+  color: #92400e;
+}
+
+.prozen-current-band-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
+  flex-shrink: 0;
+}
+
+.prozen-current-rev-band.is-previewing .prozen-current-band-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25);
+}
+
+.prozen-current-band-label {
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.prozen-current-band-rev {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.72);
+  color: #0f172a;
+}
+
+.prozen-current-band-branch {
+  margin-left: auto;
+  font-weight: 600;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: #10b981;
+  color: #ffffff;
+}
+
+.prozen-current-rev-band.is-previewing .prozen-current-band-branch {
+  background: #d97706;
+}
+
 .prozen-history-body {
   flex: 1;
   overflow-y: auto;
@@ -810,24 +904,90 @@
   flex-direction: column;
 }
 
+.prozen-rev-wrapper {
+  display: flex;
+  flex-direction: column;
+}
+
 .prozen-rev-item {
-  appearance: none;
+  box-sizing: border-box;
   text-align: left;
   width: 100%;
-  border: none;
+  border-left: 3px solid transparent;
   border-bottom: 1px solid rgba(0, 0, 0, 0.06);
   background: transparent;
   color: inherit;
-  padding: 8px 12px;
+  padding: 9px 12px;
   cursor: pointer;
+  transition: background-color 110ms ease;
 }
 
 .prozen-rev-item:hover {
-  background: rgba(37, 99, 235, 0.05);
+  background: rgba(37, 99, 235, 0.045);
+}
+
+.prozen-rev-item.is-current {
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.14), rgba(16, 185, 129, 0.04));
+  border-left: 4px solid #10b981;
 }
 
 .prozen-rev-item.selected {
-  background: rgba(37, 99, 235, 0.11);
+  background: rgba(245, 158, 11, 0.09);
+  border-left: 4px solid #d97706;
+}
+
+.prozen-rev-chevron {
+  font-size: 10px;
+  color: #71717a;
+  width: 10px;
+  display: inline-block;
+}
+
+.prozen-current-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  background: #10b981;
+  color: #ffffff;
+}
+
+/* Depth-1 nested alternative branch pills inside their originating node */
+.prozen-nested-forks {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dashed rgba(0, 0, 0, 0.09);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.prozen-nested-branch-tag {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--prozen-branch-color, #8b5cf6);
+  background: color-mix(in srgb, var(--prozen-branch-color, #8b5cf6) 12%, transparent);
+  color: var(--prozen-branch-color, #6d28d9);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 90ms ease, background-color 110ms ease;
+}
+
+.prozen-nested-branch-tag:hover {
+  background: color-mix(in srgb, var(--prozen-branch-color, #8b5cf6) 22%, transparent);
+  transform: translateY(-0.5px);
+}
+
+.prozen-fork-glyph {
+  font-size: 11px;
+  line-height: 1;
 }
 
 .prozen-rev-top {
@@ -907,25 +1067,214 @@
   color: #71717a;
 }
 
-.prozen-history-detail {
-  padding: 12px 14px;
-  border-top: 2px solid rgba(37, 99, 235, 0.25);
-  background: #fafafa;
+/* Distinctly colored inline Change Details panel immediately below the clicked revision */
+.prozen-inline-detail {
+  padding: 10px 12px 12px 14px;
+  background: #fffbeb;
+  border-left: 4px solid #d97706;
+  border-top: 1px solid rgba(217, 119, 6, 0.25);
+  border-bottom: 2px solid rgba(217, 119, 6, 0.35);
+  box-shadow: inset 0 2px 6px rgba(180, 83, 9, 0.07);
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.prozen-detail-header {
+.prozen-inline-detail-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #92400e;
+}
+
+.prozen-inline-detail-banner code {
+  text-transform: none;
+  letter-spacing: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(217, 119, 6, 0.14);
+  color: #78350f;
+}
+
+.prozen-inline-detail-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #78350f;
 }
 
 .prozen-detail-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* GitKraken-style Visual Branch Graph */
+.prozen-graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  background: rgba(0, 0, 0, 0.02);
+}
+
+.prozen-graph-branch-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--prozen-branch-color, #2563eb);
+  background: color-mix(in srgb, var(--prozen-branch-color, #2563eb) 14%, transparent);
+  color: var(--prozen-branch-color, #1d4ed8);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  user-select: none;
+}
+
+.prozen-graph-branch-pill.active {
+  background: var(--prozen-branch-color, #2563eb);
+  color: #ffffff;
+}
+
+.prozen-graph-branch-pill.inline {
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.prozen-graph-container {
+  display: flex;
+  flex-direction: column;
+}
+
+.prozen-graph-row {
+  display: flex;
+  align-items: center;
+  min-height: 42px;
+  padding-right: 10px;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  transition: background-color 100ms ease;
+}
+
+.prozen-graph-row:hover {
+  background: rgba(37, 99, 235, 0.06);
+}
+
+.prozen-graph-row.is-current {
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.15), rgba(16, 185, 129, 0.04));
+  border-left: 4px solid #10b981;
+}
+
+.prozen-graph-row.selected {
+  background: rgba(245, 158, 11, 0.1);
+  border-left: 4px solid #d97706;
+}
+
+.prozen-graph-rail {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  height: 42px;
+}
+
+.prozen-graph-svg {
+  display: block;
+}
+
+.prozen-graph-info {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0 4px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.prozen-graph-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.prozen-graph-bottom {
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prozen-graph-msg.muted {
+  color: #71717a;
+  font-style: italic;
+}
+
+/* Hover popup for Git Graph nodes (edited timestamp + authors) */
+.prozen-graph-tooltip {
+  position: fixed;
+  z-index: 100002;
+  width: 268px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.96);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11.5px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+
+.prozen-tooltip-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.prozen-tooltip-title code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: #93c5fd;
+}
+
+.prozen-tooltip-stats {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #cbd5e1;
+}
+
+.prozen-tooltip-msg {
+  font-weight: 600;
+  margin-bottom: 4px;
+  color: #ffffff;
+}
+
+.prozen-tooltip-row {
+  color: #e2e8f0;
+  font-size: 11px;
+}
+
+.prozen-tooltip-hint {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  color: #94a3b8;
+  font-size: 10.5px;
 }
 
 .prozen-diff-file {
@@ -1190,7 +1539,48 @@
     color: #f4f4f5;
     border-color: rgba(255, 255, 255, 0.16);
   }
-  .prozen-history-detail,
+  .prozen-history-view-seg {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .prozen-view-tab {
+    color: #a1a1aa;
+  }
+  .prozen-view-tab.active {
+    background: #2563eb;
+    color: #ffffff;
+  }
+  .prozen-current-rev-band {
+    background: linear-gradient(90deg, rgba(16, 185, 129, 0.22), rgba(37, 99, 235, 0.12));
+    color: #a7f3d0;
+  }
+  .prozen-current-band-rev {
+    background: rgba(0, 0, 0, 0.35);
+    color: #ecfdf5;
+  }
+  .prozen-inline-detail {
+    background: #172033;
+    border-left-color: #f59e0b;
+    border-top-color: rgba(245, 158, 11, 0.3);
+    border-bottom-color: rgba(245, 158, 11, 0.45);
+    color: #e2e8f0;
+  }
+  .prozen-inline-detail-banner {
+    color: #fcd34d;
+  }
+  .prozen-inline-detail-banner code {
+    background: rgba(245, 158, 11, 0.2);
+    color: #fef3c7;
+  }
+  .prozen-inline-detail-meta {
+    color: #cbd5e1;
+  }
+  .prozen-nested-forks {
+    border-top-color: rgba(255, 255, 255, 0.12);
+  }
+  .prozen-graph-legend {
+    background: rgba(255, 255, 255, 0.03);
+    border-bottom-color: rgba(255, 255, 255, 0.1);
+  }
   .prozen-comment-composer,
   .prozen-comment-card {
     background: #202024;
