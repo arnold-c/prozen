@@ -1,0 +1,1146 @@
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, extname, join, posix, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import {
+  type FileDiffStats,
+  type ProzenCommentAnchor,
+  type RelayHistoryPayload,
+  type RelayRevisionSummary,
+  computeFileDiffStats,
+  computeUnifiedDiff,
+  isSafeWatchedFilePath,
+  normalizeLineEndings,
+  shortHash,
+  threeWayMergeText,
+  validateProseOnlyFiles,
+} from "@prozen/shared";
+import { LUA_FILTER_SOURCE } from "./assets.ts";
+import { canonicalPath } from "./lockfile.ts";
+import { extractManifest } from "./manifest.ts";
+import {
+  type CacheLocation,
+  cleanupPathsList,
+  runFullQuartoRender,
+  runQuartoPass1,
+  toPosixRel,
+} from "./quarto.ts";
+
+/**
+ * Host-side CLI client for Prozen's air-gapped remote collaboration relay:
+ *   - `prozen publish` (initial + `--update` Pass-1 refresh preserving collaborator prose)
+ *   - `prozen pull` (defense-in-depth local prose-only guard + 3-way merge + optional `--jj`)
+ *   - `prozen log` (ASCII revision DAG & branch tree)
+ *   - `prozen revoke` (immediately invalidate a shared session on the relay)
+ */
+
+export interface RelayConnectionConfig {
+  relayUrl: string;
+  hostToken: string;
+  cfAccessClientId?: string;
+  cfAccessClientSecret?: string;
+}
+
+export interface PublishedSessionRecord {
+  sessionId: string;
+  relayUrl: string;
+  rootFile: string;
+  docDir: string;
+  serveRoot?: string;
+  createdAt: string;
+  updatedAt: string;
+  editToken?: string;
+  commentToken?: string;
+  viewToken?: string;
+}
+
+export interface PublishedRegistry {
+  version: 1;
+  sessions: Record<string, PublishedSessionRecord>;
+}
+
+export interface CollectedAsset {
+  key: string;
+  absPath: string;
+  sha256: string;
+  contentType: string;
+  size: number;
+}
+
+export interface CollectAssetsResult {
+  html: string;
+  assets: Record<string, CollectedAsset>;
+}
+
+export interface RelayAccessInput {
+  hostEmail?: string;
+  editors?: string[];
+  commenters?: string[];
+  viewers?: string[];
+  editToken?: string;
+  commentToken?: string;
+  viewToken?: string;
+  requireToken?: boolean;
+  expiresAt?: string | null;
+}
+
+export interface PublishToRelayOptions {
+  docPath: string;
+  relay: RelayConnectionConfig;
+  sessionId?: string;
+  update?: boolean;
+  title?: string;
+  message?: string;
+  branchId?: string;
+  updateAllBranches?: boolean;
+  access?: RelayAccessInput;
+  generateTokens?: boolean;
+  reuseHtmlPath?: string;
+  forceRender?: boolean;
+  fullRender?: boolean;
+  renderCmd?: string;
+  useCache?: boolean;
+  cacheLoc?: CacheLocation;
+  quartoBin?: string;
+  extraQuartoArgs?: string[];
+  onLog?: (line: string) => void;
+  configDir?: string;
+}
+
+export interface PublishToRelayResult {
+  sessionId: string;
+  mode: "created" | "updated";
+  relayUrl: string;
+  shareUrl: string;
+  editUrl?: string;
+  commentUrl?: string;
+  viewUrl?: string;
+  pass1VersionId: string;
+  revision: RelayRevisionSummary;
+  updatedBranches?: string[];
+  uploadedAssets: number;
+  skippedAssets: number;
+  totalAssets: number;
+  watchedFiles: string[];
+}
+
+export interface PullExportResponse {
+  sessionId: string;
+  rootFile: string;
+  branchId: string;
+  revisionId: string;
+  pass1VersionId: string;
+  knitrInlineR?: boolean;
+  baseFiles: Record<string, string>;
+  currentFiles: Record<string, string>;
+  authors: string[];
+  revisions: RelayRevisionSummary[];
+  comments: ProzenCommentAnchor[];
+}
+
+export interface PulledFileSummary {
+  file: string;
+  absPath: string;
+  changed: boolean;
+  hasConflicts: boolean;
+  conflictCount: number;
+  stats: FileDiffStats;
+  diff: string;
+}
+
+export interface PullFromRelayOptions {
+  target: string;
+  relay?: Partial<RelayConnectionConfig>;
+  branchId?: string;
+  revId?: string;
+  dryRun?: boolean;
+  allowUnsafe?: boolean;
+  createJjChange?: boolean;
+  configDir?: string;
+  onLog?: (line: string) => void;
+}
+
+export interface PullFromRelayResult {
+  sessionId: string;
+  branchId: string;
+  revisionId: string;
+  rootFile: string;
+  docDir: string;
+  authors: string[];
+  revisions: RelayRevisionSummary[];
+  comments: ProzenCommentAnchor[];
+  files: PulledFileSummary[];
+  changedFiles: string[];
+  conflictedFiles: string[];
+  wroteFiles: boolean;
+  jjChangeCreated: boolean;
+}
+
+export interface FetchLogOptions {
+  target: string;
+  relay?: Partial<RelayConnectionConfig>;
+  configDir?: string;
+}
+
+export interface RevokeSessionOptions {
+  target: string;
+  relay?: Partial<RelayConnectionConfig>;
+  configDir?: string;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".csv": "text/csv; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+};
+
+export function guessAssetContentType(filePath: string): string {
+  return MIME_BY_EXT[extname(filePath).toLowerCase()] ?? "application/octet-stream";
+}
+
+async function sha256BytesHex(bytes: Uint8Array): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new Uint8Array(bytes));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function generateRandomHex(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function makeSessionSlug(docPath: string): string {
+  const base = basename(docPath, extname(docPath))
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  return `${base || "doc"}-${generateRandomHex(4)}`;
+}
+
+/**
+ * Parse a human TTL like `"7d"`, `"24h"`, `"30m"`, or an ISO date into an ISO timestamp.
+ */
+export function parseExpiresSpec(spec: string, nowMs = Date.now()): string {
+  const trimmed = spec.trim();
+  const rel = trimmed.match(/^(\d+)\s*([smhdw])$/i);
+  if (rel) {
+    const amount = Number(rel[1]);
+    const unit = rel[2]!.toLowerCase();
+    const mult =
+      unit === "s"
+        ? 1000
+        : unit === "m"
+          ? 60_000
+          : unit === "h"
+            ? 3_600_000
+            : unit === "d"
+              ? 86_400_000
+              : 7 * 86_400_000;
+    return new Date(nowMs + amount * mult).toISOString();
+  }
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid --expires value: "${spec}" (expected e.g. 7d, 24h, or ISO timestamp)`);
+  }
+  return new Date(parsed).toISOString();
+}
+
+// --- Published Session Registry (`~/.config/prozen/published.json`) ---
+
+export function getPublishedRegistryPath(configDir?: string): string {
+  const base =
+    configDir ||
+    process.env.PROZEN_CONFIG_DIR ||
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "prozen");
+  return join(resolve(base), "published.json");
+}
+
+export function readPublishedRegistry(configDir?: string): PublishedRegistry {
+  const regPath = getPublishedRegistryPath(configDir);
+  if (!existsSync(regPath)) {
+    return { version: 1, sessions: {} };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(regPath, "utf8")) as Partial<PublishedRegistry>;
+    if (raw && raw.sessions && typeof raw.sessions === "object") {
+      return { version: 1, sessions: raw.sessions };
+    }
+  } catch {
+    // Corrupted registry — treat as empty
+  }
+  return { version: 1, sessions: {} };
+}
+
+function writePublishedRegistry(reg: PublishedRegistry, configDir?: string): void {
+  const regPath = getPublishedRegistryPath(configDir);
+  mkdirSync(dirname(regPath), { recursive: true });
+  const tmpPath = `${regPath}.${process.pid}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(reg, null, 2), "utf8");
+  renameSync(tmpPath, regPath);
+}
+
+export function savePublishedSession(record: PublishedSessionRecord, configDir?: string): void {
+  const reg = readPublishedRegistry(configDir);
+  const canonRoot = canonicalPath(record.rootFile);
+  reg.sessions[canonRoot] = {
+    ...record,
+    rootFile: canonRoot,
+    docDir: canonicalPath(record.docDir),
+    serveRoot: record.serveRoot ? canonicalPath(record.serveRoot) : undefined,
+  };
+  writePublishedRegistry(reg, configDir);
+}
+
+export function removePublishedSession(sessionIdOrDocPath: string, configDir?: string): boolean {
+  const reg = readPublishedRegistry(configDir);
+  let removed = false;
+  const maybeCanon = existsSync(sessionIdOrDocPath) ? canonicalPath(sessionIdOrDocPath) : null;
+  for (const [k, rec] of Object.entries(reg.sessions)) {
+    if (rec.sessionId === sessionIdOrDocPath || (maybeCanon && k === maybeCanon)) {
+      delete reg.sessions[k];
+      removed = true;
+    }
+  }
+  if (removed) {
+    writePublishedRegistry(reg, configDir);
+  }
+  return removed;
+}
+
+export function findPublishedSession(
+  sessionIdOrDocPath: string,
+  configDir?: string,
+): PublishedSessionRecord | null {
+  const reg = readPublishedRegistry(configDir);
+  const entries = Object.values(reg.sessions);
+
+  // 1. Exact sessionId match
+  const byId = entries.find((e) => e.sessionId === sessionIdOrDocPath);
+  if (byId) return byId;
+
+  // 2. Canonical file path match
+  const resolved = resolve(sessionIdOrDocPath);
+  const canon = canonicalPath(resolved);
+  if (reg.sessions[canon]) return reg.sessions[canon]!;
+  const byRoot = entries.find((e) => e.rootFile === canon || e.rootFile === resolved);
+  return byRoot ?? null;
+}
+
+// --- Allowlisted Referenced Pass-1 Asset Collector ---
+
+function isWithinDir(targetAbs: string, rootAbs: string): boolean {
+  let realTarget = targetAbs;
+  let realRoot = rootAbs;
+  try {
+    realTarget = realpathSync(targetAbs);
+  } catch {
+    realTarget = resolve(targetAbs);
+  }
+  try {
+    realRoot = realpathSync(rootAbs);
+  } catch {
+    realRoot = resolve(rootAbs);
+  }
+  return realTarget === realRoot || realTarget.startsWith(realRoot + "/") || realTarget.startsWith(realRoot + "\\");
+}
+
+function isLocalAssetUrl(rawUrl: string): boolean {
+  const t = rawUrl.trim();
+  if (!t) return false;
+  if (
+    t.startsWith("#") ||
+    t.startsWith("data:") ||
+    t.startsWith("mailto:") ||
+    t.startsWith("tel:") ||
+    t.startsWith("javascript:") ||
+    t.startsWith("http://") ||
+    t.startsWith("https://") ||
+    t.startsWith("//") ||
+    t.startsWith("/__prozen/")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function resolveReferencedFile(
+  relPath: string,
+  roots: { cacheDir: string | null; docDir: string; projectDir: string; serveRoot: string },
+): { absPath: string; matchedRoot: string } | null {
+  const cleanRel = relPath.replace(/^\/+/, "");
+  const orderedRoots: Array<{ dir: string; boundary: string }> = [];
+  if (roots.cacheDir) {
+    orderedRoots.push({ dir: resolve(roots.cacheDir), boundary: resolve(roots.cacheDir) });
+  }
+  orderedRoots.push({ dir: resolve(roots.docDir), boundary: resolve(roots.serveRoot) });
+  if (resolve(roots.projectDir) !== resolve(roots.docDir)) {
+    orderedRoots.push({ dir: resolve(roots.projectDir), boundary: resolve(roots.serveRoot) });
+  }
+  if (resolve(roots.serveRoot) !== resolve(roots.projectDir) && resolve(roots.serveRoot) !== resolve(roots.docDir)) {
+    orderedRoots.push({ dir: resolve(roots.serveRoot), boundary: resolve(roots.serveRoot) });
+  }
+
+  for (const { dir, boundary } of orderedRoots) {
+    const candidate = resolve(dir, cleanRel);
+    if (!isWithinDir(candidate, boundary)) continue;
+    try {
+      const st = statSync(candidate);
+      if (st.isFile()) {
+        return { absPath: candidate, matchedRoot: boundary };
+      }
+    } catch {
+      // Not present under this root
+    }
+  }
+  return null;
+}
+
+/**
+ * Scan Pass-1 HTML for local static assets (images, CSS, JS, fonts, SVG, etc.), resolve ONLY
+ * files safely within allowed roots, compute SHA-256 hashes, and normalize any `../` paths
+ * into clean relay keys so the remote relay only ever stores and serves explicitly referenced
+ * Pass-1 assets.
+ */
+export async function collectReferencedPass1Assets(
+  htmlContent: string,
+  roots: { cacheDir: string | null; docDir: string; projectDir: string; serveRoot: string },
+): Promise<CollectAssetsResult> {
+  const assets: Record<string, CollectedAsset> = {};
+  const seenAbsToKey = new Map<string, string>();
+  const cssQueue: Array<{ absPath: string; key: string }> = [];
+
+  const registerFile = async (absPath: string, preferredKey: string): Promise<string> => {
+    const existing = seenAbsToKey.get(absPath);
+    if (existing) {
+      if (!(preferredKey in assets)) {
+        assets[preferredKey] = { ...assets[existing]!, key: preferredKey };
+      }
+      return preferredKey;
+    }
+
+    const bytes = new Uint8Array(readFileSync(absPath));
+    const sha256 = await sha256BytesHex(bytes);
+    const contentType = guessAssetContentType(absPath);
+    const entry: CollectedAsset = {
+      key: preferredKey,
+      absPath,
+      sha256,
+      contentType,
+      size: bytes.byteLength,
+    };
+    assets[preferredKey] = entry;
+    seenAbsToKey.set(absPath, preferredKey);
+
+    if (extname(absPath).toLowerCase() === ".css") {
+      cssQueue.push({ absPath, key: preferredKey });
+    }
+    return preferredKey;
+  };
+
+  // Pass 1: find all attribute references in HTML
+  const attrRegex = /(\b(?:src|href|poster|data-src)\s*=\s*)(["'])([^"']+)\2/gi;
+  const matches: Array<{
+    start: number;
+    end: number;
+    prefix: string;
+    quote: string;
+    rawUrl: string;
+  }> = [];
+
+  let m: RegExpExecArray | null;
+  while ((m = attrRegex.exec(htmlContent)) !== null) {
+    matches.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      prefix: m[1]!,
+      quote: m[2]!,
+      rawUrl: m[3]!,
+    });
+  }
+
+  let outHtml = "";
+  let cursor = 0;
+
+  for (const hit of matches) {
+    outHtml += htmlContent.slice(cursor, hit.start);
+    cursor = hit.end;
+
+    if (!isLocalAssetUrl(hit.rawUrl)) {
+      outHtml += `${hit.prefix}${hit.quote}${hit.rawUrl}${hit.quote}`;
+      continue;
+    }
+
+    const splitIdx = hit.rawUrl.search(/[?#]/);
+    const pathPart = splitIdx === -1 ? hit.rawUrl : hit.rawUrl.slice(0, splitIdx);
+    const suffix = splitIdx === -1 ? "" : hit.rawUrl.slice(splitIdx);
+    let decoded = pathPart;
+    try {
+      decoded = decodeURIComponent(pathPart);
+    } catch {
+      // Keep raw
+    }
+
+    // Do not try to bundle `.html` navigation links or `.qmd` source links as static assets
+    const ext = extname(decoded).toLowerCase();
+    if (!ext || ext === ".qmd" || ext === ".html" || ext === ".htm") {
+      outHtml += `${hit.prefix}${hit.quote}${hit.rawUrl}${hit.quote}`;
+      continue;
+    }
+
+    const resolved = resolveReferencedFile(decoded, roots);
+    if (!resolved) {
+      outHtml += `${hit.prefix}${hit.quote}${hit.rawUrl}${hit.quote}`;
+      continue;
+    }
+
+    const stripped = decoded.replace(/^\.\//, "").replace(/^\/+/, "");
+    const normalized = posix.normalize(stripped);
+    let relayKey: string;
+    let rewrittenUrl = hit.rawUrl;
+
+    if (normalized.startsWith("..") || normalized.includes("/../") || normalized === "..") {
+      // Safely rewrite parent-traversing relative paths (`../../figs/a.png`) into `__ext/...`
+      const relFromServe = toPosixRel(roots.serveRoot, resolved.absPath);
+      if (!relFromServe.startsWith("..") && !relFromServe.startsWith("/")) {
+        relayKey = `__ext/${relFromServe}`;
+      } else {
+        relayKey = `__ext/${shortHash(resolved.absPath)}/${basename(resolved.absPath)}`;
+      }
+      const encoded = relayKey
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+      rewrittenUrl = `${encoded}${suffix}`;
+    } else {
+      relayKey = normalized;
+    }
+
+    await registerFile(resolved.absPath, relayKey);
+    outHtml += `${hit.prefix}${hit.quote}${rewrittenUrl}${hit.quote}`;
+  }
+  outHtml += htmlContent.slice(cursor);
+
+  // Pass 2: recursively collect local `url(...)` fonts/images referenced inside bundled CSS files
+  const visitedCss = new Set<string>();
+  while (cssQueue.length > 0) {
+    const cssItem = cssQueue.shift()!;
+    if (visitedCss.has(cssItem.absPath)) continue;
+    visitedCss.add(cssItem.absPath);
+
+    let cssText = "";
+    try {
+      cssText = readFileSync(cssItem.absPath, "utf8");
+    } catch {
+      continue;
+    }
+
+    const cssDir = dirname(cssItem.absPath);
+    const cssKeyDir = posix.dirname(cssItem.key);
+    const urlRegex = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+    let u: RegExpExecArray | null;
+    while ((u = urlRegex.exec(cssText)) !== null) {
+      const rawCssUrl = u[2]!.trim();
+      if (!isLocalAssetUrl(rawCssUrl)) continue;
+      const splitIdx = rawCssUrl.search(/[?#]/);
+      const pathPart = splitIdx === -1 ? rawCssUrl : rawCssUrl.slice(0, splitIdx);
+      let decoded = pathPart;
+      try {
+        decoded = decodeURIComponent(pathPart);
+      } catch {
+        // Keep raw
+      }
+      if (!decoded || decoded.startsWith("/")) continue;
+
+      const candidateAbs = resolve(cssDir, decoded);
+      const allowed =
+        (roots.cacheDir && isWithinDir(candidateAbs, roots.cacheDir)) ||
+        isWithinDir(candidateAbs, roots.serveRoot);
+      if (!allowed) continue;
+
+      try {
+        if (!statSync(candidateAbs).isFile()) continue;
+      } catch {
+        continue;
+      }
+
+      const relKey = posix.normalize(cssKeyDir === "." ? decoded : `${cssKeyDir}/${decoded}`);
+      if (!relKey || relKey.startsWith("..") || relKey.startsWith("/")) continue;
+      await registerFile(candidateAbs, relKey);
+    }
+  }
+
+  return { html: outHtml, assets };
+}
+
+// --- Relay HTTP Helpers ---
+
+function buildAdminHeaders(
+  relay: RelayConnectionConfig,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${relay.hostToken}`,
+    ...(extra ?? {}),
+  };
+  if (relay.cfAccessClientId && relay.cfAccessClientSecret) {
+    headers["CF-Access-Client-Id"] = relay.cfAccessClientId;
+    headers["CF-Access-Client-Secret"] = relay.cfAccessClientSecret;
+  }
+  return headers;
+}
+
+function normalizeRelayUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
+async function uploadBlobIfMissing(
+  relay: RelayConnectionConfig,
+  sha256: string,
+  bytes: Uint8Array,
+  contentType: string,
+): Promise<boolean> {
+  const url = `${normalizeRelayUrl(relay.relayUrl)}/admin/assets/${sha256}`;
+  const headRes = await fetch(url, {
+    method: "HEAD",
+    headers: buildAdminHeaders(relay),
+  });
+  if (headRes.status === 200) {
+    return false; // Already cached on relay
+  }
+  if (headRes.status !== 404) {
+    throw new Error(`Asset check failed (${headRes.status}) for ${sha256}`);
+  }
+
+  const putRes = await fetch(url, {
+    method: "PUT",
+    headers: buildAdminHeaders(relay, { "Content-Type": contentType }),
+    body: new Uint8Array(bytes),
+  });
+  if (!putRes.ok) {
+    const body = await putRes.text().catch(() => "");
+    throw new Error(`Asset upload failed (${putRes.status}): ${body}`);
+  }
+  return true;
+}
+
+function resolveRelayConfigForTarget(
+  target: string,
+  override?: Partial<RelayConnectionConfig>,
+  configDir?: string,
+): {
+  sessionId: string;
+  relay: RelayConnectionConfig;
+  record: PublishedSessionRecord | null;
+} {
+  const record = findPublishedSession(target, configDir);
+  const sessionId = record?.sessionId ?? target;
+  const relayUrl = normalizeRelayUrl(
+    override?.relayUrl || record?.relayUrl || process.env.PROZEN_RELAY_URL || "",
+  );
+  const hostToken = override?.hostToken || process.env.PROZEN_RELAY_TOKEN || "";
+  const cfAccessClientId = override?.cfAccessClientId || process.env.CF_ACCESS_CLIENT_ID;
+  const cfAccessClientSecret = override?.cfAccessClientSecret || process.env.CF_ACCESS_CLIENT_SECRET;
+
+  if (!relayUrl) {
+    throw new Error(
+      `Missing relay URL for "${target}". Pass --relay <url>, set PROZEN_RELAY_URL, or publish the document first.`,
+    );
+  }
+  if (!hostToken) {
+    throw new Error(
+      "Missing host relay token. Pass --token <secret> or set PROZEN_RELAY_TOKEN.",
+    );
+  }
+
+  return {
+    sessionId,
+    relay: { relayUrl, hostToken, cfAccessClientId, cfAccessClientSecret },
+    record,
+  };
+}
+
+// --- Command 1: `prozen publish` ---
+
+export async function publishToRelay(options: PublishToRelayOptions): Promise<PublishToRelayResult> {
+  const resolvedDoc = resolve(options.docPath);
+  if (!existsSync(resolvedDoc)) {
+    throw new Error(`Document not found: ${resolvedDoc}`);
+  }
+
+  const relayUrl = normalizeRelayUrl(options.relay.relayUrl);
+  if (!relayUrl) {
+    throw new Error("Missing --relay URL (or PROZEN_RELAY_URL)");
+  }
+  if (!options.relay.hostToken) {
+    throw new Error("Missing --token (or PROZEN_RELAY_TOKEN)");
+  }
+  const relay: RelayConnectionConfig = { ...options.relay, relayUrl };
+
+  const existingRecord = findPublishedSession(resolvedDoc, options.configDir);
+  let sessionId = options.sessionId?.trim();
+  if (!sessionId) {
+    if (options.update) {
+      if (!existingRecord) {
+        throw new Error(
+          `No published session found for ${resolvedDoc}. Publish it first or specify --session <id>.`,
+        );
+      }
+      sessionId = existingRecord.sessionId;
+    } else {
+      sessionId = existingRecord?.sessionId ?? makeSessionSlug(resolvedDoc);
+    }
+  }
+
+  if (options.fullRender) {
+    options.onLog?.(`Running full render before publish on ${resolvedDoc}...`);
+    await runFullQuartoRender({
+      rootPath: resolvedDoc,
+      renderCmd: options.renderCmd,
+      quartoBin: options.quartoBin,
+      extraQuartoArgs: options.extraQuartoArgs,
+      onLog: options.onLog,
+    });
+  }
+
+  const pass1 = await runQuartoPass1({
+    rootPath: resolvedDoc,
+    luaFilterContent: LUA_FILTER_SOURCE,
+    extraQuartoArgs: options.extraQuartoArgs,
+    quartoBin: options.quartoBin,
+    cacheLoc: options.cacheLoc ?? "tmp",
+    useCache: options.useCache !== false,
+    forceRender: options.forceRender,
+    reuseHtmlPath: options.reuseHtmlPath,
+    onLog: options.onLog,
+  });
+
+  try {
+    const manifest = extractManifest(pass1.shadow, pass1.htmlContent, pass1.sidecar);
+
+    // Read all watched `.qmd` files normalized to LF
+    const files: Record<string, string> = {};
+    for (const absQmd of pass1.shadow.watchedQmdFiles) {
+      const rel = toPosixRel(pass1.shadow.docDir, absQmd);
+      files[rel] = normalizeLineEndings(readFileSync(absQmd, "utf8"));
+    }
+
+    // Collect ONLY referenced Pass-1 static assets
+    const collected = await collectReferencedPass1Assets(pass1.htmlContent, {
+      cacheDir: pass1.cacheDir,
+      docDir: pass1.shadow.docDir,
+      projectDir: pass1.shadow.projectDir,
+      serveRoot: pass1.shadow.serveRoot,
+    });
+
+    // Upload Pass-1 HTML blob + referenced asset blobs (content-addressed deduplication!)
+    const htmlBytes = new TextEncoder().encode(collected.html);
+    const htmlSha256 = await sha256BytesHex(htmlBytes);
+    await uploadBlobIfMissing(relay, htmlSha256, htmlBytes, "text/html; charset=utf-8");
+
+    const uniqueBySha = new Map<string, CollectedAsset>();
+    for (const asset of Object.values(collected.assets)) {
+      if (!uniqueBySha.has(asset.sha256)) {
+        uniqueBySha.set(asset.sha256, asset);
+      }
+    }
+
+    let uploadedAssets = 0;
+    let skippedAssets = 0;
+    for (const asset of uniqueBySha.values()) {
+      const bytes = new Uint8Array(readFileSync(asset.absPath));
+      const uploaded = await uploadBlobIfMissing(relay, asset.sha256, bytes, asset.contentType);
+      if (uploaded) uploadedAssets++;
+      else skippedAssets++;
+    }
+
+    const assetManifest: Record<string, { sha256: string; contentType: string }> = {};
+    for (const [key, info] of Object.entries(collected.assets)) {
+      assetManifest[key] = { sha256: info.sha256, contentType: info.contentType };
+    }
+
+    // Build accessPolicy when creating or when explicitly requested
+    let accessPolicy: Record<string, unknown> | undefined;
+    let editToken = options.access?.editToken ?? existingRecord?.editToken;
+    let commentToken = options.access?.commentToken ?? existingRecord?.commentToken;
+    let viewToken = options.access?.viewToken ?? existingRecord?.viewToken;
+
+    if (options.generateTokens) {
+      editToken = editToken || `ed_${generateRandomHex(16)}`;
+      commentToken = commentToken || `cm_${generateRandomHex(16)}`;
+      viewToken = viewToken || `vw_${generateRandomHex(16)}`;
+    }
+
+    if (!options.update || options.access || options.generateTokens) {
+      accessPolicy = {
+        hostEmail: options.access?.hostEmail ?? process.env.PROZEN_HOST_EMAIL,
+        editors: options.access?.editors ?? [],
+        commenters: options.access?.commenters ?? [],
+        viewers: options.access?.viewers ?? [],
+        editToken,
+        commentToken,
+        viewToken,
+        requireToken: options.access?.requireToken ?? false,
+        expiresAt: options.access?.expiresAt ?? null,
+      };
+    }
+
+    const pubRes = await fetch(
+      `${relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
+      {
+        method: "POST",
+        headers: buildAdminHeaders(relay, { "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          sessionId,
+          rootFile: pass1.shadow.rootRelFile,
+          title: options.title ?? basename(resolvedDoc, extname(resolvedDoc)),
+          htmlSha256,
+          assets: assetManifest,
+          manifest,
+          files,
+          accessPolicy,
+          message: options.message,
+          branchId: options.branchId,
+          updateAllBranches: options.updateAllBranches ?? true,
+        }),
+      },
+    );
+
+    if (!pubRes.ok) {
+      const errText = await pubRes.text().catch(() => "");
+      throw new Error(`Relay publish failed (${pubRes.status}): ${errText}`);
+    }
+
+    const pubJson = (await pubRes.json()) as {
+      ok: boolean;
+      mode: "created" | "updated";
+      pass1VersionId: string;
+      revision: RelayRevisionSummary;
+      updatedBranches?: string[];
+    };
+
+    const nowIso = new Date().toISOString();
+    savePublishedSession(
+      {
+        sessionId,
+        relayUrl,
+        rootFile: resolvedDoc,
+        docDir: pass1.shadow.docDir,
+        serveRoot: pass1.shadow.serveRoot,
+        createdAt: existingRecord?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        editToken,
+        commentToken,
+        viewToken,
+      },
+      options.configDir,
+    );
+
+    const shareUrl = `${relayUrl}/s/${encodeURIComponent(sessionId)}`;
+    return {
+      sessionId,
+      mode: pubJson.mode,
+      relayUrl,
+      shareUrl,
+      editUrl: editToken ? `${shareUrl}?token=${encodeURIComponent(editToken)}` : undefined,
+      commentUrl: commentToken ? `${shareUrl}?token=${encodeURIComponent(commentToken)}` : undefined,
+      viewUrl: viewToken ? `${shareUrl}?token=${encodeURIComponent(viewToken)}` : undefined,
+      pass1VersionId: pubJson.pass1VersionId,
+      revision: pubJson.revision,
+      updatedBranches: pubJson.updatedBranches,
+      uploadedAssets,
+      skippedAssets,
+      totalAssets: Object.keys(assetManifest).length,
+      watchedFiles: Object.keys(files),
+    };
+  } finally {
+    cleanupPathsList(pass1.cleanupPaths);
+  }
+}
+
+// --- Command 2: `prozen pull` ---
+
+export async function pullFromRelay(options: PullFromRelayOptions): Promise<PullFromRelayResult> {
+  const { sessionId, relay, record } = resolveRelayConfigForTarget(
+    options.target,
+    options.relay,
+    options.configDir,
+  );
+
+  const docDir = record?.docDir ?? (existsSync(options.target) ? dirname(resolve(options.target)) : process.cwd());
+  const serveRoot = record?.serveRoot ?? docDir;
+
+  const query = new URLSearchParams();
+  if (options.branchId) query.set("branch", options.branchId);
+  if (options.revId) query.set("rev", options.revId);
+  const qs = query.toString() ? `?${query.toString()}` : "";
+
+  const res = await fetch(
+    `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/pull${qs}`,
+    {
+      method: "GET",
+      headers: buildAdminHeaders(relay),
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Relay pull failed (${res.status}): ${errText}`);
+  }
+
+  const exported = (await res.json()) as PullExportResponse;
+
+  // --- Defense-in-depth LOCAL security validation BEFORE touching disk ---
+  if (!options.allowUnsafe) {
+    // 1. Reject any unexpected file key not in the originally published `baseFiles`
+    for (const relFile of Object.keys(exported.currentFiles)) {
+      if (!(relFile in exported.baseFiles)) {
+        throw new Error(
+          `Security check failed: remote relay returned an unknown file "${relFile}" not present in the original publish. Refusing to write to disk (pass --allow-unsafe to inspect/override).`,
+        );
+      }
+      // Verify resolved target path remains strictly within serveRoot
+      const absTarget = resolve(docDir, relFile);
+      if (!isWithinDir(absTarget, serveRoot)) {
+        throw new Error(
+          `Security check failed: file path "${relFile}" resolves outside repository boundary (${serveRoot}).`,
+        );
+      }
+      if (!relFile.startsWith("..") && !isSafeWatchedFilePath(relFile, Object.keys(exported.baseFiles))) {
+        throw new Error(`Security check failed: unsafe watched file path "${relFile}".`);
+      }
+    }
+
+    // 2. Re-verify prose-only invariant locally (never blindly trust the remote relay!)
+    const proseCheck = validateProseOnlyFiles(exported.baseFiles, exported.currentFiles, {
+      allowBareR: Boolean(exported.knitrInlineR),
+    });
+    if (!proseCheck.ok) {
+      throw new Error(
+        `Security check failed on "${proseCheck.file ?? "unknown"}": ${proseCheck.reason}. ` +
+          `No local files were modified. (Inspect remote revisions or pass --allow-unsafe to override.)`,
+      );
+    }
+  }
+
+  const files: PulledFileSummary[] = [];
+  const pendingWrites: Array<{ absPath: string; content: string }> = [];
+
+  for (const [relFile, remoteRaw] of Object.entries(exported.currentFiles).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    const absPath = resolve(docDir, relFile);
+    const baseText = normalizeLineEndings(exported.baseFiles[relFile] ?? "");
+    const remoteText = normalizeLineEndings(remoteRaw);
+    const localText = existsSync(absPath)
+      ? normalizeLineEndings(readFileSync(absPath, "utf8"))
+      : baseText;
+
+    const merged = threeWayMergeText(baseText, localText, remoteText);
+    const changed = merged.merged !== localText;
+    const stats = computeFileDiffStats(localText, merged.merged);
+    const diff = changed ? computeUnifiedDiff(localText, merged.merged, relFile) : "";
+
+    files.push({
+      file: relFile,
+      absPath,
+      changed,
+      hasConflicts: merged.hasConflicts,
+      conflictCount: merged.conflictCount,
+      stats,
+      diff,
+    });
+
+    if (changed) {
+      pendingWrites.push({ absPath, content: merged.merged });
+    }
+  }
+
+  let jjChangeCreated = false;
+  let wroteFiles = false;
+
+  if (!options.dryRun && pendingWrites.length > 0) {
+    if (options.createJjChange) {
+      const authorsLabel =
+        exported.authors.length > 0 ? ` by ${exported.authors.join(", ")}` : "";
+      const commitMsg = `Prozen pull: ${exported.sessionId} (${exported.branchId}@${exported.revisionId})${authorsLabel}`;
+      const proc = Bun.spawnSync(["jj", "--no-pager", "new", "-m", commitMsg], {
+        cwd: docDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (proc.exitCode !== 0) {
+        const stderr = new TextDecoder().decode(proc.stderr).trim();
+        throw new Error(`Failed to create jj change before pull: ${stderr || `exit ${proc.exitCode}`}`);
+      }
+      jjChangeCreated = true;
+    }
+
+    for (const w of pendingWrites) {
+      mkdirSync(dirname(w.absPath), { recursive: true });
+      writeFileSync(w.absPath, w.content, "utf8");
+    }
+    wroteFiles = true;
+  }
+
+  return {
+    sessionId: exported.sessionId,
+    branchId: exported.branchId,
+    revisionId: exported.revisionId,
+    rootFile: exported.rootFile,
+    docDir,
+    authors: exported.authors,
+    revisions: exported.revisions,
+    comments: exported.comments,
+    files,
+    changedFiles: files.filter((f) => f.changed).map((f) => f.file),
+    conflictedFiles: files.filter((f) => f.hasConflicts).map((f) => f.file),
+    wroteFiles,
+    jjChangeCreated,
+  };
+}
+
+// --- Command 3: `prozen log` ---
+
+export async function fetchRelayLog(options: FetchLogOptions): Promise<RelayHistoryPayload> {
+  const { sessionId, relay } = resolveRelayConfigForTarget(
+    options.target,
+    options.relay,
+    options.configDir,
+  );
+  const res = await fetch(
+    `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/log`,
+    {
+      method: "GET",
+      headers: buildAdminHeaders(relay),
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Relay log failed (${res.status}): ${errText}`);
+  }
+  return (await res.json()) as RelayHistoryPayload;
+}
+
+/**
+ * Format a `RelayHistoryPayload` DAG into a clean ASCII tree with branch tips, kind tags,
+ * verified authors, diff stats, and revision messages.
+ */
+export function formatRevisionTreeAscii(history: RelayHistoryPayload): string {
+  const lines: string[] = [];
+  lines.push(`Session: ${history.sessionId} (${history.rootFile})`);
+  lines.push(
+    `Branches: ${history.branches.map((b) => `${b.id}@${b.headRevisionId}`).join(", ") || "(none)"}`,
+  );
+  lines.push("");
+
+  const childrenMap = new Map<string | null, RelayRevisionSummary[]>();
+  for (const rev of history.revisions) {
+    const key = rev.parentId ?? null;
+    const list = childrenMap.get(key) ?? [];
+    list.push(rev);
+    childrenMap.set(key, list);
+  }
+  for (const list of childrenMap.values()) {
+    list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  const branchHeads = new Map<string, string[]>();
+  for (const b of history.branches) {
+    const list = branchHeads.get(b.headRevisionId) ?? [];
+    list.push(b.id);
+    branchHeads.set(b.headRevisionId, list);
+  }
+
+  const formatNode = (rev: RelayRevisionSummary): string => {
+    const heads = branchHeads.get(rev.id);
+    const headTag = heads && heads.length > 0 ? ` [${heads.join(", ")}]` : "";
+    const stats = `+${rev.stats.linesAdded}/-${rev.stats.linesRemoved}`;
+    const authors = rev.authors.length > 0 ? rev.authors.join(", ") : "unknown";
+    const msg = rev.message ? ` — "${rev.message}"` : "";
+    const restored = rev.restoredFrom ? ` (restored from ${rev.restoredFrom})` : "";
+    return `${rev.id} (${rev.kind})${headTag} [${stats}] by ${authors}${msg}${restored}`;
+  };
+
+  const visited = new Set<string>();
+  const walk = (rev: RelayRevisionSummary, prefix: string, isLast: boolean, isRoot: boolean) => {
+    if (visited.has(rev.id)) return;
+    visited.add(rev.id);
+    const connector = isRoot ? "* " : isLast ? "└─ " : "├─ ";
+    lines.push(`${prefix}${connector}${formatNode(rev)}`);
+
+    const children = childrenMap.get(rev.id) ?? [];
+    const childPrefix = isRoot ? "" : prefix + (isLast ? "   " : "│  ");
+    children.forEach((child, idx) => {
+      walk(child, childPrefix, idx === children.length - 1, false);
+    });
+  };
+
+  const roots = childrenMap.get(null) ?? [];
+  roots.forEach((root, idx) => walk(root, "", idx === roots.length - 1, true));
+
+  // Fallback for any disconnected revisions
+  for (const rev of history.revisions) {
+    if (!visited.has(rev.id)) {
+      walk(rev, "", true, true);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+// --- Command 4: `prozen revoke` ---
+
+export async function revokeRelaySession(options: RevokeSessionOptions): Promise<{
+  sessionId: string;
+  revoked: boolean;
+}> {
+  const { sessionId, relay } = resolveRelayConfigForTarget(
+    options.target,
+    options.relay,
+    options.configDir,
+  );
+  const res = await fetch(
+    `${relay.relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: "DELETE",
+      headers: buildAdminHeaders(relay),
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Relay revoke failed (${res.status}): ${errText}`);
+  }
+  removePublishedSession(sessionId, options.configDir);
+  return { sessionId, revoked: true };
+}

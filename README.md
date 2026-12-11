@@ -80,6 +80,37 @@ Commands: `Prozen: Start Preview`, `Prozen: Re-sync Quarto`, `Prozen: Toggle Scr
 ### Zed & Any Other Editor
 Works out of the box via the built-in OS file watcher (including atomic rename saves). Pair with Zed's `autosave: { after_delay: { milliseconds: 200 } }` for near-instant updates while typing.
 
+## Air-Gapped Remote Collaboration (`publish` → Collaborate → `pull`)
+
+Share a live prose-editing session with collaborators over HTTPS without a VPN, without exposing your filesystem, and without letting collaborators run Quarto or execute code:
+
+```bash
+export PROZEN_RELAY_URL="https://prozen.yourdomain.com"
+export PROZEN_RELAY_TOKEN="your-host-secret"
+
+# 1. Render locally and publish Pass-1 HTML + allowlisted assets + prose
+prozen publish paper.qmd \
+  --editors alice@uni.edu,bob@uni.edu \
+  --commenters reviewer@uni.edu \
+  --expires 7d
+
+# 2. Re-render computations/plots locally and refresh Pass-1 HTML for all branches
+#    while preserving collaborator prose edits and comments
+prozen publish paper.qmd --update --render -m "Updated model figures"
+
+# 3. Inspect revision tree, branches, authors, and diff stats
+prozen log paper.qmd
+
+# 4. Preview diffs and pull verified prose-only edits with 3-way merge (optional --jj)
+prozen pull paper.qmd --dry-run
+prozen pull paper.qmd --jj
+
+# 5. Revoke remote session when finished
+prozen revoke paper.qmd
+```
+
+See [relay/README.md](relay/README.md) for deploying the Cloudflare Worker + SQLite Durable Objects + R2 relay with Cloudflare Zero Trust Access (OAuth + 2FA).
+
 ## Development & Tests
 
 ```bash

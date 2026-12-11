@@ -1,0 +1,465 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  Y,
+  addAnchoredComment,
+  applyTextDiffToYText,
+  CRDT_MSG_SYNC,
+  decoding,
+  encodeSyncStep1Frame,
+  encodeSyncUpdateFrame,
+  encoding,
+  getOrCreateFileText,
+  syncProtocol,
+} from "@prozen/shared";
+import {
+  collectReferencedPass1Assets,
+  fetchRelayLog,
+  findPublishedSession,
+  formatRevisionTreeAscii,
+  parseExpiresSpec,
+  publishToRelay,
+  pullFromRelay,
+  revokeRelaySession,
+} from "../cli/src/relay-client.ts";
+import { BunRelayServer } from "../relay/src/bun-server.ts";
+
+let activeRelay: BunRelayServer | null = null;
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  activeRelay?.close();
+  activeRelay = null;
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!;
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup failures
+    }
+  }
+});
+
+async function connectTokenWs(url: string, token: string): Promise<{
+  doc: Y.Doc;
+  ws: WebSocket;
+  close: () => void;
+}> {
+  const doc = new Y.Doc();
+  const REMOTE = Symbol("remote");
+  const ws = new WebSocket(`${url}&token=${encodeURIComponent(token)}`);
+  ws.binaryType = "arraybuffer";
+
+  doc.on("update", (u, origin) => {
+    if (origin === REMOTE) return;
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(encodeSyncUpdateFrame(u));
+    }
+  });
+
+  let resolveReady!: () => void;
+  const ready = new Promise<void>((r) => {
+    resolveReady = r;
+  });
+
+  ws.addEventListener("open", () => {
+    ws.send(JSON.stringify({ type: "hello", role: "browser", crdt: true }));
+  });
+
+  ws.addEventListener("message", (ev) => {
+    if (typeof ev.data === "string") {
+      const msg = JSON.parse(ev.data) as { type: string };
+      if (msg.type === "connected") {
+        ws.send(encodeSyncStep1Frame(doc));
+      }
+      return;
+    }
+    const bytes = new Uint8Array(ev.data as ArrayBuffer);
+    const dec = decoding.createDecoder(bytes);
+    if (decoding.readVarUint(dec) === CRDT_MSG_SYNC) {
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, CRDT_MSG_SYNC);
+      const sub = syncProtocol.readSyncMessage(dec, enc, doc, REMOTE);
+      if (encoding.length(enc) > 1) ws.send(encoding.toUint8Array(enc));
+      if (sub === syncProtocol.messageYjsSyncStep2) resolveReady();
+    }
+  });
+
+  await Promise.race([
+    ready,
+    new Promise<never>((_, rej) => setTimeout(() => rej(new Error("WS connect timeout")), 3000)),
+  ]);
+
+  return {
+    doc,
+    ws,
+    close: () => {
+      ws.close();
+      doc.destroy();
+    },
+  };
+}
+
+describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
+  test("collectReferencedPass1Assets allowlists only referenced files + CSS url() assets and rewrites ../ safely", async () => {
+    const repoRoot = makeTempDir("prozen-assets-");
+    mkdirSync(join(repoRoot, ".git"), { recursive: true });
+    const docDir = join(repoRoot, "paper");
+    mkdirSync(join(docDir, "figs"), { recursive: true });
+    mkdirSync(join(docDir, "styles", "fonts"), { recursive: true });
+    mkdirSync(join(repoRoot, "shared"), { recursive: true });
+
+    writeFileSync(join(docDir, "figs", "plot.svg"), "<svg>v1</svg>");
+    writeFileSync(join(repoRoot, "shared", "banner.png"), "PNGDATA");
+    writeFileSync(
+      join(docDir, "styles", "theme.css"),
+      `@font-face { src: url("fonts/icon.woff2") format("woff2"); }`,
+    );
+    writeFileSync(join(docDir, "styles", "fonts", "icon.woff2"), "WOFF2DATA");
+    // Unreferenced secrets that must NEVER be bundled
+    writeFileSync(join(docDir, ".env"), "SECRET=123");
+    writeFileSync(join(repoRoot, "secrets.txt"), "TOP_SECRET");
+
+    const html = `<html><head>
+      <link rel="stylesheet" href="styles/theme.css" />
+    </head><body>
+      <img src="./figs/plot.svg" />
+      <img src="../shared/banner.png?v=1" />
+      <a href="https://example.com/external.png">ext</a>
+    </body></html>`;
+
+    const res = await collectReferencedPass1Assets(html, {
+      cacheDir: null,
+      docDir,
+      projectDir: docDir,
+      serveRoot: repoRoot,
+    });
+
+    const keys = Object.keys(res.assets).sort();
+    expect(keys).toEqual([
+      "__ext/shared/banner.png",
+      "figs/plot.svg",
+      "styles/fonts/icon.woff2",
+      "styles/theme.css",
+    ]);
+    expect(res.html).toContain('src="__ext/shared/banner.png?v=1"');
+    expect(res.html).not.toContain("../shared/banner.png");
+    expect(keys.join(",")).not.toContain(".env");
+    expect(keys.join(",")).not.toContain("secrets.txt");
+
+    // Verify parseExpiresSpec
+    const iso = parseExpiresSpec("24h", 1_700_000_000_000);
+    expect(Date.parse(iso)).toBe(1_700_000_000_000 + 24 * 3600 * 1000);
+  });
+
+  test("full publish -> collaborate -> --update -> log -> dry-run pull -> 3-way merge pull -> revoke round-trip", async () => {
+    const repoRoot = makeTempDir("prozen-cli-e2e-");
+    const configDir = makeTempDir("prozen-cfg-");
+    mkdirSync(join(repoRoot, ".git"), { recursive: true });
+    const docDir = join(repoRoot, "paper");
+    mkdirSync(join(docDir, "figs"), { recursive: true });
+
+    const paperPath = join(docDir, "paper.qmd");
+    const introPath = join(docDir, "intro.qmd");
+    const htmlPath = join(docDir, "paper.html");
+    const figPath = join(docDir, "figs", "plot.svg");
+
+    const initialPaper = [
+      "---",
+      "title: Study",
+      "---",
+      "",
+      "# Overview",
+      "",
+      "Host original overview paragraph.",
+      "",
+      "{{< include intro.qmd >}}",
+      "",
+      "```{julia}",
+      "run_model(42)",
+      "```",
+      "",
+    ].join("\n");
+
+    const initialIntro = [
+      "## Introduction",
+      "",
+      "Collaborator editable intro paragraph.",
+      "",
+    ].join("\n");
+
+    writeFileSync(paperPath, initialPaper);
+    writeFileSync(introPath, initialIntro);
+    writeFileSync(figPath, "<svg>PLOT_V1</svg>");
+    writeFileSync(docDir + "/.env", "DO_NOT_LEAK=1");
+    writeFileSync(
+      htmlPath,
+      `<html><head><title>Study</title></head><body><main><h1>Overview</h1><img src="figs/plot.svg" /></main></body></html>`,
+    );
+
+    const hostToken = "host-cli-relay-secret-token";
+    const relay = new BunRelayServer({
+      port: 0,
+      auth: { hostSecret: hostToken, hostEmail: "host@lab.org" },
+      clientAssets: {
+        clientJs: "/* js */",
+        clientCss: "/* css */",
+        katexCss: "/* katex */",
+        getKatexFont: () => null,
+      },
+    });
+    activeRelay = relay;
+
+    // 1. Initial publish
+    const pub1 = await publishToRelay({
+      docPath: paperPath,
+      relay: { relayUrl: relay.url, hostToken },
+      reuseHtmlPath: htmlPath,
+      generateTokens: true,
+      access: { hostEmail: "host@lab.org", editors: [], commenters: [], viewers: [] },
+      message: "Initial draft",
+      configDir,
+    });
+    expect(pub1.mode).toBe("created");
+    expect(pub1.totalAssets).toBe(1);
+    expect(pub1.uploadedAssets).toBe(1);
+    expect(pub1.watchedFiles.sort()).toEqual(["intro.qmd", "paper.qmd"]);
+    expect(pub1.editUrl).toBeDefined();
+    expect(findPublishedSession(paperPath, configDir)?.sessionId).toBe(pub1.sessionId);
+
+    const editToken = new URL(pub1.editUrl!).searchParams.get("token")!;
+
+    // Verify allowlisted plot is served while unallowlisted .env is 404
+    const plotRes = await fetch(
+      `${relay.url}/s/${pub1.sessionId}/assets/figs/plot.svg?token=${encodeURIComponent(editToken)}`,
+    );
+    expect(plotRes.status).toBe(200);
+    expect(await plotRes.text()).toBe("<svg>PLOT_V1</svg>");
+    const envRes = await fetch(
+      `${relay.url}/s/${pub1.sessionId}/assets/.env?token=${encodeURIComponent(editToken)}`,
+    );
+    expect(envRes.status).toBe(404);
+
+    // 2. Collaborator edits `intro.qmd`, adds a comment, checkpoints, and branches off rev0
+    const wsUrl = `${relay.url.replace("http://", "ws://")}/s/${pub1.sessionId}/__prozen/ws?branch=main`;
+    const collab = await connectTokenWs(wsUrl, editToken);
+    try {
+      applyTextDiffToYText(
+        getOrCreateFileText(collab.doc, "intro.qmd"),
+        initialIntro.replace(
+          "Collaborator editable intro paragraph.",
+          "Collaborator refined intro paragraph with clearer framing.",
+        ),
+      );
+      addAnchoredComment(collab.doc, {
+        file: "intro.qmd",
+        startOffset: 0,
+        endOffset: 15,
+        exactQuote: "## Introduction",
+        body: "Should we add a citation here?",
+        author: { name: "Coauthor", color: "#2563eb" },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      const cpRes = await fetch(
+        `${relay.url}/s/${pub1.sessionId}/__prozen/checkpoints?token=${encodeURIComponent(editToken)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ branchId: "main", message: "Tightened intro" }),
+        },
+      );
+      expect(cpRes.status).toBe(200);
+
+      const brRes = await fetch(
+        `${relay.url}/s/${pub1.sessionId}/__prozen/branches?token=${encodeURIComponent(editToken)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "alt-draft", fromRevId: pub1.revision.id }),
+        },
+      );
+      expect(brRes.status).toBe(201);
+    } finally {
+      collab.close();
+    }
+
+    // 3. Host updates figure & publishes `--update` -> new figure uploaded, collaborator prose preserved!
+    writeFileSync(figPath, "<svg>PLOT_V2_UPDATED</svg>");
+    const pub2 = await publishToRelay({
+      docPath: paperPath,
+      relay: { relayUrl: relay.url, hostToken },
+      update: true,
+      reuseHtmlPath: htmlPath,
+      message: "Refreshed plots",
+      configDir,
+    });
+    expect(pub2.mode).toBe("updated");
+    expect(pub2.sessionId).toBe(pub1.sessionId);
+    expect(pub2.updatedBranches?.sort()).toEqual(["alt-draft", "main"]);
+
+    const plotV2 = await fetch(
+      `${relay.url}/s/${pub1.sessionId}/assets/figs/plot.svg?token=${encodeURIComponent(editToken)}`,
+    );
+    expect(await plotV2.text()).toBe("<svg>PLOT_V2_UPDATED</svg>");
+
+    // Re-running `--update` with unchanged figure deduplicates asset upload (`skippedAssets === 1`)
+    const pub3 = await publishToRelay({
+      docPath: paperPath,
+      relay: { relayUrl: relay.url, hostToken },
+      update: true,
+      reuseHtmlPath: htmlPath,
+      configDir,
+    });
+    expect(pub3.uploadedAssets).toBe(0);
+    expect(pub3.skippedAssets).toBe(1);
+
+    // 4. `prozen log` + ASCII tree
+    const history = await fetchRelayLog({
+      target: paperPath,
+      relay: { hostToken },
+      configDir,
+    });
+    expect(history.branches.map((b) => b.id).sort()).toEqual(["alt-draft", "main"]);
+    const tree = formatRevisionTreeAscii(history);
+    expect(tree).toContain(`Session: ${pub1.sessionId}`);
+    expect(tree).toContain("[main]");
+    expect(tree).toContain("[alt-draft]");
+    expect(tree).toContain("Tightened intro");
+
+    // 5. Host makes a concurrent local prose edit in `paper.qmd`, then runs `--dry-run` pull
+    writeFileSync(
+      paperPath,
+      initialPaper.replace(
+        "Host original overview paragraph.",
+        "Host updated overview locally while collaborators worked.",
+      ),
+    );
+
+    const dryPull = await pullFromRelay({
+      target: paperPath,
+      relay: { hostToken },
+      dryRun: true,
+      configDir,
+    });
+    expect(dryPull.wroteFiles).toBe(false);
+    expect(dryPull.changedFiles).toEqual(["intro.qmd"]);
+    expect(dryPull.comments.length).toBe(1);
+    expect(dryPull.comments[0]!.body).toBe("Should we add a citation here?");
+    // Disk still untouched after dry-run
+    expect(readFileSync(introPath, "utf8")).toContain("Collaborator editable intro paragraph.");
+
+    // 6. Real `prozen pull` performs clean 3-way merge preserving BOTH host & collaborator edits!
+    const realPull = await pullFromRelay({
+      target: paperPath,
+      relay: { hostToken },
+      dryRun: false,
+      configDir,
+    });
+    expect(realPull.wroteFiles).toBe(true);
+    expect(realPull.conflictedFiles).toEqual([]);
+    expect(readFileSync(introPath, "utf8")).toContain(
+      "Collaborator refined intro paragraph with clearer framing.",
+    );
+    expect(readFileSync(paperPath, "utf8")).toContain(
+      "Host updated overview locally while collaborators worked.",
+    );
+
+    // 7. Revoke session -> collaborator gets 410 Gone and local registry entry is removed
+    const revRes = await revokeRelaySession({
+      target: paperPath,
+      relay: { hostToken },
+      configDir,
+    });
+    expect(revRes.revoked).toBe(true);
+    expect(findPublishedSession(paperPath, configDir)).toBeNull();
+
+    const afterRevoke = await fetch(
+      `${relay.url}/s/${pub1.sessionId}?token=${encodeURIComponent(editToken)}`,
+    );
+    expect(afterRevoke.status).toBe(410);
+  });
+
+  test("local pullFromRelay rejects tampered code cells or unexpected files from a compromised relay", async () => {
+    const docDir = makeTempDir("prozen-compromised-");
+    const configDir = makeTempDir("prozen-comp-cfg-");
+    const paperPath = join(docDir, "paper.qmd");
+    const baseQmd = "# Paper\n\nSafe prose.\n\n```{julia}\nplot_safe()\n```\n";
+    writeFileSync(paperPath, baseQmd);
+
+    // Spin up a mock compromised relay returning a tampered code cell!
+    let mode: "tampered_code" | "evil_file" = "tampered_code";
+    const evilServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        if (mode === "tampered_code") {
+          return Response.json({
+            sessionId: "evil-sess",
+            rootFile: "paper.qmd",
+            branchId: "main",
+            revisionId: "rev_evil",
+            pass1VersionId: "p1_1",
+            knitrInlineR: false,
+            baseFiles: { "paper.qmd": baseQmd },
+            currentFiles: {
+              "paper.qmd": baseQmd.replace("plot_safe()", `run(\`rm -rf /\`)`),
+            },
+            authors: ["attacker@evil.com"],
+            revisions: [],
+            comments: [],
+          });
+        }
+        return Response.json({
+          sessionId: "evil-sess",
+          rootFile: "paper.qmd",
+          branchId: "main",
+          revisionId: "rev_evil2",
+          pass1VersionId: "p1_1",
+          knitrInlineR: false,
+          baseFiles: { "paper.qmd": baseQmd },
+          currentFiles: {
+            "paper.qmd": baseQmd,
+            "../pwned.qmd": "injected",
+          },
+          authors: ["attacker@evil.com"],
+          revisions: [],
+          comments: [],
+        });
+      },
+    });
+
+    try {
+      const relayUrl = `http://127.0.0.1:${evilServer.port}`;
+      // Case 1: Tampered `{julia}` code block is rejected locally before touching disk
+      await expect(
+        pullFromRelay({
+          target: "evil-sess",
+          relay: { relayUrl, hostToken: "host-token-1234567890" },
+          configDir,
+        }),
+      ).rejects.toThrow(/Security check failed/i);
+      expect(readFileSync(paperPath, "utf8")).toBe(baseQmd);
+
+      // Case 2: Unexpected/path-escaping file is rejected locally
+      mode = "evil_file";
+      await expect(
+        pullFromRelay({
+          target: "evil-sess",
+          relay: { relayUrl, hostToken: "host-token-1234567890" },
+          configDir,
+        }),
+      ).rejects.toThrow(/unknown file/i);
+    } finally {
+      evilServer.stop(true);
+    }
+  });
+});

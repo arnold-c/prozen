@@ -13,6 +13,14 @@ import {
   toPosixRel,
 } from "./quarto.ts";
 import { ProzenServer } from "./server.ts";
+import {
+  fetchRelayLog,
+  formatRevisionTreeAscii,
+  parseExpiresSpec,
+  publishToRelay,
+  pullFromRelay,
+  revokeRelaySession,
+} from "./relay-client.ts";
 
 const VERSION = "0.1.0";
 const DEFAULT_PORT = 4343;
@@ -39,8 +47,12 @@ function printHelp(): void {
 
 Usage:
   prozen <document.qmd> [options] [-- <quarto render args...>]
+  prozen publish <document.qmd> [publish options]
+  prozen pull <document.qmd|sessionId> [pull options]
+  prozen log <document.qmd|sessionId> [log options]
+  prozen revoke <document.qmd|sessionId> [revoke options]
 
-Options:
+Preview Options:
   -p, --port <port>          Port to bind on (default: ${DEFAULT_PORT}, falling back to a free port if busy)
       --host <host>          Host address to bind on (default: 127.0.0.1)
   -o, --open                 Automatically open a new browser tab on startup (default: off/silent)
@@ -56,6 +68,15 @@ Options:
       --quarto-args <args>   Extra space-separated arguments passed to quarto render
   -v, --version              Show version
   -h, --help                 Show this help message
+
+Remote Collaboration Commands (air-gapped Publish -> Collaborate -> Pull):
+  publish   Render locally and upload Pass-1 HTML, allowlisted assets, and prose to a Prozen Relay
+            (--relay, --token, --session, --update, --editors, --commenters, --viewers,
+             --with-tokens, --require-token, --expires, --host-email, -m/--message)
+  pull      Download & locally verify prose-only edits, 3-way merge onto disk
+            (--branch, --rev, --dry-run, --jj, --allow-unsafe)
+  log       Show the remote revision tree, branches, authors, and diff stats (--json)
+  revoke    Immediately revoke a shared session on the relay
 `);
 }
 
@@ -222,10 +243,298 @@ function openUrlInBrowser(url: string): void {
   }
 }
 
+function parseEmailList(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void> {
+  if (argv.includes("-h") || argv.includes("--help")) {
+    printHelp();
+    return;
+  }
+
+  let target: string | null = null;
+  let relayUrl = process.env.PROZEN_RELAY_URL ?? "";
+  let hostToken = process.env.PROZEN_RELAY_TOKEN ?? "";
+  let cfAccessClientId = process.env.CF_ACCESS_CLIENT_ID;
+  let cfAccessClientSecret = process.env.CF_ACCESS_CLIENT_SECRET;
+  let sessionId: string | undefined;
+  let update = false;
+  let title: string | undefined;
+  let message: string | undefined;
+  let branchId: string | undefined;
+  let revId: string | undefined;
+  let updateAllBranches = true;
+  let hostEmail = process.env.PROZEN_HOST_EMAIL;
+  const editors: string[] = [];
+  const commenters: string[] = [];
+  const viewers: string[] = [];
+  let editToken: string | undefined;
+  let commentToken: string | undefined;
+  let viewToken: string | undefined;
+  let generateTokens = false;
+  let requireToken = false;
+  let expiresAt: string | undefined;
+  let accessSpecified = false;
+  let reuseHtmlFlag = false;
+  let reuseHtmlExplicit: string | undefined;
+  let forceRender = false;
+  let fullRender = false;
+  let renderCmd: string | undefined;
+  let useCache = true;
+  let cacheLoc: CacheLocation = "tmp";
+  let quartoBin = "quarto";
+  const extraQuartoArgs: string[] = [];
+  let dryRun = false;
+  let allowUnsafe = false;
+  let createJjChange = false;
+  let jsonOutput = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      extraQuartoArgs.push(...argv.slice(i + 1));
+      break;
+    }
+    const nextVal = (flag: string) => {
+      const v = argv[++i];
+      if (!v) throw new Error(`Missing value for ${flag}`);
+      return v;
+    };
+
+    if (arg === "--relay") relayUrl = nextVal(arg);
+    else if (arg === "--token") hostToken = nextVal(arg);
+    else if (arg === "--cf-client-id") cfAccessClientId = nextVal(arg);
+    else if (arg === "--cf-client-secret") cfAccessClientSecret = nextVal(arg);
+    else if (arg === "--session") sessionId = nextVal(arg);
+    else if (arg === "--update") update = true;
+    else if (arg === "--title") title = nextVal(arg);
+    else if (arg === "-m" || arg === "--message") message = nextVal(arg);
+    else if (arg === "--branch" || arg === "-b") branchId = nextVal(arg);
+    else if (arg === "--rev" || arg === "-r") revId = nextVal(arg);
+    else if (arg === "--all-branches") updateAllBranches = true;
+    else if (arg === "--no-all-branches") updateAllBranches = false;
+    else if (arg === "--host-email") {
+      hostEmail = nextVal(arg);
+      accessSpecified = true;
+    } else if (arg === "--editors" || arg === "--editor") {
+      editors.push(...parseEmailList(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--commenters" || arg === "--commenter") {
+      commenters.push(...parseEmailList(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--viewers" || arg === "--viewer") {
+      viewers.push(...parseEmailList(nextVal(arg)));
+      accessSpecified = true;
+    } else if (arg === "--with-tokens") {
+      generateTokens = true;
+      accessSpecified = true;
+    } else if (arg === "--edit-token") {
+      editToken = nextVal(arg);
+      accessSpecified = true;
+    } else if (arg === "--comment-token") {
+      commentToken = nextVal(arg);
+      accessSpecified = true;
+    } else if (arg === "--view-token") {
+      viewToken = nextVal(arg);
+      accessSpecified = true;
+    } else if (arg === "--require-token") {
+      requireToken = true;
+      accessSpecified = true;
+    } else if (arg === "--expires") {
+      expiresAt = parseExpiresSpec(nextVal(arg));
+      accessSpecified = true;
+    } else if (arg === "--reuse-html") {
+      reuseHtmlFlag = true;
+      const peek = argv[i + 1];
+      if (peek && !peek.startsWith("-") && peek.endsWith(".html")) {
+        reuseHtmlExplicit = argv[++i];
+      }
+    } else if (arg === "--render") forceRender = true;
+    else if (arg === "--full-render") fullRender = true;
+    else if (arg === "--render-cmd") renderCmd = nextVal(arg);
+    else if (arg === "--no-cache") useCache = false;
+    else if (arg === "--cache-loc") {
+      const v = nextVal(arg);
+      if (v !== "tmp" && v !== "adjacent") throw new Error(`Invalid --cache-loc: ${v}`);
+      cacheLoc = v;
+    } else if (arg === "--quarto-bin") quartoBin = nextVal(arg);
+    else if (arg === "--quarto-args") extraQuartoArgs.push(...nextVal(arg).split(/\s+/).filter(Boolean));
+    else if (arg === "--dry-run") dryRun = true;
+    else if (arg === "--allow-unsafe") allowUnsafe = true;
+    else if (arg === "--jj") createJjChange = true;
+    else if (arg === "--json") jsonOutput = true;
+    else if (arg.startsWith("-")) throw new Error(`Unknown option for "${subcmd}": ${arg}`);
+    else if (!target) target = arg;
+    else throw new Error(`Unexpected positional argument: ${arg}`);
+  }
+
+  if (!target) {
+    throw new Error(`Usage: prozen ${subcmd} <document.qmd|sessionId> [options]`);
+  }
+
+  if (subcmd === "publish") {
+    const resolvedDoc = resolve(target);
+    let reuseHtmlPath: string | undefined;
+    if (reuseHtmlFlag) {
+      reuseHtmlPath = reuseHtmlExplicit
+        ? resolve(reuseHtmlExplicit)
+        : join(dirname(resolvedDoc), `${basename(resolvedDoc, extname(resolvedDoc))}.html`);
+    }
+
+    const res = await publishToRelay({
+      docPath: resolvedDoc,
+      relay: { relayUrl, hostToken, cfAccessClientId, cfAccessClientSecret },
+      sessionId,
+      update,
+      title,
+      message,
+      branchId,
+      updateAllBranches,
+      access:
+        accessSpecified || !update
+          ? {
+              hostEmail,
+              editors,
+              commenters,
+              viewers,
+              editToken,
+              commentToken,
+              viewToken,
+              requireToken,
+              expiresAt: expiresAt ?? null,
+            }
+          : undefined,
+      generateTokens,
+      reuseHtmlPath,
+      forceRender,
+      fullRender,
+      renderCmd,
+      useCache,
+      cacheLoc,
+      quartoBin,
+      extraQuartoArgs,
+      onLog: (line) => console.error(`[prozen] ${line}`),
+    });
+
+    console.log(
+      `[prozen] ${res.mode === "created" ? "Published" : "Updated"} session "${res.sessionId}" ` +
+        `(rev ${res.revision.id}, ${res.watchedFiles.length} .qmd file(s), ` +
+        `${res.totalAssets} allowlisted asset(s): ${res.uploadedAssets} uploaded, ${res.skippedAssets} cached)`,
+    );
+    if (res.updatedBranches && res.updatedBranches.length > 0) {
+      console.log(`[prozen] Refreshed Pass-1 HTML on branch(es): ${res.updatedBranches.join(", ")} (collaborator prose preserved)`);
+    }
+    console.log(`  Session URL: ${res.shareUrl}`);
+    if (res.editUrl) console.log(`  Editor URL:    ${res.editUrl}`);
+    if (res.commentUrl) console.log(`  Commenter URL: ${res.commentUrl}`);
+    if (res.viewUrl) console.log(`  Viewer URL:    ${res.viewUrl}`);
+    return;
+  }
+
+  if (subcmd === "pull") {
+    const res = await pullFromRelay({
+      target,
+      relay: {
+        relayUrl: relayUrl || undefined,
+        hostToken: hostToken || undefined,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      },
+      branchId,
+      revId,
+      dryRun,
+      allowUnsafe,
+      createJjChange,
+      onLog: (line) => console.error(`[prozen] ${line}`),
+    });
+
+    console.log(
+      `[prozen] ${dryRun ? "Dry-run pull" : "Pulled"} ${res.sessionId} (${res.branchId}@${res.revisionId})`,
+    );
+    if (res.authors.length > 0) {
+      console.log(`[prozen] Contributors: ${res.authors.join(", ")}`);
+    }
+    if (res.jjChangeCreated) {
+      console.log(`[prozen] Created new jj change before applying pulled edits.`);
+    }
+    if (res.changedFiles.length === 0) {
+      console.log("[prozen] No prose changes relative to local files.");
+    } else {
+      for (const f of res.files) {
+        if (!f.changed) continue;
+        console.log(
+          `\n--- ${f.file} (+${f.stats.added}/-${f.stats.removed}${f.hasConflicts ? `, ${f.conflictCount} CONFLICT(S)` : ""}) ---`,
+        );
+        console.log(f.diff);
+      }
+      if (!dryRun) {
+        console.log(`\n[prozen] Updated ${res.changedFiles.length} file(s) on disk.`);
+      }
+      if (res.conflictedFiles.length > 0) {
+        console.warn(
+          `[prozen] WARNING: Merge conflict markers inserted in: ${res.conflictedFiles.join(", ")}`,
+        );
+      }
+    }
+    if (res.comments.length > 0) {
+      const open = res.comments.filter((c) => !c.resolved);
+      console.log(
+        `[prozen] Comments on branch: ${open.length} open, ${res.comments.length - open.length} resolved`,
+      );
+      for (const c of open) {
+        console.log(`  • [${c.file}] "${c.exactQuote}" — ${c.author.name}: ${c.body}`);
+      }
+    }
+    return;
+  }
+
+  if (subcmd === "log") {
+    const history = await fetchRelayLog({
+      target,
+      relay: {
+        relayUrl: relayUrl || undefined,
+        hostToken: hostToken || undefined,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      },
+    });
+    if (jsonOutput) {
+      console.log(JSON.stringify(history, null, 2));
+    } else {
+      console.log(formatRevisionTreeAscii(history));
+    }
+    return;
+  }
+
+  if (subcmd === "revoke") {
+    const res = await revokeRelaySession({
+      target,
+      relay: {
+        relayUrl: relayUrl || undefined,
+        hostToken: hostToken || undefined,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      },
+    });
+    console.log(`[prozen] Revoked remote session "${res.sessionId}". Collaborator links are now disabled.`);
+  }
+}
+
 async function main(): Promise<void> {
+  const rawArgv = process.argv.slice(2);
+  const first = rawArgv[0];
+  if (first === "publish" || first === "pull" || first === "log" || first === "revoke") {
+    await runRelaySubcommand(first, rawArgv.slice(1));
+    return;
+  }
+
   let args: CliArgs;
   try {
-    args = parseCliArgs(process.argv.slice(2));
+    args = parseCliArgs(rawArgv);
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
