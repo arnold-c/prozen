@@ -2,9 +2,12 @@ import {
   type CompletionSource,
   acceptCompletion,
   autocompletion,
+  clearSnippet,
   closeCompletion,
   completionKeymap,
   completionStatus,
+  nextSnippetField,
+  prevSnippetField,
   startCompletion,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, indentWithTab } from "@codemirror/commands";
@@ -48,6 +51,7 @@ import {
   scanInlineExecutions,
 } from "@prozen/shared";
 import { createProzenCompletionSources } from "./autocomplete.ts";
+import { katexMathCompletionSource } from "./katex-autocomplete.ts";
 import type { EditorCursorSnapshot } from "./preview-cursor.ts";
 
 export const LOCAL_EDIT_ORIGIN = Symbol("prozen:local-block-edit");
@@ -437,6 +441,7 @@ export class ProzenBlockEditor {
         currentFile: this.file,
         getManifest: options.getManifest ?? (() => null),
       }),
+      katexMathCompletionSource,
       ...(options.extraCompletionSources ?? []),
     ];
 
@@ -445,7 +450,11 @@ export class ProzenBlockEditor {
         ...completionKeymap,
         {
           key: "Tab",
-          run: acceptCompletion,
+          run: (view) => acceptCompletion(view) || nextSnippetField(view),
+        },
+        {
+          key: "Shift-Tab",
+          run: prevSnippetField,
         },
       ]),
     );
@@ -456,6 +465,9 @@ export class ProzenBlockEditor {
         run: (view) => {
           if (completionStatus(view.state) !== null) {
             return closeCompletion(view);
+          }
+          if (clearSnippet(view)) {
+            return true;
           }
           this.onClose();
           return true;
