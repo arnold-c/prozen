@@ -279,6 +279,11 @@ prozen ls
 prozen publish paper.qmd --update --render -m "Updated model figures"
 # (Tip: pass --reuse-html instead of --render if you already rendered paper.html.)
 
+# Force-sync local `.qmd` files onto the target branch when remote prose conflicts or diverges
+# (non-destructive: auto-checkpoints prior remote state into revision history first;
+# targets `main` or `--branch <name>` by default—add `--all-branches` to overwrite every branch):
+prozen publish paper.qmd --update --overwrite --render -m "Sync local .qmd fixes"
+
 # Inspect or update a live session's roles, branch scopes, history & comment privileges
 # without re-rendering Quarto (connected tabs whose permissions change auto-reconnect):
 prozen access paper.qmd
@@ -386,6 +391,7 @@ prozen access paper.qmd --remove dave@uni.edu                          # remove 
 - **Live updates without re-rendering (`prozen access`):** Changes take effect immediately on the relay. Connected collaborators whose role, branch scope, history access, or comment level changed are automatically reconnected so their browser UI reflects the new permissions right away; unaffected collaborators (such as editors actively typing) remain connected without interruption.
 - **Merging & resetting overrides:** Running `prozen access paper.qmd --grant bob@uni.edu:resolve` merges into Bob's existing override rather than erasing his previously granted `branches=all`. Run `prozen access paper.qmd --reset-grant bob@uni.edu` (or `--reset-grant all`) to clear overrides back to session role defaults.
 - **Preserving allowlists on `prozen publish --update`:** Passing a partial access flag during a Pass-1 refresh (e.g. `prozen publish paper.qmd --update --commenter-all-branches`) updates only the specified field(s) without wiping existing `--editors`, `--commenters`, `--viewers`, or per-user overrides.
+- **Resolving `.qmd` conflicts & diverged prose (`--overwrite`):** Plain `prozen publish --update` performs a 3-way merge to preserve collaborator prose and never silently overwrites conflicting lines (reporting any conflicts or diverged remote files in CLI output, and pruning `.qmd` includes removed locally). When you intentionally want your local `.qmd` files to supersede remote prose—for example after pulling and resolving conflicts locally, or fixing a corrupted inline expression—pass `--update --overwrite`. It auto-checkpoints any unsaved remote edits into revision history first (so rollback remains non-destructive) and overwrites only the target branch (`main`, or `--branch <name>`) while keeping other branches prose-preserving unless you also pass `--all-branches`.
 - **Non-`main` branch allowlists:** If a collaborator is granted only specific non-`main` branch(es) (e.g. `--grant carol@uni.edu:commenter,branches=reviewer-pass`), opening the bare session URL `/s/<session-id>` automatically lands them on their first permitted branch (`reviewer-pass`), while requests to `main` or any other branch return `403`.
 - **Inspecting or scripting policies:** Run `prozen access paper.qmd` for a formatted summary (including active role defaults and every per-collaborator override), or `prozen access paper.qmd --json` for machine-readable output.
 
