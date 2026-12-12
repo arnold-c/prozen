@@ -1,5 +1,6 @@
 ---
 import "../styles/global.css";
+import SearchModal from "../components/SearchModal.astro";
 
 export interface TocItem {
   id: string;
@@ -77,6 +78,31 @@ const hasToc = toc.length > 0;
             CLI
           </a>
           <a href={repoUrl} target="_blank" rel="noreferrer" class="hide-sm">GitHub</a>
+          <button
+            type="button"
+            class="search-trigger"
+            id="search-trigger"
+            aria-label="Search documentation"
+            aria-keyshortcuts="Meta+K Control+K"
+            title="Search docs (⌘K / Ctrl+K)"
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="8"></circle>
+              <path d="m21 21-4.3-4.3"></path>
+            </svg>
+            <span class="search-trigger-label">Search</span>
+            <kbd class="search-trigger-kbd" id="search-trigger-kbd">⌘K</kbd>
+          </button>
           <button
             type="button"
             class="theme-toggle"
@@ -202,6 +228,8 @@ const hasToc = toc.length > 0;
         </div>
       </div>
     </footer>
+
+    <SearchModal />
 
     <script>
       const toggle = document.getElementById("theme-toggle");

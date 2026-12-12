@@ -1,0 +1,657 @@
+---
+// Cmd+K / Ctrl+K documentation search modal
+---
+
+<div
+  class="search-backdrop"
+  id="search-modal"
+  hidden
+  role="dialog"
+  aria-modal="true"
+  aria-label="Search documentation"
+>
+  <div class="search-dialog" role="document">
+    <div class="search-header">
+      <svg
+        class="search-header-icon"
+        width="17"
+        height="17"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <circle cx="11" cy="11" r="8"></circle>
+        <path d="m21 21-4.3-4.3"></path>
+      </svg>
+      <input
+        id="search-input"
+        class="search-input"
+        type="search"
+        role="combobox"
+        aria-expanded="true"
+        aria-controls="search-results"
+        aria-autocomplete="list"
+        placeholder="Search docs, commands, flags, env vars…"
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <button
+        type="button"
+        class="search-clear-btn"
+        id="search-clear"
+        aria-label="Clear search"
+        hidden
+      >
+        Clear
+      </button>
+      <button
+        type="button"
+        class="search-esc-btn"
+        id="search-close"
+        aria-label="Close search"
+        title="Close (Esc)"
+      >
+        Esc
+      </button>
+    </div>
+
+    <div class="search-filters" id="search-filters" role="tablist" aria-label="Filter search results" hidden>
+      <button type="button" class="search-filter-pill active" role="tab" aria-selected="true" data-search-cat="All">
+        All
+      </button>
+      <button type="button" class="search-filter-pill" role="tab" aria-selected="false" data-search-cat="Guide">
+        Guides
+      </button>
+      <button type="button" class="search-filter-pill" role="tab" aria-selected="false" data-search-cat="Command">
+        Commands
+      </button>
+      <button type="button" class="search-filter-pill" role="tab" aria-selected="false" data-search-cat="Flag">
+        Flags
+      </button>
+      <button type="button" class="search-filter-pill" role="tab" aria-selected="false" data-search-cat="Env">
+        Env
+      </button>
+      <button type="button" class="search-filter-pill" role="tab" aria-selected="false" data-search-cat="Editor">
+        Editors
+      </button>
+    </div>
+
+    <div class="search-body" id="search-body">
+      <div class="search-status" id="search-status" aria-live="polite" hidden></div>
+      <ul class="search-results" id="search-results" role="listbox" aria-label="Search results"></ul>
+    </div>
+
+    <div class="search-footer">
+      <div class="search-hints" aria-hidden="true">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+        <span><kbd>↵</kbd> open</span>
+        <span class="hide-sm"><kbd id="search-mod-enter">⌘</kbd><kbd>↵</kbd> new tab</span>
+        <span><kbd>esc</kbd> close</span>
+      </div>
+      <span class="search-count" id="search-count"></span>
+    </div>
+  </div>
+</div>
+
+<script>
+  import type { SearchCategory, SearchEntry } from "../lib/search-index";
+  import {
+    QUICK_LINKS,
+    escapeHtml,
+    highlightMatches,
+    searchDocs,
+    type CategoryFilter,
+  } from "../lib/search-engine";
+
+  interface DisplayItem {
+    id: string;
+    title: string;
+    section: string;
+    url: string;
+    category: SearchCategory;
+    snippet: string;
+    mono?: boolean;
+    groupLabel?: string;
+  }
+
+  const RECENT_KEY = "prozen-search-recent-v1";
+  const MAX_RECENT = 4;
+
+  const modal = document.getElementById("search-modal");
+  const triggerBtn = document.getElementById("search-trigger");
+  const input = document.getElementById("search-input") as HTMLInputElement | null;
+  const clearBtn = document.getElementById("search-clear") as HTMLButtonElement | null;
+  const closeBtn = document.getElementById("search-close") as HTMLButtonElement | null;
+  const filtersBar = document.getElementById("search-filters");
+  const filterBtns = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("[data-search-cat]"),
+  );
+  const resultsEl = document.getElementById("search-results");
+  const statusEl = document.getElementById("search-status");
+  const countEl = document.getElementById("search-count");
+  const triggerKbd = document.getElementById("search-trigger-kbd");
+  const modEnterKbd = document.getElementById("search-mod-enter");
+
+  // Adapt shortcut hint for macOS vs Windows/Linux
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(
+      (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData
+        ?.platform || navigator.platform || navigator.userAgent,
+    );
+  if (!isMac) {
+    if (triggerKbd) triggerKbd.textContent = "Ctrl K";
+    if (modEnterKbd) modEnterKbd.textContent = "Ctrl";
+  }
+
+  let indexCache: SearchEntry[] | null = null;
+  let indexPromise: Promise<SearchEntry[]> | null = null;
+  let loadError = false;
+  let activeCategory: CategoryFilter = "All";
+  let currentItems: DisplayItem[] = [];
+  let activeIndex = 0;
+  let lastFocused: HTMLElement | null = null;
+
+  function loadRecent(): DisplayItem[] {
+    try {
+      const raw = localStorage.getItem(RECENT_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (item): item is DisplayItem =>
+          item &&
+          typeof item.title === "string" &&
+          typeof item.url === "string" &&
+          typeof item.section === "string",
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  function saveRecent(item: DisplayItem) {
+    try {
+      const existing = loadRecent().filter((r) => r.url !== item.url);
+      const next: DisplayItem[] = [
+        {
+          id: `recent:${item.url}`,
+          title: item.title,
+          section: item.section,
+          url: item.url,
+          category: item.category,
+          snippet: item.snippet,
+          mono: item.mono,
+        },
+        ...existing,
+      ].slice(0, MAX_RECENT);
+      localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function fetchIndex(): Promise<SearchEntry[]> {
+    if (indexCache) return Promise.resolve(indexCache);
+    if (indexPromise) return indexPromise;
+    loadError = false;
+    indexPromise = fetch("/search-index.json")
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<SearchEntry[]>;
+      })
+      .then((data) => {
+        indexCache = Array.isArray(data) ? data : [];
+        return indexCache;
+      })
+      .catch(() => {
+        loadError = true;
+        indexPromise = null;
+        return [];
+      });
+    return indexPromise;
+  }
+
+  function updateCategoryCounts(query: string) {
+    if (!indexCache || !query.trim()) {
+      for (const btn of filterBtns) {
+        const cat = btn.getAttribute("data-search-cat") as CategoryFilter;
+        const baseLabel =
+          cat === "All"
+            ? "All"
+            : cat === "Guide"
+              ? "Guides"
+              : cat === "Command"
+                ? "Commands"
+                : cat === "Flag"
+                  ? "Flags"
+                  : cat === "Env"
+                    ? "Env"
+                    : "Editors";
+        btn.textContent = baseLabel;
+        btn.classList.toggle("active", cat === activeCategory);
+        btn.setAttribute("aria-selected", String(cat === activeCategory));
+      }
+      return;
+    }
+
+    const allHits = searchDocs(indexCache, query, { category: "All", limit: 300 });
+    const counts: Record<CategoryFilter, number> = {
+      All: allHits.length,
+      Guide: 0,
+      Command: 0,
+      Flag: 0,
+      Env: 0,
+      Editor: 0,
+    };
+    for (const h of allHits) {
+      counts[h.entry.category]++;
+    }
+
+    for (const btn of filterBtns) {
+      const cat = btn.getAttribute("data-search-cat") as CategoryFilter;
+      const baseLabel =
+        cat === "All"
+          ? "All"
+          : cat === "Guide"
+            ? "Guides"
+            : cat === "Command"
+              ? "Commands"
+              : cat === "Flag"
+                ? "Flags"
+                : cat === "Env"
+                  ? "Env"
+                  : "Editors";
+      btn.innerHTML = `${baseLabel} <span class="search-pill-count">${counts[cat]}</span>`;
+      btn.classList.toggle("active", cat === activeCategory);
+      btn.setAttribute("aria-selected", String(cat === activeCategory));
+    }
+  }
+
+  function categoryClass(cat: SearchCategory): string {
+    switch (cat) {
+      case "Command":
+        return "is-cmd";
+      case "Flag":
+        return "is-flag";
+      case "Env":
+        return "is-env";
+      case "Editor":
+        return "is-editor";
+      default:
+        return "is-guide";
+    }
+  }
+
+  function renderItems(query: string) {
+    if (!resultsEl || !statusEl || !countEl) return;
+
+    const trimmed = query.trim();
+    if (clearBtn) clearBtn.hidden = trimmed.length === 0;
+    if (filtersBar) filtersBar.hidden = trimmed.length === 0;
+
+    if (!trimmed) {
+      statusEl.hidden = true;
+      const recent = loadRecent();
+      const items: DisplayItem[] = [];
+
+      recent.forEach((r, idx) => {
+        items.push({
+          ...r,
+          id: `recent-${idx}`,
+          groupLabel: idx === 0 ? "Recent" : undefined,
+        });
+      });
+
+      QUICK_LINKS.forEach((q, idx) => {
+        items.push({
+          id: `quick-${idx}`,
+          title: q.title,
+          section: q.section,
+          url: q.url,
+          category: q.category,
+          snippet: q.excerpt,
+          mono: q.mono,
+          groupLabel: idx === 0 ? "Jump to" : undefined,
+        });
+      });
+
+      currentItems = items;
+      activeIndex = 0;
+      countEl.textContent = indexCache ? `${indexCache.length} indexed items` : "";
+      paintList("");
+      return;
+    }
+
+    if (!indexCache) {
+      currentItems = [];
+      resultsEl.innerHTML = "";
+      statusEl.hidden = false;
+      statusEl.textContent = loadError
+        ? "Could not load search index. Please try again."
+        : "Loading documentation index…";
+      countEl.textContent = "";
+      return;
+    }
+
+    updateCategoryCounts(trimmed);
+    const hits = searchDocs(indexCache, trimmed, {
+      category: activeCategory,
+      limit: 30,
+    });
+
+    currentItems = hits.map((h, idx) => ({
+      id: `hit-${idx}`,
+      title: h.entry.title,
+      section: h.entry.section,
+      url: h.entry.url,
+      category: h.entry.category,
+      snippet: h.snippet,
+      mono: h.entry.mono,
+    }));
+
+    activeIndex = 0;
+
+    if (currentItems.length === 0) {
+      resultsEl.innerHTML = "";
+      statusEl.hidden = false;
+      statusEl.innerHTML =
+        activeCategory !== "All"
+          ? `No <strong>${escapeHtml(activeCategory)}</strong> matches for “${escapeHtml(trimmed)}”. <button type="button" class="search-reset-cat" id="search-reset-cat">Search all categories</button>`
+          : `No documentation matches “${escapeHtml(trimmed)}”. Try a command name, flag (e.g. <code>--grant</code>), or topic like <code>cloudflare</code> or <code>katex</code>.`;
+      countEl.textContent = "0 results";
+      const resetCatBtn = document.getElementById("search-reset-cat");
+      resetCatBtn?.addEventListener("click", () => {
+        activeCategory = "All";
+        renderItems(input?.value || "");
+        input?.focus();
+      });
+      return;
+    }
+
+    statusEl.hidden = true;
+    countEl.textContent = `${currentItems.length}${hits.length >= 30 ? "+" : ""} result${currentItems.length === 1 ? "" : "s"}`;
+    paintList(trimmed);
+  }
+
+  function paintList(query: string) {
+    if (!resultsEl) return;
+
+    const parts: string[] = [];
+    currentItems.forEach((item, idx) => {
+      if (item.groupLabel) {
+        parts.push(`<li class="search-group-label" role="presentation">${escapeHtml(item.groupLabel)}</li>`);
+      }
+      const isActive = idx === activeIndex;
+      const optionId = `search-opt-${idx}`;
+      const titleHtml = query ? highlightMatches(item.title, query) : escapeHtml(item.title);
+      const snippetHtml = query ? highlightMatches(item.snippet, query) : escapeHtml(item.snippet);
+      const sectionHtml = query ? highlightMatches(item.section, query) : escapeHtml(item.section);
+
+      parts.push(`
+        <li role="presentation">
+          <a
+            id="${optionId}"
+            class="search-item${isActive ? " is-active" : ""}"
+            href="${escapeHtml(item.url)}"
+            role="option"
+            aria-selected="${isActive}"
+            data-search-index="${idx}"
+          >
+            <div class="search-item-main">
+              <div class="search-item-meta">
+                <span class="search-badge ${categoryClass(item.category)}">${escapeHtml(item.category)}</span>
+                <span class="search-item-section">${sectionHtml}</span>
+              </div>
+              <div class="search-item-title${item.mono ? " is-mono" : ""}">${titleHtml}</div>
+              ${item.snippet ? `<div class="search-item-snippet">${snippetHtml}</div>` : ""}
+            </div>
+            <span class="search-item-enter" aria-hidden="true">↵</span>
+          </a>
+        </li>
+      `);
+    });
+
+    resultsEl.innerHTML = parts.join("");
+    syncAriaActive();
+  }
+
+  function syncAriaActive() {
+    if (!input || !resultsEl) return;
+    if (currentItems.length === 0) {
+      input.removeAttribute("aria-activedescendant");
+      return;
+    }
+    const activeId = `search-opt-${activeIndex}`;
+    input.setAttribute("aria-activedescendant", activeId);
+
+    const links = resultsEl.querySelectorAll<HTMLAnchorElement>(".search-item");
+    links.forEach((link) => {
+      const idx = Number(link.getAttribute("data-search-index"));
+      const isActive = idx === activeIndex;
+      link.classList.toggle("is-active", isActive);
+      link.setAttribute("aria-selected", String(isActive));
+      if (isActive) {
+        link.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function flashTargetElement(el: HTMLElement) {
+    el.classList.remove("search-target-flash");
+    void el.offsetWidth;
+    el.classList.add("search-target-flash");
+    setTimeout(() => el.classList.remove("search-target-flash"), 1600);
+  }
+
+  function navigateToItem(item: DisplayItem, newTab = false) {
+    saveRecent(item);
+    if (newTab) {
+      window.open(item.url, "_blank", "noopener,noreferrer");
+      return;
+    }
+
+    const targetUrl = new URL(item.url, window.location.origin);
+    const normalizePath = (p: string) => (p.endsWith("/") ? p : `${p}/`);
+    const samePage =
+      normalizePath(targetUrl.pathname) === normalizePath(window.location.pathname);
+
+    closeModal();
+
+    if (samePage && targetUrl.hash) {
+      const id = decodeURIComponent(targetUrl.hash.slice(1));
+      const el = document.getElementById(id);
+      if (el) {
+        const cliFilterClear = document.getElementById("cli-filter-clear") as HTMLButtonElement | null;
+        if (el.hidden && cliFilterClear && !cliFilterClear.hidden) {
+          cliFilterClear.click();
+        }
+        history.pushState(null, "", targetUrl.hash);
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        flashTargetElement(el);
+        return;
+      }
+    }
+
+    window.location.assign(item.url);
+  }
+
+  function openModal() {
+    if (!modal || !input) return;
+    if (!modal.hidden) {
+      input.focus();
+      input.select();
+      return;
+    }
+    lastFocused = document.activeElement as HTMLElement | null;
+    modal.hidden = false;
+    document.documentElement.classList.add("search-open");
+    activeCategory = "All";
+    renderItems(input.value);
+    requestAnimationFrame(() => {
+      input.focus();
+      input.select();
+    });
+
+    fetchIndex().then(() => {
+      if (!modal.hidden) {
+        renderItems(input.value);
+      }
+    });
+  }
+
+  function closeModal() {
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    document.documentElement.classList.remove("search-open");
+    if (lastFocused && typeof lastFocused.focus === "function") {
+      lastFocused.focus();
+    }
+    lastFocused = null;
+  }
+
+  // Trigger button click & prefetch on hover/focus
+  triggerBtn?.addEventListener("click", openModal);
+  triggerBtn?.addEventListener("pointerenter", () => {
+    void fetchIndex();
+  }, { once: true });
+  triggerBtn?.addEventListener("focus", () => {
+    void fetchIndex();
+  }, { once: true });
+
+  closeBtn?.addEventListener("click", closeModal);
+
+  clearBtn?.addEventListener("click", () => {
+    if (!input) return;
+    input.value = "";
+    activeCategory = "All";
+    renderItems("");
+    input.focus();
+  });
+
+  // Backdrop click closes modal
+  modal?.addEventListener("click", (event) => {
+    if (event.target === modal) {
+      closeModal();
+    }
+  });
+
+  // Category filter clicks
+  for (const btn of filterBtns) {
+    btn.addEventListener("click", () => {
+      const cat = btn.getAttribute("data-search-cat") as CategoryFilter | null;
+      if (!cat) return;
+      activeCategory = cat;
+      renderItems(input?.value || "");
+      input?.focus();
+    });
+  }
+
+  // Live typing
+  input?.addEventListener("input", () => {
+    renderItems(input.value);
+  });
+
+  // Mouse hover selects item; click navigates cleanly
+  resultsEl?.addEventListener("pointermove", (event) => {
+    const link = (event.target as HTMLElement | null)?.closest<HTMLAnchorElement>(".search-item");
+    if (!link) return;
+    const idx = Number(link.getAttribute("data-search-index"));
+    if (!Number.isNaN(idx) && idx !== activeIndex) {
+      activeIndex = idx;
+      syncAriaActive();
+    }
+  });
+
+  resultsEl?.addEventListener("click", (event) => {
+    const link = (event.target as HTMLElement | null)?.closest<HTMLAnchorElement>(".search-item");
+    if (!link) return;
+    const idx = Number(link.getAttribute("data-search-index"));
+    const item = currentItems[idx];
+    if (!item) return;
+
+    // Preserve native cmd/ctrl/shift/middle-click open-in-new-tab behavior
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      saveRecent(item);
+      return;
+    }
+
+    event.preventDefault();
+    navigateToItem(item, false);
+  });
+
+  // Global keyboard shortcuts (Cmd+K / Ctrl+K, '/', and modal navigation)
+  document.addEventListener("keydown", (event) => {
+    const isOpen = modal ? !modal.hidden : false;
+
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      if (isOpen) {
+        closeModal();
+      } else {
+        openModal();
+      }
+      return;
+    }
+
+    // '/' opens search when not typing in an editable field
+    if (
+      !isOpen &&
+      event.key === "/" &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      const target = event.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+      if (!isEditable) {
+        event.preventDefault();
+        openModal();
+      }
+      return;
+    }
+
+    if (!isOpen) return;
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeModal();
+      return;
+    }
+
+    if (event.key === "ArrowDown" || (event.ctrlKey && event.key.toLowerCase() === "n")) {
+      if (currentItems.length > 0) {
+        event.preventDefault();
+        activeIndex = (activeIndex + 1) % currentItems.length;
+        syncAriaActive();
+      }
+      return;
+    }
+
+    if (event.key === "ArrowUp" || (event.ctrlKey && event.key.toLowerCase() === "p")) {
+      if (currentItems.length > 0) {
+        event.preventDefault();
+        activeIndex = (activeIndex - 1 + currentItems.length) % currentItems.length;
+        syncAriaActive();
+      }
+      return;
+    }
+
+    if (event.key === "Enter" && document.activeElement === input) {
+      const item = currentItems[activeIndex];
+      if (item) {
+        event.preventDefault();
+        navigateToItem(item, event.metaKey || event.ctrlKey);
+      }
+    }
+  });
+</script>
