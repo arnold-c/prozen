@@ -64,6 +64,16 @@ const toc: TocItem[] = [
         label="Self-hosted relay"
         code={`prozen relay serve \\\n  --port 8787 \\\n  --data-dir ./prozen-data \\\n  --token "<strong-secret>"\n\n# Or export a Docker + Caddy bundle:\nprozen relay export docker --domain prozen.yourdomain.com`}
       />
+
+      <p class="muted" style="font-size: 0.9rem;">
+        Looking for every flag on <a href="/cli/#relay-deploy"><code>relay deploy</code></a>,{" "}
+        <a href="/cli/#relay-serve"><code>relay serve</code></a>,{" "}
+        <a href="/cli/#relay-secrets"><code>relay secrets</code></a>,{" "}
+        <a href="/cli/#relay-reset"><code>relay reset</code></a>,{" "}
+        <a href="/cli/#relay-destroy"><code>relay destroy</code></a>, or{" "}
+        <a href="/cli/#relay-export"><code>relay export</code></a>? See the{" "}
+        <a href="/cli/#relay-admin">complete CLI reference</a>.
+      </p>
     </section>
 
     <section id="commands" class="article-section">
@@ -98,6 +108,15 @@ prozen pull paper.qmd --git    # or --jj, or --all-branches
 # 5. Revoke (or later restore) remote access
 prozen revoke paper.qmd`}
       />
+
+      <p class="muted" style="font-size: 0.9rem;">
+        Full option tables for <a href="/cli/#publish"><code>publish</code></a>,{" "}
+        <a href="/cli/#update"><code>update</code></a>, <a href="/cli/#ls"><code>ls</code></a>,{" "}
+        <a href="/cli/#pull"><code>pull</code></a>, <a href="/cli/#log"><code>log</code></a>,{" "}
+        <a href="/cli/#access"><code>access</code></a>, <a href="/cli/#revoke"><code>revoke</code></a>,
+        and <a href="/cli/#restore"><code>restore</code></a> are on the{" "}
+        <a href="/cli/#remote-collab">CLI reference page</a>.
+      </p>
     </section>
 
     <section id="access" class="article-section">

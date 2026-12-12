@@ -70,7 +70,10 @@ const toc: TocItem[] = [
         <a href="https://github.com/arnold-c/prozen/releases" target="_blank" rel="noreferrer">
           GitHub Releases
         </a>
-        .
+        . Both installer scripts accept optional environment variables{" "}
+        <code>PROZEN_VERSION</code> (e.g. <code>v0.1.0</code>),{" "}
+        <code>PROZEN_INSTALL_DIR</code> (default <code>~/.local/bin</code>), and{" "}
+        <code>PROZEN_REPO</code>.
       </p>
 
       <CopyCommand
@@ -96,8 +99,8 @@ const toc: TocItem[] = [
       </p>
       <CopyCommand
         id="nvim-lazy"
-        label="lazy.nvim spec"
-        code={`{\n  "arnold-c/prozen",\n  rtp = "editors/nvim",\n  ft = { "quarto", "markdown" },\n  opts = {\n    bin = "prozen",\n    scroll_sync = true,\n  },\n}`}
+        label="lazy.nvim spec (all options with defaults)"
+        code={`{\n  "arnold-c/prozen",\n  rtp = "editors/nvim",\n  ft = { "quarto", "markdown" },\n  opts = {\n    bin = "prozen",\n    debounce_ms = 50,\n    cursor_debounce_ms = 150,\n    scroll_sync = true,\n    auto_attach = true,\n  },\n}`}
       />
 
       <h3 id="positron-vscode" style="margin-top: 1.75rem;">Positron &amp; VS Code</h3>
@@ -106,7 +109,11 @@ const toc: TocItem[] = [
         <a href="https://github.com/arnold-c/prozen/releases" target="_blank" rel="noreferrer">
           GitHub Releases
         </a>{" "}
-        and install it via <strong>Extensions → Install from VSIX…</strong> or from the terminal:
+        and install it via <strong>Extensions → Install from VSIX…</strong> or from the terminal.
+        Commands: <code>Prozen: Start Preview</code>, <code>Prozen: Re-sync Preview</code>,{" "}
+        <code>Prozen: Full Quarto Render</code>, <code>Prozen: Toggle Scroll Sync</code>,{" "}
+        <code>Prozen: Stop Preview</code> (setting: <code>prozen.binaryPath</code>). See the{" "}
+        <a href="/cli/#editor-reference">CLI &amp; Editor reference</a> for full details.
       </p>
       <CopyCommand
         id="vscode-cli"

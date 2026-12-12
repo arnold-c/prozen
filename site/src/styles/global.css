@@ -164,6 +164,8 @@ pre code {
   grid-column: 3;
   position: sticky;
   top: 88px;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
   padding: clamp(3rem, 6vw, 4.75rem) 1.5rem 2rem 1.75rem;
   max-width: 245px;
   font-size: 0.82rem;
@@ -253,6 +255,7 @@ pre code {
 
 section[id],
 header[id],
+div[id],
 h2[id],
 h3[id] {
   scroll-margin-top: 84px;
@@ -966,6 +969,305 @@ tr:last-child td {
 }
 
 /* ==========================================================================
+   CLI REFERENCE PAGE
+   ========================================================================== */
+.cli-filter-bar {
+  margin-top: 1.5rem;
+  padding: 0.9rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.cli-filter-label {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 0.45rem;
+}
+
+.cli-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.cli-filter-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.5rem 0.75rem;
+  background: var(--surface-raised);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  transition: border-color 0.14s ease;
+}
+
+.cli-filter-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.cli-filter-input::placeholder {
+  color: var(--text-muted);
+}
+
+.cli-filter-status {
+  margin: 0.45rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  min-height: 1.15em;
+}
+
+.cli-index-cmd {
+  white-space: nowrap;
+  width: 220px;
+}
+
+.cli-index-cmd a {
+  text-decoration: none;
+}
+
+.cli-index-cmd a:hover code {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cli-index-alias {
+  margin-top: 0.3rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.cli-cmd-card {
+  margin-top: 2.25rem;
+  padding-top: 1.85rem;
+  border-top: 1px solid var(--border);
+}
+
+.cli-cmd-card:first-of-type {
+  margin-top: 1.75rem;
+}
+
+.cli-cmd-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.65rem;
+  margin-bottom: 0.55rem;
+}
+
+.cli-cmd-title {
+  margin: 0;
+  font-size: 1.2rem;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.45rem;
+}
+
+.cli-cmd-title code {
+  font-size: 1.02rem;
+  font-weight: 600;
+  background: var(--accent-soft);
+  border-color: transparent;
+  padding: 0.14em 0.48em;
+}
+
+.cli-anchor-link {
+  text-decoration: none;
+  font-family: var(--font-mono);
+  font-size: 0.9rem;
+  font-weight: 400;
+  color: var(--border-strong);
+}
+
+.cli-anchor-link:hover {
+  color: var(--accent);
+}
+
+.cli-alias-badge {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.cli-cmd-summary {
+  margin: 0 0 0.95rem;
+  font-size: 0.96rem;
+  color: var(--text-2);
+}
+
+.cli-usage-box {
+  display: flex;
+  align-items: baseline;
+  gap: 0.85rem;
+  padding: 0.65rem 0.9rem;
+  background: var(--code-bg);
+  border: 1px solid var(--code-border);
+  border-left: 3px solid var(--accent);
+  border-radius: 3px;
+  margin: 0 0 1rem;
+  overflow-x: auto;
+}
+
+.cli-usage-label {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.cli-usage-box pre {
+  font-size: 0.82rem;
+  color: var(--code-text);
+}
+
+.cli-notes {
+  margin: 0 0 1rem;
+  padding-left: 1.15rem;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+}
+
+.cli-notes li {
+  margin-bottom: 0.35rem;
+}
+
+.cli-subgroup {
+  margin: 1.15rem 0;
+}
+
+.cli-subgroup h4 {
+  margin: 0 0 0.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.cli-table-wrap {
+  margin: 0.45rem 0 0.85rem;
+}
+
+.cli-opt-table .col-flag {
+  width: 38%;
+  min-width: 220px;
+}
+
+.cli-flag-cell {
+  font-size: 0.86rem;
+}
+
+.cli-flag-sig {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem;
+}
+
+.cli-flag-name {
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.cli-flag-arg {
+  background: var(--frozen-soft);
+  border-color: transparent;
+  color: var(--frozen);
+  font-size: 0.8em;
+}
+
+.cli-flag-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.65rem;
+  margin-top: 0.32rem;
+}
+
+.cli-meta-tag {
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--text-muted);
+}
+
+.cli-meta-tag code {
+  font-size: 0.95em;
+  padding: 0.04em 0.28em;
+}
+
+.cli-grant-cat {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 0.25rem;
+}
+
+.cli-desc-cell {
+  font-size: 0.89rem;
+  color: var(--text-2);
+  line-height: 1.55;
+}
+
+.cli-opt-row.is-match {
+  background: var(--accent-soft);
+}
+
+.cli-shared-refs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0.85rem 0 1rem;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+}
+
+.cli-shared-label {
+  color: var(--text-muted);
+}
+
+.cli-shared-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--text-2);
+  text-decoration: none;
+  transition: border-color 0.14s ease, color 0.14s ease;
+}
+
+.cli-shared-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cli-shared-pill.is-static {
+  border-color: var(--border);
+}
+
+.cli-shared-pill code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+}
+
+/* ==========================================================================
    FOOTER
    ========================================================================== */
 .site-footer {
@@ -1035,6 +1337,18 @@ tr:last-child td {
   .detail-list li {
     grid-template-columns: 1fr;
     gap: 0.25rem;
+  }
+
+  .cli-opt-table .col-flag,
+  .cli-index-cmd {
+    width: auto;
+    min-width: 0;
+    white-space: normal;
+  }
+
+  .cli-usage-box {
+    flex-direction: column;
+    gap: 0.3rem;
   }
 
   .header-nav {

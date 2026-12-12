@@ -1,0 +1,57 @@
+---
+import type { CliOption } from "../data/cli-reference";
+import InlineCode from "./InlineCode.astro";
+
+interface Props {
+  options: CliOption[];
+  showEnv?: boolean;
+}
+
+const { options, showEnv = false } = Astro.props;
+const hasEnv = showEnv || options.some((o) => Boolean(o.env));
+---
+
+<div class="table-wrap cli-table-wrap">
+  <table class="cli-opt-table">
+    <thead>
+      <tr>
+        <th class="col-flag">Flag / Option</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      {
+        options.map((opt) => (
+          <tr
+            class="cli-opt-row"
+            data-search={`${opt.flags} ${opt.arg ?? ""} ${opt.env ?? ""} ${opt.defaultVal ?? ""} ${opt.description}`.toLowerCase()}
+          >
+            <td class="cli-flag-cell">
+              <div class="cli-flag-sig">
+                <code class="cli-flag-name">{opt.flags}</code>
+                {opt.arg && <code class="cli-flag-arg">{opt.arg}</code>}
+              </div>
+              {(opt.defaultVal || (hasEnv && opt.env)) && (
+                <div class="cli-flag-meta">
+                  {opt.defaultVal && (
+                    <span class="cli-meta-tag">
+                      default: <code>{opt.defaultVal}</code>
+                    </span>
+                  )}
+                  {opt.env && (
+                    <span class="cli-meta-tag">
+                      env: <code>{opt.env}</code>
+                    </span>
+                  )}
+                </div>
+              )}
+            </td>
+            <td class="cli-desc-cell">
+              <InlineCode text={opt.description} />
+            </td>
+          </tr>
+        ))
+      }
+    </tbody>
+  </table>
+</div>

@@ -1,0 +1,654 @@
+---
+import Layout, { type TocItem } from "../layouts/Layout.astro";
+import CopyCommand from "../components/CopyCommand.astro";
+import OptionTable from "../components/OptionTable.astro";
+import InlineCode from "../components/InlineCode.astro";
+import {
+  CLI_COMMANDS,
+  CLI_ENV_VARS,
+  GRANT_RULES,
+  NEOVIM_COMMANDS,
+  NEOVIM_OPTIONS,
+  SHARED_PASS1_OPTIONS,
+  SHARED_RELAY_CONNECTION_OPTIONS,
+  VSCODE_COMMANDS,
+  VSCODE_SETTINGS,
+  type CliCommandDoc,
+} from "../data/cli-reference";
+
+const previewCommands = CLI_COMMANDS.filter((c) => c.category === "preview");
+const collabCommands = CLI_COMMANDS.filter((c) => c.category === "collab");
+const relayCommands = CLI_COMMANDS.filter((c) => c.category === "relay");
+
+const toc: TocItem[] = [
+  { id: "index", label: "Command index" },
+  { id: "local-preview", label: "Local preview & help" },
+  ...previewCommands.map((c) => ({ id: c.id, label: c.shortLabel, depth: 3 as const })),
+  { id: "remote-collab", label: "Remote collaboration" },
+  ...collabCommands.map((c) => ({ id: c.id, label: c.shortLabel, depth: 3 as const })),
+  { id: "relay-admin", label: "Relay administration" },
+  ...relayCommands.map((c) => ({ id: c.id, label: c.shortLabel, depth: 3 as const })),
+  { id: "shared-options", label: "Shared option groups" },
+  { id: "pass1-options", label: "Pass-1 render options", depth: 3 },
+  { id: "relay-connection-options", label: "Relay connection", depth: 3 },
+  { id: "grant-rules", label: "--grant rule syntax", depth: 3 },
+  { id: "env-vars", label: "Environment variables" },
+  { id: "editor-reference", label: "Editor commands & opts" },
+];
+
+const sections: Array<{
+  id: string;
+  index: string;
+  title: string;
+  intro: string;
+  commands: CliCommandDoc[];
+}> = [
+  {
+    id: "local-preview",
+    index: "01 / Local Preview & Help",
+    title: "Local preview server & built-in help",
+    intro:
+      "Start a fast local Pass-1 + live CRDT preview server for any Quarto HTML document, or inspect nested help topics directly in your terminal.",
+    commands: previewCommands,
+  },
+  {
+    id: "remote-collab",
+    index: "02 / Remote Collaboration",
+    title: "Session lifecycle & access control",
+    intro:
+      "Publish rendered manuscripts to your Prozen Relay, refresh computations without overwriting co-author prose, manage permissions live, inspect history, and pull verified prose-only diffs.",
+    commands: collabCommands,
+  },
+  {
+    id: "relay-admin",
+    index: "03 / Relay Administration",
+    title: "Configure, host, deploy, reset & export a relay",
+    intro:
+      "Everything under `prozen relay` manages your saved profile, local secret storage, self-hosted server, or Cloudflare Workers + R2 deployment—all from the standalone binary.",
+    commands: relayCommands,
+  },
+];
+---
+
+<Layout
+  title="CLI Reference — Prozen"
+  description="Complete documentation for every Prozen command, subcommand, flag, option, --grant rule, environment variable, and editor command."
+  toc={toc}
+>
+  <article>
+    <header class="article-header">
+      <div class="meta-line">
+        <span>{CLI_COMMANDS.length} commands &amp; subcommands</span>
+        <span class="meta-sep">/</span>
+        <span>All flags, aliases &amp; defaults</span>
+        <span class="meta-sep">/</span>
+        <span>Env vars &amp; editor bridges</span>
+      </div>
+      <h1>CLI &amp; Options Reference</h1>
+      <p class="lede">
+        Every <code>prozen</code> command, subcommand, flag, alias, default value,{" "}
+        <code>--grant</code> rule, environment variable, and editor command in one place. You can
+        also inspect any command's help in your terminal with{" "}
+        <code>prozen &lt;command&gt; --help</code> or <code>prozen help [command...]</code>.
+      </p>
+
+      <div class="cli-filter-bar" role="search">
+        <label class="cli-filter-label" for="cli-filter-input">Filter commands or flags</label>
+        <div class="cli-filter-row">
+          <input
+            id="cli-filter-input"
+            type="search"
+            class="cli-filter-input"
+            placeholder="e.g. --overwrite, --grant, pass-cli, --s3-bucket, pull, PROZEN_..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="copy-btn" id="cli-filter-clear" hidden>Clear</button>
+        </div>
+        <p class="cli-filter-status muted" id="cli-filter-status" aria-live="polite"></p>
+      </div>
+    </header>
+
+    <section id="index" class="article-section" style="padding-top: 2rem;">
+      <span class="section-index">00 / Quick Index</span>
+      <h2>All commands at a glance</h2>
+      <div class="table-wrap">
+        <table class="cli-index-table">
+          <thead>
+            <tr>
+              <th>Command</th>
+              <th>Summary</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              CLI_COMMANDS.map((cmd) => (
+                <tr
+                  data-index-row
+                  data-search={`${cmd.name} ${(cmd.aliases ?? []).join(" ")} ${cmd.summary}`.toLowerCase()}
+                >
+                  <td class="cli-index-cmd">
+                    <a href={`#${cmd.id}`}>
+                      <code>{cmd.name}</code>
+                    </a>
+                    {cmd.aliases && cmd.aliases.length > 0 && (
+                      <div class="cli-index-alias">
+                        alias: <code>{cmd.aliases.join(", ")}</code>
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <InlineCode text={cmd.summary} />
+                  </td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    {
+      sections.map((sec) => (
+        <section id={sec.id} class="article-section">
+          <span class="section-index">{sec.index}</span>
+          <h2>{sec.title}</h2>
+          <p>
+            <InlineCode text={sec.intro} />
+          </p>
+
+          {sec.commands.map((cmd) => (
+            <div
+              id={cmd.id}
+              class="cli-cmd-card"
+              data-cmd-card
+              data-cmd-search={`${cmd.name} ${(cmd.aliases ?? []).join(" ")} ${cmd.summary} ${cmd.usage.join(" ")}`.toLowerCase()}
+            >
+              <div class="cli-cmd-header">
+                <h3 class="cli-cmd-title">
+                  <code>{cmd.name}</code>
+                  <a class="cli-anchor-link" href={`#${cmd.id}`} aria-label={`Link to ${cmd.name}`}>
+                    #
+                  </a>
+                </h3>
+                {cmd.aliases && cmd.aliases.length > 0 && (
+                  <span class="cli-alias-badge">
+                    alias: <code>{cmd.aliases.join(", ")}</code>
+                  </span>
+                )}
+              </div>
+
+              <p class="cli-cmd-summary">
+                <InlineCode text={cmd.summary} />
+              </p>
+
+              <div class="cli-usage-box">
+                <span class="cli-usage-label">Usage</span>
+                <pre>
+                  <code>{cmd.usage.join("\n")}</code>
+                </pre>
+              </div>
+
+              {cmd.notes && cmd.notes.length > 0 && (
+                <ul class="cli-notes">
+                  {cmd.notes.map((note) => (
+                    <li>
+                      <InlineCode text={note} />
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {cmd.subItems && (
+                <div class="cli-subgroup">
+                  <h4>{cmd.subItems.heading}</h4>
+                  <div class="table-wrap cli-table-wrap">
+                    <table class="cli-opt-table">
+                      <thead>
+                        <tr>
+                          <th class="col-flag">{cmd.subItems.keyLabel}</th>
+                          <th>Description</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {cmd.subItems.items.map((item) => (
+                          <tr
+                            class="cli-opt-row"
+                            data-search={`${item.name} ${item.aliases ?? ""} ${item.description}`.toLowerCase()}
+                          >
+                            <td class="cli-flag-cell">
+                              <code class="cli-flag-name">{item.name}</code>
+                              {item.aliases && (
+                                <div class="cli-flag-meta">
+                                  <span class="cli-meta-tag">
+                                    alias: <code>{item.aliases}</code>
+                                  </span>
+                                </div>
+                              )}
+                            </td>
+                            <td class="cli-desc-cell">
+                              <InlineCode text={item.description} />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {cmd.optionGroups.map((group) => (
+                <div class="cli-subgroup">
+                  <h4><InlineCode text={group.title} /></h4>
+                  <OptionTable options={group.options} />
+                </div>
+              ))}
+
+              {cmd.sharedGroups && cmd.sharedGroups.length > 0 && (
+                <div class="cli-shared-refs">
+                  <span class="cli-shared-label">Also accepts:</span>
+                  {cmd.sharedGroups.includes("pass1") && (
+                    <a href="#pass1-options" class="cli-shared-pill">
+                      Pass-1 Render Options ({SHARED_PASS1_OPTIONS.length})
+                    </a>
+                  )}
+                  {cmd.sharedGroups.includes("relayConn") && (
+                    <a href="#relay-connection-options" class="cli-shared-pill">
+                      Relay Connection Options ({SHARED_RELAY_CONNECTION_OPTIONS.length})
+                    </a>
+                  )}
+                  <span class="cli-shared-pill is-static">
+                    <code>-h, --help</code>
+                  </span>
+                </div>
+              )}
+
+              {!cmd.sharedGroups && cmd.id !== "preview" && cmd.id !== "help" && (
+                <div class="cli-shared-refs">
+                  <span class="cli-shared-label">Also accepts:</span>
+                  <span class="cli-shared-pill is-static">
+                    <code>-h, --help</code>
+                  </span>
+                </div>
+              )}
+
+              <CopyCommand id={`ex-${cmd.id}`} label="Examples" code={cmd.examples} />
+            </div>
+          ))}
+        </section>
+      ))
+    }
+
+    <section id="shared-options" class="article-section">
+      <span class="section-index">04 / Shared Option Groups</span>
+      <h2>Reusable flags &amp; permission rule syntax</h2>
+      <p>
+        These flag groups behave identically across every command that references them above.
+      </p>
+
+      <div id="pass1-options" class="cli-cmd-card" data-cmd-card data-cmd-search="pass-1 render options quarto cache reuse-html full-render render-cmd">
+        <div class="cli-cmd-header">
+          <h3 class="cli-cmd-title">
+            Pass-1 Render Options
+            <a class="cli-anchor-link" href="#pass1-options" aria-label="Link to Pass-1 Render Options">#</a>
+          </h3>
+        </div>
+        <p class="cli-cmd-summary">
+          Accepted by <a href="#preview"><code>prozen &lt;document.qmd&gt;</code></a>,{" "}
+          <a href="#publish"><code>prozen publish</code></a>, and{" "}
+          <a href="#update"><code>prozen update</code></a>.
+        </p>
+        <OptionTable options={SHARED_PASS1_OPTIONS} />
+      </div>
+
+      <div id="relay-connection-options" class="cli-cmd-card" data-cmd-card data-cmd-search="relay connection options url token header cf-client-id cf-client-secret">
+        <div class="cli-cmd-header">
+          <h3 class="cli-cmd-title">
+            Relay Connection Options
+            <a class="cli-anchor-link" href="#relay-connection-options" aria-label="Link to Relay Connection Options">#</a>
+          </h3>
+        </div>
+        <p class="cli-cmd-summary">
+          Accepted by <a href="#publish"><code>publish</code></a>,{" "}
+          <a href="#update"><code>update</code></a>, <a href="#ls"><code>ls</code></a>,{" "}
+          <a href="#pull"><code>pull</code></a>, <a href="#log"><code>log</code></a>,{" "}
+          <a href="#access"><code>access</code></a>, <a href="#revoke"><code>revoke</code></a>,{" "}
+          <a href="#restore"><code>restore</code></a>,{" "}
+          <a href="#relay-status"><code>relay status</code></a>,{" "}
+          <a href="#relay-reset"><code>relay reset</code></a>, and{" "}
+          <a href="#relay-destroy"><code>relay destroy</code></a>. Explicit flags override environment
+          variables, secret backends, and <code>~/.config/prozen/relay.json</code>.
+        </p>
+        <OptionTable options={SHARED_RELAY_CONNECTION_OPTIONS} showEnv={true} />
+      </div>
+
+      <div id="grant-rules" class="cli-cmd-card" data-cmd-card data-cmd-search="grant rules per-collaborator override branches history comment level own resolve moderate none">
+        <div class="cli-cmd-header">
+          <h3 class="cli-cmd-title">
+            <code>--grant &lt;email&gt;:&lt;rules&gt;</code> Rule Reference
+            <a class="cli-anchor-link" href="#grant-rules" aria-label="Link to --grant Rule Reference">#</a>
+          </h3>
+        </div>
+        <p class="cli-cmd-summary">
+          Accepted by <a href="#publish"><code>prozen publish</code></a> and{" "}
+          <a href="#access"><code>prozen access</code></a> (repeatable). Separate multiple rules
+          with <code>,</code> and multiple named branches with <code>+</code> so no shell quoting is
+          needed (e.g. <code>bob@uni.edu:commenter,branches=main+draft-1,resolve</code>).
+        </p>
+        <div class="table-wrap cli-table-wrap">
+          <table class="cli-opt-table">
+            <thead>
+              <tr>
+                <th class="col-flag">Category &amp; Tokens</th>
+                <th>Effect</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                GRANT_RULES.map((rule) => (
+                  <tr
+                    class="cli-opt-row"
+                    data-search={`--grant ${rule.category} ${rule.tokens} ${rule.effect}`.toLowerCase()}
+                  >
+                    <td class="cli-flag-cell">
+                      <div class="cli-grant-cat">{rule.category}</div>
+                      <code class="cli-flag-name">{rule.tokens}</code>
+                    </td>
+                    <td class="cli-desc-cell">
+                      <InlineCode text={rule.effect} />
+                    </td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="env-vars" class="article-section">
+      <span class="section-index">05 / Environment Variables</span>
+      <h2>CLI, path, auth &amp; installer environment variables</h2>
+      <p>
+        In addition to the variables below, every flag on{" "}
+        <a href="#relay-serve"><code>prozen relay serve</code></a> reads from its matching server
+        environment variable (<code>PORT</code>, <code>HOST</code>, <code>PROZEN_DATA_DIR</code>,{" "}
+        <code>PROZEN_HOST_SECRET</code>, <code>PROZEN_S3_*</code>, <code>PROZEN_OIDC_*</code>,{" "}
+        <code>CF_ACCESS_*</code>, <code>PROZEN_TRUSTED_*</code>), listed inline in that command's
+        tables above.
+      </p>
+
+      <div class="table-wrap">
+        <table class="cli-opt-table">
+          <thead>
+            <tr>
+              <th class="col-flag">Variable</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            {
+              CLI_ENV_VARS.map((v) => (
+                <tr
+                  class="cli-opt-row"
+                  data-env-row
+                  data-search={`${v.name} ${v.scope} ${v.defaultVal ?? ""} ${v.description}`.toLowerCase()}
+                >
+                  <td class="cli-flag-cell">
+                    <code class="cli-flag-name">{v.name}</code>
+                    <div class="cli-flag-meta">
+                      <span class="cli-meta-tag">{v.scope}</span>
+                      {v.defaultVal && (
+                        <span class="cli-meta-tag">
+                          default: <code>{v.defaultVal}</code>
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td class="cli-desc-cell">
+                    <InlineCode text={v.description} />
+                  </td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="editor-reference" class="article-section">
+      <span class="section-index">06 / Editor Integrations</span>
+      <h2>Editor plugin commands &amp; options</h2>
+      <p>
+        See <a href="/install/#editors">Install → Editor integrations</a> for installation snippets.
+      </p>
+
+      <div class="cli-cmd-card" data-cmd-card data-cmd-search="neovim nvim ProzenStart ProzenSync ProzenRender ProzenScrollSync ProzenStop ProzenStatus debounce_ms cursor_debounce_ms scroll_sync auto_attach">
+        <div class="cli-cmd-header">
+          <h3 class="cli-cmd-title">Neovim (<code>editors/nvim</code>)</h3>
+        </div>
+        <div class="cli-subgroup">
+          <h4>User Commands</h4>
+          <div class="table-wrap cli-table-wrap">
+            <table class="cli-opt-table">
+              <thead>
+                <tr>
+                  <th class="col-flag">Command</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  NEOVIM_COMMANDS.map((c) => (
+                    <tr class="cli-opt-row" data-search={`neovim ${c.command} ${c.description}`.toLowerCase()}>
+                      <td class="cli-flag-cell">
+                        <code class="cli-flag-name">{c.command}</code>
+                      </td>
+                      <td class="cli-desc-cell">
+                        <InlineCode text={c.description} />
+                      </td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="cli-subgroup">
+          <h4>Plugin Setup Options (<code>opts</code>)</h4>
+          <div class="table-wrap cli-table-wrap">
+            <table class="cli-opt-table">
+              <thead>
+                <tr>
+                  <th class="col-flag">Option</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  NEOVIM_OPTIONS.map((o) => (
+                    <tr class="cli-opt-row" data-search={`neovim ${o.option} ${o.defaultVal} ${o.description}`.toLowerCase()}>
+                      <td class="cli-flag-cell">
+                        <code class="cli-flag-name">{o.option}</code>
+                        <div class="cli-flag-meta">
+                          <span class="cli-meta-tag">
+                            default: <code>{o.defaultVal}</code>
+                          </span>
+                        </div>
+                      </td>
+                      <td class="cli-desc-cell">
+                        <InlineCode text={o.description} />
+                      </td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="cli-cmd-card" data-cmd-card data-cmd-search="vscode positron prozen.start prozen.sync prozen.render prozen.toggleScrollSync prozen.stop prozen.binaryPath">
+        <div class="cli-cmd-header">
+          <h3 class="cli-cmd-title">Positron &amp; VS Code (<code>editors/vscode</code>)</h3>
+        </div>
+        <div class="cli-subgroup">
+          <h4>Command Palette Commands</h4>
+          <div class="table-wrap cli-table-wrap">
+            <table class="cli-opt-table">
+              <thead>
+                <tr>
+                  <th class="col-flag">Command</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  VSCODE_COMMANDS.map((c) => (
+                    <tr class="cli-opt-row" data-search={`vscode positron ${c.title} ${c.id} ${c.description}`.toLowerCase()}>
+                      <td class="cli-flag-cell">
+                        <div class="cli-grant-cat">{c.title}</div>
+                        <code class="cli-flag-name">{c.id}</code>
+                      </td>
+                      <td class="cli-desc-cell">
+                        <InlineCode text={c.description} />
+                      </td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="cli-subgroup">
+          <h4>Extension Settings</h4>
+          <div class="table-wrap cli-table-wrap">
+            <table class="cli-opt-table">
+              <thead>
+                <tr>
+                  <th class="col-flag">Setting</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  VSCODE_SETTINGS.map((s) => (
+                    <tr class="cli-opt-row" data-search={`vscode positron ${s.setting} ${s.defaultVal} ${s.description}`.toLowerCase()}>
+                      <td class="cli-flag-cell">
+                        <code class="cli-flag-name">{s.setting}</code>
+                        <div class="cli-flag-meta">
+                          <span class="cli-meta-tag">
+                            default: <code>{s.defaultVal}</code>
+                          </span>
+                        </div>
+                      </td>
+                      <td class="cli-desc-cell">
+                        <InlineCode text={s.description} />
+                      </td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </article>
+
+  <script>
+    const input = document.getElementById("cli-filter-input") as HTMLInputElement | null;
+    const clearBtn = document.getElementById("cli-filter-clear") as HTMLButtonElement | null;
+    const statusEl = document.getElementById("cli-filter-status");
+    const cmdCards = Array.from(document.querySelectorAll<HTMLElement>("[data-cmd-card]"));
+    const indexRows = Array.from(document.querySelectorAll<HTMLTableRowElement>("[data-index-row]"));
+    const envRows = Array.from(document.querySelectorAll<HTMLTableRowElement>("[data-env-row]"));
+
+    function applyFilter() {
+      const q = (input?.value || "").trim().toLowerCase();
+      if (clearBtn) clearBtn.hidden = q.length === 0;
+
+      if (!q) {
+        for (const card of cmdCards) {
+          card.hidden = false;
+          card.querySelectorAll<HTMLTableRowElement>(".cli-opt-row").forEach((r) => {
+            r.hidden = false;
+            r.classList.remove("is-match");
+          });
+        }
+        for (const row of indexRows) row.hidden = false;
+        for (const row of envRows) {
+          row.hidden = false;
+          row.classList.remove("is-match");
+        }
+        if (statusEl) statusEl.textContent = "";
+        return;
+      }
+
+      const terms = q.split(/\s+/).filter(Boolean);
+      const matchesAll = (haystack: string) => terms.every((t) => haystack.includes(t));
+
+      let visibleCards = 0;
+      let matchingRows = 0;
+
+      for (const card of cmdCards) {
+        const cardHay = card.getAttribute("data-cmd-search") || "";
+        const cardSelfMatch = matchesAll(cardHay);
+        const rows = Array.from(card.querySelectorAll<HTMLTableRowElement>(".cli-opt-row"));
+        let cardRowMatches = 0;
+
+        for (const row of rows) {
+          const rowHay = `${cardHay} ${row.getAttribute("data-search") || ""}`;
+          const rowMatch = matchesAll(rowHay);
+          if (cardSelfMatch) {
+            row.hidden = false;
+            const directRowMatch = matchesAll(row.getAttribute("data-search") || "");
+            row.classList.toggle("is-match", directRowMatch);
+            if (directRowMatch) cardRowMatches++;
+          } else {
+            row.hidden = !rowMatch;
+            row.classList.toggle("is-match", rowMatch);
+            if (rowMatch) cardRowMatches++;
+          }
+        }
+
+        const showCard = cardSelfMatch || cardRowMatches > 0;
+        card.hidden = !showCard;
+        if (showCard) visibleCards++;
+        matchingRows += cardRowMatches;
+      }
+
+      for (const row of indexRows) {
+        const id = row.querySelector("a")?.getAttribute("href")?.slice(1);
+        const linkedCard = id ? document.getElementById(id) : null;
+        const idxMatch = matchesAll(row.getAttribute("data-search") || "");
+        row.hidden = !(idxMatch || (linkedCard && !linkedCard.hidden));
+      }
+
+      let matchingEnv = 0;
+      for (const row of envRows) {
+        const envMatch = matchesAll(row.getAttribute("data-search") || "");
+        row.hidden = !envMatch;
+        row.classList.toggle("is-match", envMatch);
+        if (envMatch) matchingEnv++;
+      }
+
+      if (statusEl) {
+        const total = visibleCards + matchingEnv;
+        statusEl.textContent =
+          total === 0
+            ? `No commands, flags, or environment variables match "${q}".`
+            : `Showing ${visibleCards} section(s)${matchingRows > 0 ? ` · ${matchingRows} matching option(s)` : ""}${matchingEnv > 0 ? ` · ${matchingEnv} env var(s)` : ""}.`;
+      }
+    }
+
+    input?.addEventListener("input", applyFilter);
+    clearBtn?.addEventListener("click", () => {
+      if (input) {
+        input.value = "";
+        input.focus();
+      }
+      applyFilter();
+    });
+  </script>
+</Layout>
