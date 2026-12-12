@@ -455,6 +455,32 @@
   55.01%, 100% { opacity: 0.15; }
 }
 
+/* Mirrored selection highlight inside the live rendered preview */
+::highlight(prozen-preview-selection) {
+  background-color: rgba(37, 99, 235, 0.22);
+}
+
+.prozen-preview-selection-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  z-index: 99990;
+}
+
+.prozen-preview-selection-rect {
+  position: absolute;
+  border-radius: 2px;
+  background-color: rgba(37, 99, 235, 0.22);
+  pointer-events: none;
+}
+
+[data-prozen-edit-layout="source"] .prozen-preview-selection-layer {
+  display: none !important;
+}
+
 /* Inline raw-Markdown CodeMirror editor card */
 .prozen-editor-slot {
   display: block;

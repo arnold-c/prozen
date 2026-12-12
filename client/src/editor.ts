@@ -237,9 +237,10 @@ export interface BlockEditorOptions {
   layout: EditLayoutMode;
   allowBareR?: boolean;
   user: ProzenUserIdentity;
-  initialCursor?: "start" | "end";
+  initialCursor?: "start" | "end" | number;
   onRangeChange: (range: { startLine: number; endLine: number; isEmpty: boolean }) => void;
   onCursorChange?: (snapshot: EditorCursorSnapshot) => void;
+  onDocEdit?: () => void;
   onToggleLayout: (next: EditLayoutMode) => void;
   onClose: () => void;
   onNavigateSibling?: (direction: "prev" | "next") => void;
@@ -307,10 +308,12 @@ export class ProzenBlockEditor {
   private currentRange: { startLine: number; endLine: number; isEmpty: boolean };
   private lastAnchorRel: Y.RelativePosition | null = null;
   private lastHeadRel: Y.RelativePosition | null = null;
+  private previewDrivenFocus = false;
   private destroyed = false;
 
   private readonly onRangeChange: BlockEditorOptions["onRangeChange"];
   private readonly onCursorChange?: BlockEditorOptions["onCursorChange"];
+  private readonly onDocEdit?: BlockEditorOptions["onDocEdit"];
   private readonly onToggleLayout: BlockEditorOptions["onToggleLayout"];
   private readonly onClose: BlockEditorOptions["onClose"];
   private readonly onNavigateSibling?: BlockEditorOptions["onNavigateSibling"];
@@ -324,6 +327,7 @@ export class ProzenBlockEditor {
     this.user = options.user;
     this.onRangeChange = options.onRangeChange;
     this.onCursorChange = options.onCursorChange;
+    this.onDocEdit = options.onDocEdit;
     this.onToggleLayout = options.onToggleLayout;
     this.onClose = options.onClose;
     this.onNavigateSibling = options.onNavigateSibling;
@@ -400,9 +404,17 @@ export class ProzenBlockEditor {
     });
 
     this.rootEl.appendChild(card);
+    this.rootEl.addEventListener("mousedown", () => {
+      this.previewDrivenFocus = false;
+    });
     this.updateToolbarUI();
 
-    const initialCursorPos = options.initialCursor === "start" ? 0 : initialSlice.length;
+    const initialCursorPos =
+      typeof options.initialCursor === "number"
+        ? Math.max(0, Math.min(initialSlice.length, options.initialCursor))
+        : options.initialCursor === "start"
+          ? 0
+          : initialSlice.length;
 
     const customKeymap = keymap.of([
       {
@@ -478,6 +490,7 @@ export class ProzenBlockEditor {
         remoteCursorsField,
         EditorView.lineWrapping,
         editorBaseTheme,
+        EditorView.scrollHandler.of(() => this.shouldSuppressEditorScroll()),
         EditorView.updateListener.of((update) => this.handleCmUpdate(update)),
       ],
     });
@@ -524,8 +537,15 @@ export class ProzenBlockEditor {
     };
   }
 
-  public setSelection(anchor: number, head: number = anchor): void {
+  public setSelection(
+    anchor: number,
+    head: number = anchor,
+    options?: { fromPreview?: boolean },
+  ): void {
     if (this.destroyed) return;
+    if (options?.fromPreview) {
+      this.previewDrivenFocus = true;
+    }
     const len = this.view.state.doc.length;
     const a = Math.max(0, Math.min(len, anchor));
     const h = Math.max(0, Math.min(len, head));
@@ -548,13 +568,39 @@ export class ProzenBlockEditor {
     }
   }
 
-  public focus(): void {
+  public focus(options?: { preventScroll?: boolean; sync?: boolean }): void {
     if (this.destroyed) return;
-    requestAnimationFrame(() => {
-      if (!this.destroyed) {
+    const preventScroll = Boolean(options?.preventScroll);
+    if (preventScroll) {
+      this.previewDrivenFocus = true;
+    }
+    const applyFocus = () => {
+      if (this.destroyed) return;
+      if (preventScroll) {
+        try {
+          this.view.contentDOM.focus({ preventScroll: true });
+        } catch {
+          this.view.focus();
+        }
+      } else {
         this.view.focus();
       }
-    });
+    };
+    if (options?.sync && this.view.contentDOM.isConnected) {
+      applyFocus();
+    } else {
+      requestAnimationFrame(applyFocus);
+    }
+  }
+
+  private shouldSuppressEditorScroll(): boolean {
+    if (this.previewDrivenFocus) return true;
+    if (typeof window === "undefined" || typeof this.rootEl.getBoundingClientRect !== "function") {
+      return false;
+    }
+    const rect = this.rootEl.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    return rect.bottom <= 0 || rect.top >= window.innerHeight;
   }
 
   public destroy(): void {
@@ -667,6 +713,7 @@ export class ProzenBlockEditor {
         this.publishAwareness(nextRange.startOffset, nextRange.endOffset, sel.anchor, sel.head);
         this.onRangeChange(nextState);
       }
+      this.onDocEdit?.();
       this.onCursorChange?.(this.getCursorSnapshot());
       return;
     }

@@ -21,6 +21,7 @@ import {
   encoding,
   getCommentsArray,
   getFilesMap,
+  lineRangeToOffsets,
   makeRegionId,
   splitByIncludes,
   syncProtocol,
@@ -30,7 +31,12 @@ import { LOCAL_EDIT_ORIGIN, ProzenBlockEditor } from "./editor.ts";
 import { HISTORY_KEEP_OPEN_KEY, ProzenHistoryPanel } from "./history-ui.ts";
 import { hydrateDocument, morphRegion, type HydratedState } from "./morph.ts";
 import { annotatePass1Region } from "./pass1-annotate.ts";
-import { PreviewCursorController } from "./preview-cursor.ts";
+import {
+  type DomBoundaryPoint,
+  PreviewCursorController,
+  resolveMarkdownOffsetInBlock,
+  resolveMarkdownSelectionFromPreview,
+} from "./preview-cursor.ts";
 import { type ActiveEditRange, createQuartoRenderer, renderQuartoChunk } from "./renderer.ts";
 import { ProzenTocSync } from "./toc.ts";
 import {
@@ -279,6 +285,7 @@ export class ProzenClient {
   private activeEditor: ProzenBlockEditor | null = null;
   private activeEditFile: string | null = null;
   private previewCursor = new PreviewCursorController();
+  private suppressNextPreviewClick = false;
 
   private connected = false;
   private sandboxStatusLabel: string | null = null;
@@ -1129,7 +1136,123 @@ export class ProzenClient {
     }
   }
 
+  private resolveCaretPointFromEvent(ev: MouseEvent, container: Element): DomBoundaryPoint | null {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && sel.anchorNode && container.contains(sel.anchorNode)) {
+      return { node: sel.anchorNode, offset: sel.anchorOffset };
+    }
+    if (ev.clientX !== 0 || ev.clientY !== 0) {
+      const docAny = document as Document & {
+        caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+        caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      };
+      if (typeof docAny.caretPositionFromPoint === "function") {
+        const pos = docAny.caretPositionFromPoint(ev.clientX, ev.clientY);
+        if (pos?.offsetNode && container.contains(pos.offsetNode)) {
+          return { node: pos.offsetNode, offset: pos.offset };
+        }
+      }
+      if (typeof docAny.caretRangeFromPoint === "function") {
+        const range = docAny.caretRangeFromPoint(ev.clientX, ev.clientY);
+        if (range?.startContainer && container.contains(range.startContainer)) {
+          return { node: range.startContainer, offset: range.startOffset };
+        }
+      }
+    }
+    return null;
+  }
+
+  private syncSelectionFromPreviewClick(ev: MouseEvent, target: Element): boolean {
+    if (!this.activeEditor || this.prefs.editLayout === "source") return false;
+    const previewRoot = this.getActivePreviewRoot();
+    if (!previewRoot || !previewRoot.contains(target)) return false;
+
+    const point = this.resolveCaretPointFromEvent(ev, previewRoot);
+    const resolved = resolveMarkdownSelectionFromPreview(
+      previewRoot,
+      this.activeEditor.getCursorSnapshot(),
+      { anchor: point, fallbackTarget: target },
+      {
+        allowBareR: Boolean(this.manifest?.knitrInlineR),
+        knownCitations: this.manifest?.citations,
+      },
+    );
+    if (resolved) {
+      this.activeEditor.setSelection(resolved.anchor, resolved.head, { fromPreview: true });
+    }
+    this.activeEditor.focus({ preventScroll: true, sync: true });
+    return true;
+  }
+
   private mountBlockEditing(): void {
+    // Reactive drag-selection sync: dragging across plain text inside the active rendered preview
+    // selects the matching Markdown slice in CodeMirror so typing replaces it directly.
+    // Note: ProzenCommentsPanel's mouseup listener runs first so "+ Comment" stays visible until
+    // the user starts typing replacement text (which hides it via onDocEdit).
+    document.addEventListener("mouseup", (ev) => {
+      if (!this.crdtSynced || this.isPreviewingRevision || !this.activeEditor) return;
+      if (!this.isBrowserEditActive() || this.prefs.editLayout === "source") return;
+      if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+      const previewRoot = this.getActivePreviewRoot();
+      if (!previewRoot) return;
+
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        return;
+      }
+      if (sel.toString().trim().length === 0) return;
+
+      const domRange = sel.getRangeAt(0);
+      if (
+        !previewRoot.contains(domRange.startContainer) ||
+        !previewRoot.contains(domRange.endContainer)
+      ) {
+        return;
+      }
+
+      const startPt: DomBoundaryPoint = {
+        node: domRange.startContainer,
+        offset: domRange.startOffset,
+      };
+      const endPt: DomBoundaryPoint = {
+        node: domRange.endContainer,
+        offset: domRange.endOffset,
+      };
+      const isBackward =
+        sel.anchorNode === domRange.endContainer &&
+        sel.anchorOffset === domRange.endOffset &&
+        sel.focusNode === domRange.startContainer &&
+        sel.focusOffset === domRange.startOffset;
+
+      const resolved = resolveMarkdownSelectionFromPreview(
+        previewRoot,
+        this.activeEditor.getCursorSnapshot(),
+        {
+          anchor: isBackward ? endPt : startPt,
+          focus: isBackward ? startPt : endPt,
+          fallbackTarget: ev.target as Element | null,
+        },
+        {
+          allowBareR: Boolean(this.manifest?.knitrInlineR),
+          knownCitations: this.manifest?.citations,
+        },
+      );
+      if (!resolved) return;
+
+      this.suppressNextPreviewClick = true;
+      setTimeout(() => {
+        this.suppressNextPreviewClick = false;
+      }, 0);
+
+      // Preserve the "+ Comment" button for this preview drag selection before focusing CodeMirror
+      // (it will automatically disappear as soon as the user types replacement text via onDocEdit).
+      this.commentsPanel.captureSelectionForComment(ev);
+
+      this.activeEditor.setSelection(resolved.anchor, resolved.head, { fromPreview: true });
+      this.activeEditor.focus({ preventScroll: true, sync: true });
+    });
+
     document.addEventListener("click", (ev) => {
       if (!this.crdtSynced || this.isPreviewingRevision) return;
       const canEdit = this.isBrowserEditActive();
@@ -1141,6 +1264,11 @@ export class ProzenClient {
 
       const target = ev.target as Element | null;
       if (!target) return;
+
+      if (this.suppressNextPreviewClick && target.closest(".prozen-split-preview")) {
+        this.suppressNextPreviewClick = false;
+        return;
+      }
 
       // Ignore clicks inside Prozen chrome, drawers, comment bubbles/popovers, active editor, or frozen code cells
       if (
@@ -1164,9 +1292,11 @@ export class ProzenClient {
         return;
       }
 
-      // Clicking empty padding inside the side-by-side preview pane keeps the active editor open
+      // Clicking inside the active rendered preview moves the CodeMirror cursor to the matching
+      // Markdown offset (or snaps safely to the start of equations/atoms/formatted spans) without
+      // scrolling the viewport back to the Markdown box.
       if (this.activeEditor && target.closest(".prozen-split-preview")) {
-        this.activeEditor.focus();
+        this.syncSelectionFromPreviewClick(ev, target);
         return;
       }
 
@@ -1191,16 +1321,39 @@ export class ProzenClient {
         return;
       }
 
-      // Clicking the rendered preview directly below the currently open editor in Split mode keeps it open
+      // Clicking the rendered preview directly below the currently open editor in Split mode
+      // syncs the cursor to the clicked position and keeps focus in CodeMirror without scrolling.
       if (
         this.activeEditor &&
         editable.getAttribute(MARKERS.editingTargetAttr) === "true"
       ) {
-        this.activeEditor.focus();
+        this.syncSelectionFromPreviewClick(ev, target);
         return;
       }
 
-      this.openBlockEditor(file, startLine, endLine);
+      // Resolve the clicked position inside the newly opened block so the cursor starts right there
+      let initialCursor: number | undefined;
+      const yText = getFilesMap(this.ydoc).get(file);
+      if (yText) {
+        const point = this.resolveCaretPointFromEvent(ev, editable);
+        if (point || target !== editable) {
+          const fullText = yText.toString();
+          const { startOffset, endOffset } = lineRangeToOffsets(fullText, startLine, endLine);
+          const initialSlice = fullText.slice(startOffset, endOffset);
+          const resolved = resolveMarkdownOffsetInBlock(editable, initialSlice, point, null, {
+            allowBareR: Boolean(this.manifest?.knitrInlineR),
+            knownCitations: this.manifest?.citations,
+            fallbackTarget: target,
+          });
+          if (resolved) {
+            initialCursor = resolved.anchor;
+          }
+        }
+      }
+
+      this.openBlockEditor(file, startLine, endLine, initialCursor, {
+        preventScroll: initialCursor !== undefined,
+      });
     });
   }
 
@@ -1208,7 +1361,8 @@ export class ProzenClient {
     file: string,
     startLine: number,
     endLine: number,
-    initialCursor?: "start" | "end",
+    initialCursor?: "start" | "end" | number,
+    focusOptions?: { preventScroll?: boolean },
   ): void {
     const yText = getFilesMap(this.ydoc).get(file);
     if (!yText) return;
@@ -1243,6 +1397,10 @@ export class ProzenClient {
         // Live range shifts are reflected directly via getRange() during patchFile()
       },
       onCursorChange: () => this.syncPreviewCursor(),
+      onDocEdit: () => {
+        // Hide any floating "+ Comment" button as soon as the user types replacement text
+        this.commentsPanel.hideSelectionButton();
+      },
       onToggleLayout: (next) => this.setEditLayout(next),
       onClose: () => this.closeBlockEditor(),
       onNavigateSibling: (dir) => this.navigateSiblingBlock(dir),
@@ -1255,11 +1413,12 @@ export class ProzenClient {
     // Morph the target file immediately with activeEdit set so the editor mounts into
     // its permanent `#prozen-active-editor-slot` parent before focusing (zero focus loss!).
     this.patchFile(file, yText.toString());
-    editor.focus();
+    editor.focus({ preventScroll: focusOptions?.preventScroll });
   }
 
   private closeBlockEditor(): void {
     this.previewCursor.clear();
+    this.commentsPanel.hideSelectionButton();
     if (!this.activeEditor) return;
     const prevFile = this.activeEditFile;
     this.activeEditor.destroy();
@@ -2002,7 +2161,7 @@ export class ProzenClient {
       fileReasons.push(...result.unsyncedReasons);
       morphRegion(this.hydrated, file, chunk.regionId, result.html, {
         onEditorSlotRestored: () => {
-          this.activeEditor?.focus();
+          this.activeEditor?.focus({ preventScroll: true });
         },
       });
     }

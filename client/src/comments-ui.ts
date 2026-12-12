@@ -225,7 +225,8 @@ export class ProzenCommentsPanel {
   private hidePopoverTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeRaf: number | null = null;
   private readonly onCommentsDeep: () => void;
-  private readonly onSelectionUp: () => void;
+  private readonly onSelectionUp: (ev: MouseEvent) => void;
+  private handledMouseUpEvent: Event | null = null;
   private readonly onWindowResize: () => void;
   private readonly onDocumentKeyDown: (ev: KeyboardEvent) => void;
   private readonly onDocumentClickOutsidePopover: (ev: MouseEvent) => void;
@@ -261,7 +262,11 @@ export class ProzenCommentsPanel {
     };
     getCommentsArray(this.doc).observeDeep(this.onCommentsDeep);
 
-    this.onSelectionUp = () => {
+    this.onSelectionUp = (ev: MouseEvent) => {
+      if (this.handledMouseUpEvent === ev) {
+        this.handledMouseUpEvent = null;
+        return;
+      }
       this.checkTextSelectionForComment();
     };
     document.addEventListener("mouseup", this.onSelectionUp);
@@ -436,6 +441,9 @@ export class ProzenCommentsPanel {
     btn.style.display = "none";
     btn.addEventListener("mousedown", (ev) => {
       ev.preventDefault();
+      ev.stopPropagation();
+    });
+    btn.addEventListener("mouseup", (ev) => {
       ev.stopPropagation();
     });
     btn.addEventListener("click", (ev) => {
@@ -738,8 +746,13 @@ export class ProzenCommentsPanel {
     this.renderComments();
   }
 
-  private hideSelectionButton(): void {
+  public hideSelectionButton(): void {
     this.selectionBtnEl.style.display = "none";
+  }
+
+  public captureSelectionForComment(ev?: Event): void {
+    this.handledMouseUpEvent = ev ?? null;
+    this.checkTextSelectionForComment();
   }
 
   private checkTextSelectionForComment(): void {
