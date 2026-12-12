@@ -327,6 +327,8 @@ export interface PublishToRelayOptions {
   message?: string;
   branchId?: string;
   updateAllBranches?: boolean;
+  overwriteProse?: boolean;
+  overwriteAllBranches?: boolean;
   access?: RelayAccessInput;
   generateTokens?: boolean;
   reuseHtmlPath?: string;
@@ -352,6 +354,10 @@ export interface PublishToRelayResult {
   pass1VersionId: string;
   revision: RelayRevisionSummary;
   updatedBranches?: string[];
+  overwrittenBranches?: string[];
+  removedFiles?: Array<{ branchId: string; files: string[] }>;
+  conflicts?: Array<{ branchId: string; file: string; conflictCount: number }>;
+  staleFilesByBranch?: Record<string, string[]>;
   uploadedAssets: number;
   skippedAssets: number;
   totalAssets: number;
@@ -1328,6 +1334,8 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
           message: options.message,
           branchId: options.branchId,
           updateAllBranches: options.updateAllBranches ?? true,
+          overwriteProse: options.overwriteProse,
+          overwriteAllBranches: options.overwriteAllBranches,
         }),
       },
     );
@@ -1343,6 +1351,10 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
       pass1VersionId: string;
       revision: RelayRevisionSummary;
       updatedBranches?: string[];
+      overwrittenBranches?: string[];
+      removedFiles?: Array<{ branchId: string; files: string[] }>;
+      conflicts?: Array<{ branchId: string; file: string; conflictCount: number }>;
+      staleFilesByBranch?: Record<string, string[]>;
     };
 
     const nowIso = new Date().toISOString();
@@ -1377,6 +1389,10 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
       pass1VersionId: pubJson.pass1VersionId,
       revision: pubJson.revision,
       updatedBranches: pubJson.updatedBranches,
+      overwrittenBranches: pubJson.overwrittenBranches,
+      removedFiles: pubJson.removedFiles,
+      conflicts: pubJson.conflicts,
+      staleFilesByBranch: pubJson.staleFilesByBranch,
       uploadedAssets,
       skippedAssets,
       totalAssets: Object.keys(assetManifest).length,

@@ -1064,6 +1064,8 @@ export class RelaySessionController {
         message?: string;
         branchId?: string;
         updateAllBranches?: boolean;
+        overwriteProse?: boolean;
+        overwriteAllBranches?: boolean;
       };
 
       const sessionId = body.sessionId || sessionIdFromPath || this.store.getSessionId();
@@ -1122,6 +1124,8 @@ export class RelaySessionController {
         message: body.message,
         branchId: body.branchId,
         updateAllBranches: body.updateAllBranches,
+        overwriteProse: body.overwriteProse,
+        overwriteAllBranches: body.overwriteAllBranches,
       };
       const res = this.store.publishUpdate(updInput);
       // Broadcast sync_complete so every connected collaborator browser reloads fresh Pass-1 HTML

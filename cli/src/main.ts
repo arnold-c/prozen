@@ -273,6 +273,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let sessionId: string | undefined;
   let createNew = false;
   let update = false;
+  let overwriteProse = false;
+  let allBranchesExplicit = false;
   let localOnly = false;
   let title: string | undefined;
   let message: string | undefined;
@@ -343,6 +345,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else if (arg === "--session") sessionId = nextVal(arg);
     else if (arg === "--new") createNew = true;
     else if (arg === "--update") update = true;
+    else if (arg === "--overwrite") overwriteProse = true;
     else if (arg === "--local") localOnly = true;
     else if (arg === "--title") title = nextVal(arg);
     else if (arg === "-m" || arg === "--message") message = nextVal(arg);
@@ -350,9 +353,11 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else if (arg === "--rev" || arg === "-r") revId = nextVal(arg);
     else if (arg === "--all-branches") {
       updateAllBranches = true;
+      allBranchesExplicit = true;
       pullAllBranches = true;
     } else if (arg === "--no-all-branches") {
       updateAllBranches = false;
+      allBranchesExplicit = false;
       pullAllBranches = false;
     } else if (arg === "--branch-prefix") branchPrefix = nextVal(arg);
     else if (arg === "--host-email") {
@@ -576,6 +581,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       message,
       branchId,
       updateAllBranches,
+      overwriteProse,
+      overwriteAllBranches: overwriteProse && allBranchesExplicit,
       access:
         accessSpecified || !update
           ? {
@@ -613,8 +620,47 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         `(rev ${res.revision.id}, ${res.watchedFiles.length} .qmd file(s), ` +
         `${res.totalAssets} allowlisted asset(s): ${res.uploadedAssets} uploaded, ${res.skippedAssets} cached)`,
     );
-    if (res.updatedBranches && res.updatedBranches.length > 0) {
-      console.log(`[prozen] Refreshed Pass-1 HTML on branch(es): ${res.updatedBranches.join(", ")} (collaborator prose preserved)`);
+    const overwrittenSet = new Set(res.overwrittenBranches ?? []);
+    if (overwrittenSet.size > 0) {
+      console.log(
+        `[prozen] Overwrote remote prose on branch(es): ${Array.from(overwrittenSet).join(", ")} (previous state preserved in revision history)`,
+      );
+    }
+    const preservedBranches = (res.updatedBranches ?? []).filter((b) => !overwrittenSet.has(b));
+    if (preservedBranches.length > 0) {
+      console.log(
+        `[prozen] Refreshed Pass-1 HTML on branch(es): ${preservedBranches.join(", ")} (collaborator prose preserved)`,
+      );
+    }
+    if (res.removedFiles && res.removedFiles.length > 0) {
+      for (const entry of res.removedFiles) {
+        console.log(
+          `[prozen] Pruned removed .qmd file(s) from "${entry.branchId}": ${entry.files.join(", ")}`,
+        );
+      }
+    }
+    if (res.conflicts && res.conflicts.length > 0) {
+      console.warn(
+        `[prozen] WARNING: 3-way merge conflict(s) prevented host .qmd changes from merging into remote branch prose:`,
+      );
+      for (const c of res.conflicts) {
+        console.warn(
+          `  • [${c.branchId}] ${c.file} (${c.conflictCount} conflict(s)) — remote prose kept; will morph over Pass-1 HTML`,
+        );
+      }
+      console.warn(
+        `  Run 'prozen pull ${target} --dry-run' to inspect remote edits, or re-run with '--update --overwrite' to sync local .qmd files.`,
+      );
+    } else if (res.staleFilesByBranch) {
+      const staleEntries = Object.entries(res.staleFilesByBranch).filter(([, files]) => files.length > 0);
+      if (staleEntries.length > 0) {
+        for (const [bId, files] of staleEntries) {
+          console.log(
+            `[prozen] Note: branch "${bId}" has remote prose differing from local files in: ${files.join(", ")} ` +
+              `(will morph over Pass-1 HTML; run 'prozen pull ${target} --dry-run' to inspect or '--update --overwrite' to sync local .qmd files)`,
+          );
+        }
+      }
     }
     console.log(`  Session URL: ${res.shareUrl}`);
     if (res.editUrl) console.log(`  Editor URL:    ${res.editUrl}`);

@@ -563,4 +563,250 @@ describe("Slice 3: SQLite revision DAG, branching, checkpoints, rollback & prose
       sql.close();
     }
   });
+
+  test("prunes removed .qmd files from branch Y.Docs on publishUpdate so pull and browser edits stay healthy", () => {
+    const sql = new BunSqliteStorage(":memory:");
+    const store = new RelaySessionStore(sql, {
+      onBroadcastBinary: () => {},
+    });
+
+    try {
+      const filesWithAppendix = {
+        ...initialFiles,
+        "sections/_appendix.qmd": "## Appendix\n\nTemporary appendix notes.\n",
+      };
+      store.publishInitial({
+        sessionId: "sess-prune",
+        rootFile: "paper.qmd",
+        htmlKey: "assets/html-v1",
+        assets: {},
+        manifest: makeManifest(),
+        files: filesWithAppendix,
+        accessPolicy: {
+          hostEmail: "owner@lab.org",
+          editors: ["alice@uni.edu"],
+          commenters: [],
+          viewers: [],
+        },
+      });
+
+      const alice = makeActor("editor", "alice@uni.edu");
+      const rt = store.getOrLoadBranchRuntime("main");
+
+      // Alice makes an uncheckpointed edit in `_intro.qmd`
+      const edit1 = store.applyClientBinary(
+        "main",
+        "ws-alice",
+        alice,
+        makeClientUpdate(rt.doc, (d) => {
+          applyTextDiffToYText(
+            getOrCreateFileText(d, "sections/_intro.qmd"),
+            filesWithAppendix["sections/_intro.qmd"].replace("Closing line.", "Alice closing edit."),
+          );
+        }),
+        () => {},
+      );
+      expect(edit1.ok).toBe(true);
+
+      // Host removes `sections/_appendix.qmd` and pushes `--update`
+      const upd = store.publishUpdate({
+        htmlKey: "assets/html-v2",
+        assets: {},
+        manifest: { ...makeManifest(), renderedAt: "2026-12-12T01:00:00Z" },
+        files: initialFiles,
+        author: "owner@lab.org",
+        message: "Removed appendix include",
+      });
+
+      expect(upd.removedFiles).toEqual([{ branchId: "main", files: ["sections/_appendix.qmd"] }]);
+      expect(getFilesMap(rt.doc).has("sections/_appendix.qmd")).toBe(false);
+      expect(getFilesMap(rt.doc).get("sections/_intro.qmd")!.toString()).toContain("Alice closing edit.");
+
+      // Prior uncheckpointed state (with appendix + Alice's edit) is preserved non-destructively in history
+      const prevRevFiles = store.getRevisionFiles(upd.revision.parentId!);
+      expect(prevRevFiles["sections/_appendix.qmd"]).toContain("Temporary appendix notes.");
+      expect(prevRevFiles["sections/_intro.qmd"]).toContain("Alice closing edit.");
+
+      // Export for pull no longer contains the deleted file
+      const exported = store.exportForPull({ branchId: "main" });
+      expect(Object.keys(exported.currentFiles).sort()).toEqual(["paper.qmd", "sections/_intro.qmd"]);
+      expect(Object.keys(exported.baseFiles).sort()).toEqual(["paper.qmd", "sections/_intro.qmd"]);
+
+      // Browser edits after removal continue to pass prose-only validation!
+      const edit2 = store.applyClientBinary(
+        "main",
+        "ws-alice",
+        alice,
+        makeClientUpdate(rt.doc, (d) => {
+          applyTextDiffToYText(
+            getOrCreateFileText(d, "sections/_intro.qmd"),
+            getOrCreateFileText(d, "sections/_intro.qmd")
+              .toString()
+              .replace("Alice closing edit.", "Alice post-prune edit."),
+          );
+        }),
+        () => {},
+      );
+      expect(edit2.ok).toBe(true);
+
+      // Reloading from SQLite into a fresh store confirms deletion persisted cleanly in ydoc_state
+      const reloaded = new RelaySessionStore(sql, { onBroadcastBinary: () => {} });
+      try {
+        const reloadedRt = reloaded.getOrLoadBranchRuntime("main");
+        expect(getFilesMap(reloadedRt.doc).has("sections/_appendix.qmd")).toBe(false);
+        expect(getFilesMap(reloadedRt.doc).get("sections/_intro.qmd")!.toString()).toContain(
+          "Alice post-prune edit.",
+        );
+      } finally {
+        reloaded.close();
+      }
+    } finally {
+      store.close();
+      sql.close();
+    }
+  });
+
+  test("reports 3-way merge conflicts without advancing branch base and supports non-destructive overwriteProse", () => {
+    const sql = new BunSqliteStorage(":memory:");
+    const store = new RelaySessionStore(sql, {
+      onBroadcastBinary: () => {},
+    });
+
+    try {
+      const brokenFiles = {
+        "paper.qmd": "# Paper\n\n{{< include sections/_summary.qmd >}}\n",
+        "sections/_summary.qmd":
+          "## Summary\n\nAverts `{julia}averted_pct` in year 1.\n\nOther paragraph.\n",
+      };
+      const fixedFiles = {
+        "paper.qmd": brokenFiles["paper.qmd"],
+        "sections/_summary.qmd":
+          "## Summary\n\nAverts `{julia} averted_pct` in year 1.\n\nOther paragraph.\n",
+      };
+
+      const pub = store.publishInitial({
+        sessionId: "sess-conflict",
+        rootFile: "paper.qmd",
+        htmlKey: "assets/html-v1",
+        assets: {},
+        manifest: makeManifest(),
+        files: brokenFiles,
+        accessPolicy: {
+          hostEmail: "owner@lab.org",
+          editors: ["alice@uni.edu", "bob@uni.edu"],
+          commenters: [],
+          viewers: [],
+        },
+      });
+
+      const alice = makeActor("editor", "alice@uni.edu");
+      const bob = makeActor("editor", "bob@uni.edu");
+
+      // Bob creates a feature branch and edits the OTHER paragraph (non-conflicting)
+      const { branch: altBranch } = store.createBranch("alt-draft", pub.revision.id, "bob@uni.edu");
+      const altRt = store.getOrLoadBranchRuntime(altBranch.id);
+      expect(
+        store.applyClientBinary(
+          altBranch.id,
+          "ws-bob",
+          bob,
+          makeClientUpdate(altRt.doc, (d) => {
+            applyTextDiffToYText(
+              getOrCreateFileText(d, "sections/_summary.qmd"),
+              brokenFiles["sections/_summary.qmd"].replace("Other paragraph.", "Bob rewrote other paragraph."),
+            );
+          }),
+          () => {},
+        ).ok,
+      ).toBe(true);
+
+      // Alice edits the SAME line as the broken `{julia}averted_pct` on `main`
+      const mainRt = store.getOrLoadBranchRuntime("main");
+      expect(
+        store.applyClientBinary(
+          "main",
+          "ws-alice",
+          alice,
+          makeClientUpdate(mainRt.doc, (d) => {
+            applyTextDiffToYText(
+              getOrCreateFileText(d, "sections/_summary.qmd"),
+              brokenFiles["sections/_summary.qmd"].replace("in year 1.", "in year one."),
+            );
+          }),
+          () => {},
+        ).ok,
+      ).toBe(true);
+
+      // 1. Host fixes missing space after `{julia}` and runs default prose-preserving `--update`
+      const upd1 = store.publishUpdate({
+        htmlKey: "assets/html-v2",
+        assets: {},
+        manifest: { ...makeManifest(), renderedAt: "2026-12-12T01:00:00Z" },
+        files: fixedFiles,
+        author: "owner@lab.org",
+        message: "Fix inline julia space",
+        updateAllBranches: true,
+      });
+
+      // `main` conflicted and kept Alice's line, while `alt-draft` merged cleanly (both host fix + Bob's prose!)
+      expect(upd1.conflicts).toEqual([
+        { branchId: "main", file: "sections/_summary.qmd", conflictCount: 1 },
+      ]);
+      expect(upd1.staleFilesByBranch["main"]).toEqual(["sections/_summary.qmd"]);
+      expect(getFilesMap(mainRt.doc).get("sections/_summary.qmd")!.toString()).toContain(
+        "`{julia}averted_pct` in year one.",
+      );
+      const altAfter1 = getFilesMap(altRt.doc).get("sections/_summary.qmd")!.toString();
+      expect(altAfter1).toContain("`{julia} averted_pct` in year 1.");
+      expect(altAfter1).toContain("Bob rewrote other paragraph.");
+
+      // 2. Re-running `--update` with the same fixed host file STILL detects the unmerged conflict on `main`
+      //    (branch base was NOT prematurely advanced past the conflict!)
+      const upd2 = store.publishUpdate({
+        htmlKey: "assets/html-v3",
+        assets: {},
+        manifest: { ...makeManifest(), renderedAt: "2026-12-12T02:00:00Z" },
+        files: fixedFiles,
+        author: "owner@lab.org",
+        message: "Retry Pass-1 render",
+        updateAllBranches: true,
+      });
+      expect(upd2.conflicts).toEqual([
+        { branchId: "main", file: "sections/_summary.qmd", conflictCount: 1 },
+      ]);
+
+      // 3. Running `--update --overwrite` (default: target branch `main` only) syncs `main` cleanly
+      //    while preserving Alice's prior state in history AND leaving `alt-draft` prose intact!
+      const updOverwrite = store.publishUpdate({
+        htmlKey: "assets/html-v4",
+        assets: {},
+        manifest: { ...makeManifest(), renderedAt: "2026-12-12T03:00:00Z" },
+        files: fixedFiles,
+        author: "owner@lab.org",
+        message: "Sync fixed summary to main",
+        updateAllBranches: true,
+        overwriteProse: true,
+        overwriteAllBranches: false,
+      });
+
+      expect(updOverwrite.overwrittenBranches).toEqual(["main"]);
+      expect(updOverwrite.conflicts).toEqual([]);
+      expect(updOverwrite.staleFilesByBranch["main"]).toBeUndefined();
+      expect(store.getStaleFilesForBranch("main")).toEqual([]);
+      expect(getFilesMap(mainRt.doc).get("sections/_summary.qmd")!.toString()).toBe(
+        fixedFiles["sections/_summary.qmd"],
+      );
+      // Prior Alice edit on `main` is still preserved in revision history
+      expect(
+        store.getRevisionFiles(updOverwrite.revision.parentId!)["sections/_summary.qmd"],
+      ).toContain("in year one.");
+      // `alt-draft` was NOT overwritten and still keeps Bob's prose + the host's fix
+      expect(getFilesMap(altRt.doc).get("sections/_summary.qmd")!.toString()).toContain(
+        "Bob rewrote other paragraph.",
+      );
+    } finally {
+      store.close();
+      sql.close();
+    }
+  });
 });

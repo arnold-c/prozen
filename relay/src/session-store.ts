@@ -59,6 +59,12 @@ export interface PublishInitialInput {
   message?: string;
 }
 
+export interface PublishUpdateConflict {
+  branchId: string;
+  file: string;
+  conflictCount: number;
+}
+
 export interface PublishUpdateInput {
   htmlKey: string;
   assets: Record<string, AssetReference>;
@@ -70,6 +76,25 @@ export interface PublishUpdateInput {
   branchId?: string;
   /** Also update `pass1_version_id` on all other active branches so every branch sees updated figures/tables */
   updateAllBranches?: boolean;
+  /**
+   * When true, overwrite remote `.qmd` prose on the target branch (or all updated branches
+   * when `overwriteAllBranches` is also true) with the host's local `.qmd` files instead of
+   * preserving conflicting/diverged branch prose. Any unsaved branch edits are auto-checkpointed
+   * first so revision history stays non-destructive.
+   */
+  overwriteProse?: boolean;
+  /** When `overwriteProse` is true, overwrite all updated branches instead of only `branchId` (default: false) */
+  overwriteAllBranches?: boolean;
+}
+
+export interface PublishUpdateResult {
+  pass1VersionId: string;
+  revision: RelayRevisionSummary;
+  updatedBranches: string[];
+  overwrittenBranches: string[];
+  removedFiles: Array<{ branchId: string; files: string[] }>;
+  conflicts: PublishUpdateConflict[];
+  staleFilesByBranch: Record<string, string[]>;
 }
 
 export interface Pass1VersionRecord {
@@ -608,10 +633,41 @@ export class RelaySessionStore {
     return out;
   }
 
-  public getBasePublishFiles(): Record<string, string> {
+  private getBasePublishFileHashes(): Record<string, string> {
     const raw = this.getMeta("baseFiles");
     if (!raw) return {};
-    return this.loadFilesFromHashes(JSON.parse(raw) as Record<string, string>);
+    try {
+      return JSON.parse(raw) as Record<string, string>;
+    } catch {
+      return {};
+    }
+  }
+
+  public getBasePublishFiles(): Record<string, string> {
+    const hashes = this.getBasePublishFileHashes();
+    if (Object.keys(hashes).length === 0) return {};
+    return this.loadFilesFromHashes(hashes);
+  }
+
+  private getAllBranchBaseHashes(): Record<string, Record<string, string>> {
+    const raw = this.getMeta("branchBaseHashes");
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw) as Record<string, Record<string, string>>;
+    } catch {
+      return {};
+    }
+  }
+
+  private getBranchBaseHashes(branchId: string, fallback: Record<string, string>): Record<string, string> {
+    const all = this.getAllBranchBaseHashes();
+    return all[branchId] ? { ...all[branchId] } : { ...fallback };
+  }
+
+  private setBranchBaseHashes(branchId: string, hashes: Record<string, string>): void {
+    const all = this.getAllBranchBaseHashes();
+    all[branchId] = { ...hashes };
+    this.setMeta("branchBaseHashes", JSON.stringify(all));
   }
 
   private createSeededYDoc(
@@ -679,6 +735,7 @@ export class RelaySessionStore {
     this.setMeta("knitrInlineR", input.manifest.knitrInlineR ? "1" : "0");
     this.setMeta("accessPolicy", JSON.stringify(input.accessPolicy));
     this.setMeta("baseFiles", JSON.stringify(fileHashes));
+    this.setBranchBaseHashes(branchId, fileHashes);
 
     this.sql.exec(
       `INSERT INTO pass1_versions (id, html_key, assets_json, manifest_json, base_hashes_json, created_at)
@@ -769,17 +826,13 @@ export class RelaySessionStore {
    * - If the host also modified `.qmd` content (e.g. new code cell), a 3-way merge combines host
    *   changes with live collaborator prose before applying minimal Yjs diffs.
    */
-  public publishUpdate(input: PublishUpdateInput): {
-    pass1VersionId: string;
-    revision: RelayRevisionSummary;
-    updatedBranches: string[];
-  } {
+  public publishUpdate(input: PublishUpdateInput): PublishUpdateResult {
     if (!this.isInitialized()) {
       throw new Error("Session has not been initialized");
     }
 
     const now = new Date().toISOString();
-    const prevBaseFiles = this.getBasePublishFiles();
+    const prevGlobalBaseHashes = this.getBasePublishFileHashes();
     const nextBaseFiles: Record<string, string> = {};
     for (const [k, v] of Object.entries(input.files)) {
       nextBaseFiles[k] = normalizeLineEndings(v);
@@ -790,6 +843,8 @@ export class RelaySessionStore {
     const author = input.author ?? this.getAccessPolicy()?.hostEmail ?? "host";
     const targetBranchId = input.branchId ?? "main";
     const updateAll = input.updateAllBranches !== false;
+    const overwriteProse = Boolean(input.overwriteProse);
+    const overwriteAllBranches = overwriteProse && Boolean(input.overwriteAllBranches);
 
     this.setMeta("watchedFiles", JSON.stringify(Object.keys(nextBaseFiles).sort()));
     this.setMeta("knitrInlineR", input.manifest.knitrInlineR ? "1" : "0");
@@ -810,31 +865,81 @@ export class RelaySessionStore {
       (b) => b.status === "active" && (updateAll || b.id === targetBranchId),
     );
     const updatedBranches: string[] = [];
+    const overwrittenBranches: string[] = [];
+    const removedFiles: Array<{ branchId: string; files: string[] }> = [];
+    const conflicts: PublishUpdateConflict[] = [];
+    const staleFilesByBranch: Record<string, string[]> = {};
     let primaryRevision: RelayRevisionSummary | null = null;
 
     for (const b of branches) {
+      const shouldOverwrite = overwriteProse && (overwriteAllBranches || b.id === targetBranchId);
       const rt = this.getOrLoadBranchRuntime(b.id);
       const currentBranchFiles = extractFilesFromYDoc(rt.doc);
 
-      // Merge any host-side `.qmd` changes (e.g. updated code cells or newly added files)
-      // while preserving collaborator prose edits on each branch!
+      const toRemove = Object.keys(currentBranchFiles)
+        .filter((relFile) => !(relFile in nextBaseFiles))
+        .sort();
+
+      // Before overwriting prose or removing files, snapshot any uncheckpointed edits
+      // so collaborator work is always preserved non-destructively in revision history.
+      if (shouldOverwrite || toRemove.length > 0) {
+        this.createCheckpoint(b.id, { kind: "auto" });
+      }
+      const latestBranch = this.getBranch(b.id) ?? b;
+
+      const branchBaseHashes = this.getBranchBaseHashes(b.id, prevGlobalBaseHashes);
+      const effectivePrevHashes: Record<string, string> = {
+        ...prevGlobalBaseHashes,
+        ...branchBaseHashes,
+      };
+      const branchPrevBaseFiles = this.loadFilesFromHashes(effectivePrevHashes);
+      const nextBranchBaseHashes: Record<string, string> = {};
+
+      // 1. Prune `.qmd` files removed from the document so orphaned keys never break
+      //    subsequent `prozen pull` checks or prose-only edit validation.
+      if (toRemove.length > 0) {
+        const filesMap = getFilesMap(rt.doc);
+        rt.doc.transact(() => {
+          for (const relFile of toRemove) {
+            filesMap.delete(relFile);
+          }
+        }, ORIGIN_SYSTEM);
+        removedFiles.push({ branchId: b.id, files: toRemove });
+      }
+
+      // 2. Sync or 3-way merge host-side `.qmd` changes while preserving collaborator prose edits
       for (const [relFile, nextHostText] of Object.entries(nextBaseFiles)) {
-        const prevHostText = prevBaseFiles[relFile];
+        const nextHash = nextBaseHashes[relFile]!;
+        const prevHostHash = branchBaseHashes[relFile] ?? prevGlobalBaseHashes[relFile];
+        const prevHostText = prevHostHash ? branchPrevBaseFiles[relFile] : undefined;
         const branchText = currentBranchFiles[relFile];
+
+        if (shouldOverwrite) {
+          if (branchText === undefined) {
+            getOrCreateFileText(rt.doc, relFile, nextHostText, ORIGIN_SYSTEM);
+          } else if (branchText !== nextHostText) {
+            applyTextDiffToYText(getOrCreateFileText(rt.doc, relFile), nextHostText, ORIGIN_SYSTEM);
+          }
+          nextBranchBaseHashes[relFile] = nextHash;
+          continue;
+        }
 
         if (branchText === undefined) {
           getOrCreateFileText(rt.doc, relFile, nextHostText, ORIGIN_SYSTEM);
+          nextBranchBaseHashes[relFile] = nextHash;
           continue;
         }
 
         if (prevHostText === undefined || prevHostText === nextHostText) {
-          // Host didn't change this .qmd file (e.g. only updated external plot script) -> keep branch prose untouched!
+          // Host didn't change this .qmd file relative to this branch's base -> keep branch prose untouched!
+          nextBranchBaseHashes[relFile] = prevHostHash ?? nextHash;
           continue;
         }
 
         if (branchText === prevHostText) {
           // Collaborators hadn't edited this file -> adopt new host content directly
           applyTextDiffToYText(getOrCreateFileText(rt.doc, relFile), nextHostText, ORIGIN_SYSTEM);
+          nextBranchBaseHashes[relFile] = nextHash;
         } else {
           // Both host and branch changed this file -> clean 3-way merge preserving collaborator prose!
           const merged = threeWayMergeText(prevHostText, nextHostText, branchText, {
@@ -843,15 +948,29 @@ export class RelaySessionStore {
           });
           if (!merged.hasConflicts) {
             applyTextDiffToYText(getOrCreateFileText(rt.doc, relFile), merged.merged, ORIGIN_SYSTEM);
+            nextBranchBaseHashes[relFile] = nextHash;
+          } else {
+            // On conflict, leave branch prose intact so no collaborator text is ever silently overwritten,
+            // keep this branch's merge base at `prevHostHash` so subsequent updates do not lose track
+            // of the unmerged host change, and report the conflict back to the CLI.
+            conflicts.push({
+              branchId: b.id,
+              file: relFile,
+              conflictCount: merged.conflictCount,
+            });
+            nextBranchBaseHashes[relFile] = prevHostHash!;
           }
-          // On conflict, leave branch prose intact so no collaborator text is ever silently overwritten;
-          // stale-file morphing will render collaborator prose on top of the updated Pass-1 HTML.
         }
+      }
+
+      this.setBranchBaseHashes(b.id, nextBranchBaseHashes);
+      if (shouldOverwrite) {
+        overwrittenBranches.push(b.id);
       }
 
       const afterFiles = extractFilesFromYDoc(rt.doc);
       const afterHashes = this.storeFilesAsBlobs(afterFiles);
-      const prevHeadFiles = this.getRevisionFiles(b.headRevisionId);
+      const prevHeadFiles = this.getRevisionFiles(latestBranch.headRevisionId);
       const stats = computeSnapshotStats(prevHeadFiles, afterFiles);
       const revId = makeShortId("rev");
       const message = input.message ?? `Updated Pass-1 render (${pass1VersionId})`;
@@ -863,7 +982,7 @@ export class RelaySessionStore {
         `INSERT INTO revisions (id, parent_id, branch_id, pass1_version_id, kind, authors_json, message, files_json, stats_json, restored_from, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         revId,
-        b.headRevisionId,
+        latestBranch.headRevisionId,
         b.id,
         pass1VersionId,
         "publish",
@@ -883,11 +1002,19 @@ export class RelaySessionStore {
         b.id,
       );
 
+      const stale = Object.entries(afterHashes)
+        .filter(([file, hash]) => nextBaseHashes[file] !== hash)
+        .map(([file]) => file)
+        .sort();
+      if (stale.length > 0) {
+        staleFilesByBranch[b.id] = stale;
+      }
+
       updatedBranches.push(b.id);
       if (b.id === targetBranchId || primaryRevision === null) {
         primaryRevision = {
           id: revId,
-          parentId: b.headRevisionId,
+          parentId: latestBranch.headRevisionId,
           branchId: b.id,
           pass1VersionId,
           kind: "publish",
@@ -904,7 +1031,15 @@ export class RelaySessionStore {
       throw new Error(`Target branch not found: ${targetBranchId}`);
     }
 
-    return { pass1VersionId, revision: primaryRevision, updatedBranches };
+    return {
+      pass1VersionId,
+      revision: primaryRevision,
+      updatedBranches,
+      overwrittenBranches,
+      removedFiles,
+      conflicts,
+      staleFilesByBranch,
+    };
   }
 
   public getPass1Version(versionId: string): Pass1VersionRecord | null {
@@ -1665,6 +1800,9 @@ export class RelaySessionStore {
       now,
       "active",
     );
+
+    const sourcePass1 = this.getPass1Version(sourceRev.pass1VersionId);
+    this.setBranchBaseHashes(branchId, sourcePass1?.baseHashes ?? this.getBasePublishFileHashes());
 
     return {
       branch: {

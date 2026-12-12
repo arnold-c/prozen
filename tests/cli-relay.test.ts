@@ -1029,4 +1029,122 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     expect(summaryText).toContain("carol@uni.edu:");
     expect(summaryText).toContain("branches=main, alt-draft");
   });
+
+  test("publishToRelay --update prunes removed includes, surfaces merge conflicts, and supports --overwrite", async () => {
+    const dir = makeTempDir("cli-relay-update-fix-");
+    const cfgDir = makeTempDir("cli-relay-update-cfg-");
+    const hostSecret = "update-fix-secret";
+    const relay = new BunRelayServer({
+      port: 0,
+      auth: { hostSecret, hostEmail: "host@lab.org" },
+      clientAssets: {
+        clientJs: "/* js */",
+        clientCss: "/* css */",
+        katexCss: "/* katex */",
+        getKatexFont: () => null,
+      },
+    });
+    activeRelay = relay;
+
+    const paperPath = join(dir, "paper.qmd");
+    const summaryPath = join(dir, "summary.qmd");
+    const appendixPath = join(dir, "appendix.qmd");
+    const htmlPath = join(dir, "paper.html");
+
+    const initialPaper = [
+      "---",
+      'title: "Short Paper"',
+      "---",
+      "",
+      "{{< include summary.qmd >}}",
+      "",
+      "{{< include appendix.qmd >}}",
+      "",
+    ].join("\n");
+    const brokenSummary = "## Summary\n\nAverts `{julia}averted_pct` of cases.\n";
+    const fixedSummary = "## Summary\n\nAverts `{julia} averted_pct` of cases.\n";
+    const appendixText = "## Appendix\n\nRemoved later.\n";
+
+    writeFileSync(paperPath, initialPaper);
+    writeFileSync(summaryPath, brokenSummary);
+    writeFileSync(appendixPath, appendixText);
+    writeFileSync(htmlPath, "<html><body><main><h1>Short Paper</h1></main></body></html>");
+
+    // 1. Initial publish includes summary.qmd + appendix.qmd
+    const pub1 = await publishToRelay({
+      docPath: paperPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      access: { hostEmail: "host@lab.org", editors: ["alice@uni.edu"] },
+      generateTokens: true,
+      reuseHtmlPath: htmlPath,
+      configDir: cfgDir,
+    });
+    const editToken = new URL(pub1.editUrl!).searchParams.get("token")!;
+
+    // 2. Collaborator edits the same line in summary.qmd online
+    const wsUrl = `${relay.url.replace("http://", "ws://")}/s/${pub1.sessionId}/__prozen/ws?branch=main`;
+    const collab = await connectTokenWs(wsUrl, editToken);
+    try {
+      applyTextDiffToYText(
+        getOrCreateFileText(collab.doc, "summary.qmd"),
+        brokenSummary.replace("of cases.", "of local cases."),
+      );
+      await new Promise((r) => setTimeout(r, 80));
+    } finally {
+      collab.close();
+    }
+
+    // 3. Host removes appendix.qmd include AND fixes missing space in summary.qmd, then runs `--update`
+    writeFileSync(
+      paperPath,
+      ["---", 'title: "Short Paper"', "---", "", "{{< include summary.qmd >}}", ""].join("\n"),
+    );
+    writeFileSync(summaryPath, fixedSummary);
+
+    const pub2 = await publishToRelay({
+      docPath: paperPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      update: true,
+      reuseHtmlPath: htmlPath,
+      configDir: cfgDir,
+    });
+
+    expect(pub2.removedFiles).toEqual([{ branchId: "main", files: ["appendix.qmd"] }]);
+    expect(pub2.conflicts).toEqual([
+      { branchId: "main", file: "summary.qmd", conflictCount: 1 },
+    ]);
+    expect(pub2.staleFilesByBranch?.["main"]).toEqual(["summary.qmd"]);
+
+    // `prozen pull --dry-run` succeeds cleanly WITHOUT `--allow-unsafe` (no orphaned appendix.qmd!)
+    const dryPull = await pullFromRelay({
+      target: paperPath,
+      relay: { hostToken: hostSecret },
+      dryRun: true,
+      configDir: cfgDir,
+    });
+    expect(dryPull.changedFiles).toEqual(["summary.qmd"]);
+
+    // 4. Host re-runs `--update --overwrite` to push local fixed `.qmd` files onto `main`
+    const pub3 = await publishToRelay({
+      docPath: paperPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      update: true,
+      overwriteProse: true,
+      reuseHtmlPath: htmlPath,
+      configDir: cfgDir,
+    });
+
+    expect(pub3.overwrittenBranches).toEqual(["main"]);
+    expect(pub3.conflicts).toEqual([]);
+    expect(pub3.staleFilesByBranch?.["main"]).toBeUndefined();
+
+    // After `--overwrite`, remote `main` matches local files exactly (0 changed files on pull)
+    const dryPullAfter = await pullFromRelay({
+      target: paperPath,
+      relay: { hostToken: hostSecret },
+      dryRun: true,
+      configDir: cfgDir,
+    });
+    expect(dryPullAfter.changedFiles).toEqual([]);
+  });
 });
