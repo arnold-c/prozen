@@ -26,6 +26,7 @@
       "name": "@prozen/client",
       "version": "0.1.0",
       "dependencies": {
+        "@codemirror/autocomplete": "^6.20.4",
         "@codemirror/commands": "^6.11.2",
         "@codemirror/lang-markdown": "^6.5.3",
         "@codemirror/language": "^6.13.1",
@@ -42,6 +43,13 @@
       "devDependencies": {
         "@types/katex": "^0.16.7",
         "@types/markdown-it": "^14.1.2",
+      },
+    },
+    "relay": {
+      "name": "@prozen/relay",
+      "version": "0.1.0",
+      "dependencies": {
+        "@prozen/shared": "workspace:*",
       },
     },
     "shared": {
@@ -100,6 +108,8 @@
     "@prozen/cli": ["@prozen/cli@workspace:cli"],
 
     "@prozen/client": ["@prozen/client@workspace:client"],
+
+    "@prozen/relay": ["@prozen/relay@workspace:relay"],
 
     "@prozen/shared": ["@prozen/shared@workspace:shared"],
 

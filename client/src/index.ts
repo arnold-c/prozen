@@ -1273,10 +1273,10 @@ export class ProzenClient {
         return;
       }
 
-      // Ignore clicks inside Prozen chrome, drawers, comment bubbles/popovers, active editor, or frozen code cells
+      // Ignore clicks inside Prozen chrome, drawers, comment bubbles/popovers, CM6 tooltips, active editor, or frozen code cells
       if (
         target.closest(
-          `.prozen-pill, .prozen-config-popover, .prozen-popover, .prozen-drawer, .prozen-preview-banner, .prozen-graph-tooltip, .prozen-selection-comment-btn, .prozen-comment-bubble, .prozen-comment-popover, .prozen-comment-markers-layer, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
+          `.prozen-pill, .prozen-config-popover, .prozen-popover, .prozen-drawer, .prozen-preview-banner, .prozen-graph-tooltip, .prozen-selection-comment-btn, .prozen-comment-bubble, .prozen-comment-popover, .prozen-comment-markers-layer, .cm-tooltip, #${MARKERS.editorSlotId}, .prozen-cell-wrapper`,
         )
       ) {
         return;
@@ -1394,6 +1394,7 @@ export class ProzenClient {
       endLine,
       layout: this.prefs.editLayout,
       allowBareR: Boolean(this.manifest?.knitrInlineR),
+      getManifest: () => this.manifest,
       user: this.userIdentity,
       initialCursor,
       onRangeChange: () => {

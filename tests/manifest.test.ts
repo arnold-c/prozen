@@ -29,7 +29,11 @@ describe("extractManifest", () => {
     <span id="eq-thermal" class="math display">R_0(T) <span class="eqno">(1)</span></span>
     <div id="fig-cases"><figure><figcaption>Figure 1: Observed and fitted case counts.</figcaption></figure></div>
     <div id="tbl-estimates"><table><caption>Table 1: Posterior parameter summaries</caption></table></div>
+    <p><span id="custom-note">Important methodological caveat</span></p>
+    <div id="appendix-notes"><h3>Appendix Notes</h3></div>
   </section>
+  <nav id="TOC"><div id="toc-intro">TOC</div></nav>
+  <div id="quarto-sidebar"><div id="sidebar-item">Sidebar</div></div>
   <div id="refs" class="references">
     <div id="ref-mordecai2013" class="csl-entry">Mordecai, E. A., et al. (2013). Optimal temperature...</div>
   </div>
@@ -49,7 +53,18 @@ describe("extractManifest", () => {
     expect(manifest.xrefs["tbl-estimates"]?.label).toBe("Table 1");
     expect(manifest.xrefs["eq-thermal"]?.number).toBe("1");
     expect(manifest.xrefs["sec-intro"]?.label).toBe("Section 1");
+    expect(manifest.xrefs["sec-intro"]?.title).toBe("Introduction");
     expect(manifest.xrefs["sec-results"]?.label).toBe("Section 2");
+
+    // Custom HTML anchors captured while Quarto/TOC/refs chrome is filtered out
+    expect(manifest.anchors?.["custom-note"]?.label).toBe("Important methodological caveat");
+    expect(manifest.anchors?.["custom-note"]?.file).toBe("sections/_results.qmd");
+    expect(manifest.anchors?.["appendix-notes"]?.tag).toBe("div");
+    expect(manifest.anchors?.["TOC"]).toBeUndefined();
+    expect(manifest.anchors?.["toc-intro"]).toBeUndefined();
+    expect(manifest.anchors?.["sidebar-item"]).toBeUndefined();
+    expect(manifest.anchors?.["ref-mordecai2013"]).toBeUndefined();
+    expect(manifest.anchors?.["sec-intro"]).toBeUndefined();
 
     // CSL-upgraded entry
     expect(manifest.citations.mordecai2013?.fromBibOnly).toBe(false);

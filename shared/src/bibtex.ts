@@ -283,6 +283,7 @@ export function bibEntriesToCitations(entries: BibEntry[]): Record<string, Citat
       paren: `${authorShort}, ${year}`,
       href: `#ref-${entry.key}`,
       hoverHtml: `<div class="csl-entry">${hoverParts.map((p) => (p.startsWith("<em>") ? p : escapeHtml(p))).join(" ")}</div>`,
+      title: title || undefined,
       fromBibOnly: true,
     };
   }

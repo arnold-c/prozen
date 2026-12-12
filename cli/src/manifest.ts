@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import * as cheerio from "cheerio";
 import {
+  type AnchorInfo,
   type CitationInfo,
   type InlineInfo,
   type LuaFilterSidecar,
@@ -29,6 +30,18 @@ const XREF_PREFIXES: Array<[string, XrefInfo["type"], string]> = [
   ["exm-", "exm", "Example"],
   ["exr-", "exr", "Exercise"],
 ];
+
+const IGNORED_ANCHOR_ID_RE =
+  /^(?:quarto-|prozen-|toc-|TOC$|title-block-header$|refs$|ref-|fn\d+$|fnref\d+$|cb\d+|footnotes$|navbar$|site_libs|quarto-content$)/;
+
+const IGNORED_ANCHOR_ANCESTORS =
+  "#quarto-sidebar, #quarto-margin-sidebar, #quarto-header, header#title-block-header, nav#TOC, #refs, .references, section.footnotes, script, style, svg";
+
+function truncateAnchorLabel(raw: string, maxLen = 72): string | undefined {
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
 
 function inferXrefType(id: string): { type: XrefInfo["type"]; defaultPrefix: string } {
   for (const [prefix, type, label] of XREF_PREFIXES) {
@@ -99,8 +112,9 @@ export function extractManifest(
     }
   });
 
-  // 2. Cross-references
+  // 2. Cross-references & custom HTML anchors
   const xrefs: Record<string, XrefInfo> = {};
+  const anchors: Record<string, AnchorInfo> = {};
 
   // 2a. Scrape Quarto's own rendered xref links (authoritative labels)
   $("a.quarto-xref[href^='#']").each((_, el) => {
@@ -133,9 +147,29 @@ export function extractManifest(
     if (attrFile && attrRegion) {
       addSectionToRegion(attrFile, attrRegion, id);
     }
+    const owningFile = attrFile || $el.closest(`[${MARKERS.fileAttr}]`).attr(MARKERS.fileAttr) || undefined;
 
     const { type, defaultPrefix } = inferXrefType(id);
-    if (type === "other") return;
+    if (type === "other") {
+      if (
+        !IGNORED_ANCHOR_ID_RE.test(id) &&
+        $el.closest(IGNORED_ANCHOR_ANCESTORS).length === 0 &&
+        !anchors[id]
+      ) {
+        const tag = el.type === "tag" ? el.tagName.toLowerCase() : undefined;
+        if (tag !== "script" && tag !== "style" && tag !== "svg" && tag !== "link" && tag !== "meta") {
+          const headingText = $el.find("> h1, > h2, > h3, > h4, > h5, > h6").first().text();
+          const label = truncateAnchorLabel(headingText || $el.text());
+          anchors[id] = {
+            id,
+            label,
+            tag,
+            file: owningFile,
+          };
+        }
+      }
+      return;
+    }
 
     // Extract equation numbers even if an xref link already existed (to populate `number` for KaTeX \tag)
     if (type === "eq") {
@@ -149,6 +183,7 @@ export function extractManifest(
       const existing = xrefs[id];
       if (existing) {
         if (rawNum && !existing.number) existing.number = rawNum;
+        if (owningFile && !existing.file) existing.file = owningFile;
       } else {
         xrefs[id] = {
           id,
@@ -156,12 +191,20 @@ export function extractManifest(
           label: rawNum ? `Equation ${rawNum}` : "Equation",
           number: rawNum,
           href: `#${id}`,
+          file: owningFile,
         };
       }
       return;
     }
 
-    if (xrefs[id]) return;
+    if (xrefs[id]) {
+      if (owningFile && !xrefs[id]!.file) xrefs[id]!.file = owningFile;
+      if ((type === "fig" || type === "tbl") && !xrefs[id]!.title) {
+        const capText = $el.find("figcaption, caption").first().text();
+        xrefs[id]!.title = truncateAnchorLabel(capText);
+      }
+      return;
+    }
 
     if (type === "fig" || type === "tbl") {
       const capText = $el.find("figcaption, caption").first().text().replace(/\s+/g, " ").trim();
@@ -175,10 +218,21 @@ export function extractManifest(
           label,
           number: numMatch?.[1],
           href: `#${id}`,
+          title: truncateAnchorLabel(capText),
+          file: owningFile,
         };
       }
     } else if (type === "sec") {
-      const numText = $el.find("> h1 .header-section-number, > h2 .header-section-number, > h3 .header-section-number, > h4 .header-section-number, .header-section-number").first().text().trim();
+      const headingEl = $el.find("> h1, > h2, > h3, > h4, > h5, > h6").first();
+      const numText = $el
+        .find("> h1 .header-section-number, > h2 .header-section-number, > h3 .header-section-number, > h4 .header-section-number, .header-section-number")
+        .first()
+        .text()
+        .trim();
+      const headingRaw = headingEl.text().replace(/\s+/g, " ").trim();
+      const headingTitle = numText && headingRaw.startsWith(numText)
+        ? headingRaw.slice(numText.length).trim()
+        : headingRaw;
       if (numText) {
         xrefs[id] = {
           id,
@@ -186,14 +240,17 @@ export function extractManifest(
           label: `Section ${numText}`,
           number: numText,
           href: `#${id}`,
+          title: truncateAnchorLabel(headingTitle),
+          file: owningFile,
         };
       } else {
-        const heading = $el.find("> h1, > h2, > h3, > h4, > h5, > h6").first().text().replace(/\s+/g, " ").trim();
         xrefs[id] = {
           id,
           type: "sec",
-          label: heading || id,
+          label: headingTitle || id,
           href: `#${id}`,
+          title: truncateAnchorLabel(headingTitle),
+          file: owningFile,
         };
       }
     } else {
@@ -204,20 +261,39 @@ export function extractManifest(
         type,
         label: m ? m[1]! : defaultPrefix,
         href: `#${id}`,
+        title: truncateAnchorLabel(titleText),
+        file: owningFile,
       };
     }
   });
 
-  // 2c. Merge sidecar sections (fills in region sectionIds & any unreferenced sections)
+  // 2c. Merge sidecar sections (fills in region sectionIds, titles, files & unreferenced sections/anchors)
   if (sidecar) {
     for (const sec of sidecar.sections) {
       addSectionToRegion(sec.file, sec.region, sec.id);
-      if (sec.id && !xrefs[sec.id] && sec.id.startsWith("sec-")) {
-        xrefs[sec.id] = {
+      if (!sec.id) continue;
+      if (sec.id.startsWith("sec-")) {
+        const existing = xrefs[sec.id];
+        if (existing) {
+          if (sec.title && !existing.title) existing.title = truncateAnchorLabel(sec.title);
+          if (sec.file && !existing.file) existing.file = sec.file;
+        } else {
+          xrefs[sec.id] = {
+            id: sec.id,
+            type: "sec",
+            label: sec.title || sec.id,
+            href: `#${sec.id}`,
+            title: truncateAnchorLabel(sec.title),
+            file: sec.file,
+          };
+        }
+      } else if (!IGNORED_ANCHOR_ID_RE.test(sec.id) && !xrefs[sec.id]) {
+        const existing = anchors[sec.id];
+        anchors[sec.id] = {
           id: sec.id,
-          type: "sec",
-          label: sec.title || sec.id,
-          href: `#${sec.id}`,
+          label: truncateAnchorLabel(sec.title) ?? existing?.label,
+          tag: existing?.tag ?? `h${sec.level || 2}`,
+          file: sec.file ?? existing?.file,
         };
       }
     }
@@ -297,6 +373,7 @@ export function extractManifest(
     cells: shadow.cells,
     inlines,
     xrefs,
+    anchors,
     citations,
   };
 }

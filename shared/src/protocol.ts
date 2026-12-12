@@ -285,6 +285,15 @@ export interface XrefInfo {
   label: string;
   number?: string;
   href: string;
+  title?: string;
+  file?: string;
+}
+
+export interface AnchorInfo {
+  id: string;
+  label?: string;
+  tag?: string;
+  file?: string;
 }
 
 export interface CitationInfo {
@@ -293,6 +302,7 @@ export interface CitationInfo {
   paren: string;
   href: string;
   hoverHtml: string;
+  title?: string;
   fromBibOnly?: boolean;
 }
 
@@ -313,6 +323,8 @@ export interface PreviewManifest {
   inlines: Record<string, InlineInfo>;
   /** Cross-ref target ID (e.g., fig-cases, eq-1, sec-fit) -> label info */
   xrefs: Record<string, XrefInfo>;
+  /** Custom HTML / non-xref anchor target ID -> metadata */
+  anchors?: Record<string, AnchorInfo>;
   /** Citation key (without @) -> rendered citation info */
   citations: Record<string, CitationInfo>;
 }

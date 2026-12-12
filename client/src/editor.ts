@@ -1,3 +1,12 @@
+import {
+  type CompletionSource,
+  acceptCompletion,
+  autocompletion,
+  closeCompletion,
+  completionKeymap,
+  completionStatus,
+  startCompletion,
+} from "@codemirror/autocomplete";
 import { defaultKeymap, indentWithTab } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
@@ -5,6 +14,7 @@ import {
   Annotation,
   EditorSelection,
   EditorState,
+  Prec,
   RangeSetBuilder,
   StateEffect,
   StateField,
@@ -17,10 +27,12 @@ import {
   type ViewUpdate,
   WidgetType,
   keymap,
+  tooltips,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import {
   type EditLayoutMode,
+  type PreviewManifest,
   type ProzenAwarenessState,
   type ProzenUserIdentity,
   type SliceAnchors,
@@ -35,6 +47,7 @@ import {
   resolveSliceAnchors,
   scanInlineExecutions,
 } from "@prozen/shared";
+import { createProzenCompletionSources } from "./autocomplete.ts";
 import type { EditorCursorSnapshot } from "./preview-cursor.ts";
 
 export const LOCAL_EDIT_ORIGIN = Symbol("prozen:local-block-edit");
@@ -236,6 +249,8 @@ export interface BlockEditorOptions {
   endLine: number;
   layout: EditLayoutMode;
   allowBareR?: boolean;
+  getManifest?: () => PreviewManifest | null;
+  extraCompletionSources?: CompletionSource[];
   user: ProzenUserIdentity;
   initialCursor?: "start" | "end" | number;
   onRangeChange: (range: { startLine: number; endLine: number; isEmpty: boolean }) => void;
@@ -416,10 +431,32 @@ export class ProzenBlockEditor {
           ? 0
           : initialSlice.length;
 
+    const completionSources: CompletionSource[] = [
+      ...createProzenCompletionSources({
+        doc: this.doc,
+        currentFile: this.file,
+        getManifest: options.getManifest ?? (() => null),
+      }),
+      ...(options.extraCompletionSources ?? []),
+    ];
+
+    const autocompleteKeymap = Prec.highest(
+      keymap.of([
+        ...completionKeymap,
+        {
+          key: "Tab",
+          run: acceptCompletion,
+        },
+      ]),
+    );
+
     const customKeymap = keymap.of([
       {
         key: "Escape",
-        run: () => {
+        run: (view) => {
+          if (completionStatus(view.state) !== null) {
+            return closeCompletion(view);
+          }
           this.onClose();
           return true;
         },
@@ -456,6 +493,7 @@ export class ProzenBlockEditor {
       {
         key: "ArrowUp",
         run: (view) => {
+          if (completionStatus(view.state) !== null) return false;
           const sel = view.state.selection.main;
           if (sel.empty && sel.head === 0 && this.onNavigateSibling) {
             this.onNavigateSibling("prev");
@@ -467,6 +505,7 @@ export class ProzenBlockEditor {
       {
         key: "ArrowDown",
         run: (view) => {
+          if (completionStatus(view.state) !== null) return false;
           const sel = view.state.selection.main;
           if (sel.empty && sel.head === view.state.doc.length && this.onNavigateSibling) {
             this.onNavigateSibling("next");
@@ -478,13 +517,28 @@ export class ProzenBlockEditor {
       indentWithTab,
     ]);
 
+    const tooltipParentExt =
+      typeof document !== "undefined" && document.body
+        ? [tooltips({ parent: document.body })]
+        : [];
+
     const state = EditorState.create({
       doc: initialSlice,
       selection: EditorSelection.cursor(initialCursorPos),
       extensions: [
+        autocompleteKeymap,
         customKeymap,
         keymap.of(defaultKeymap),
         markdown(),
+        autocompletion({
+          override: completionSources,
+          defaultKeymap: false,
+          activateOnTyping: true,
+          activateOnTypingDelay: 40,
+          interactionDelay: 0,
+          maxRenderedOptions: 40,
+        }),
+        ...tooltipParentExt,
         syntaxHighlighting(markdownHighlightStyle),
         quartoHighlighterExtension(Boolean(options.allowBareR)),
         remoteCursorsField,
@@ -573,6 +627,29 @@ export class ProzenBlockEditor {
   public setLayout(layout: EditLayoutMode): void {
     this.layout = layout;
     this.updateToolbarUI();
+  }
+
+  public startAutocomplete(): boolean {
+    if (this.destroyed) return false;
+    return startCompletion(this.view);
+  }
+
+  public acceptAutocomplete(): boolean {
+    if (this.destroyed) return false;
+    return acceptCompletion(this.view);
+  }
+
+  public getAutocompleteStatus(): "active" | "pending" | null {
+    if (this.destroyed) return null;
+    return completionStatus(this.view.state);
+  }
+
+  public getContentDOM(): HTMLElement {
+    return this.view.contentDOM;
+  }
+
+  public getSliceText(): string {
+    return this.view.state.doc.toString();
   }
 
   public setUser(user: ProzenUserIdentity): void {

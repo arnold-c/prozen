@@ -610,6 +610,84 @@
   color: #6d28d9;
 }
 
+/* CodeMirror 6 Autocomplete Dropdown & Info Card */
+.cm-tooltip.cm-tooltip-autocomplete {
+  z-index: 100000;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12.5px;
+  overflow: hidden;
+}
+
+.cm-tooltip-autocomplete > ul {
+  max-height: 240px;
+  min-width: 220px;
+  max-width: 440px;
+  padding: 4px;
+  font-family: inherit;
+}
+
+.cm-tooltip-autocomplete > ul > li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  line-height: 1.4;
+}
+
+.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.cm-tooltip-autocomplete .cm-completionLabel {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.cm-tooltip-autocomplete .cm-completionMatchedText {
+  text-decoration: none;
+  font-weight: 700;
+}
+
+.cm-tooltip-autocomplete .cm-completionDetail {
+  font-style: normal;
+  font-size: 11.5px;
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.cm-tooltip-autocomplete > ul > li[aria-selected] .cm-completionDetail {
+  opacity: 0.92;
+  color: #eff6ff;
+}
+
+.cm-tooltip.cm-completionInfo {
+  z-index: 100000;
+  max-width: 360px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: #ffffff;
+  color: #1e293b;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
 /* Remote peer cursor inside CM6 & presence highlight on blocks (multi-user ready) */
 .cm-prozen-remote-caret {
   position: relative;
@@ -714,6 +792,17 @@
   .cm-prozen-math {
     background: rgba(167, 139, 250, 0.2);
     color: #c4b5fd;
+  }
+  .cm-tooltip.cm-tooltip-autocomplete,
+  .cm-tooltip.cm-completionInfo {
+    background: #1f2937;
+    color: #f3f4f6;
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  }
+  .cm-tooltip-autocomplete > ul > li[aria-selected] {
+    background: #2563eb;
+    color: #ffffff;
   }
 }
 
