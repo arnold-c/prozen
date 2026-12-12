@@ -659,70 +659,72 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     };
 
     // --- Test A: Real `jj` repository (creates `prozen/main` and `prozen/alt-draft` bookmarks) ---
-    const jjDir = makeTempDir("prozen-pull-jj-");
-    const jjCfg = makeTempDir("prozen-pull-jj-cfg-");
-    expect(Bun.spawnSync(["jj", "--no-pager", "git", "init"], { cwd: jjDir }).exitCode).toBe(0);
-    const jjSetup = await setupSessionInDir(jjDir, jjCfg);
-    expect(
-      Bun.spawnSync(["jj", "--no-pager", "describe", "-m", "base paper"], { cwd: jjDir }).exitCode,
-    ).toBe(0);
-    const jjBaseCommit = new TextDecoder()
-      .decode(
-        Bun.spawnSync(["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"], {
+    if (Bun.which("jj")) {
+      const jjDir = makeTempDir("prozen-pull-jj-");
+      const jjCfg = makeTempDir("prozen-pull-jj-cfg-");
+      expect(Bun.spawnSync(["jj", "--no-pager", "git", "init"], { cwd: jjDir }).exitCode).toBe(0);
+      const jjSetup = await setupSessionInDir(jjDir, jjCfg);
+      expect(
+        Bun.spawnSync(["jj", "--no-pager", "describe", "-m", "base paper"], { cwd: jjDir }).exitCode,
+      ).toBe(0);
+      const jjBaseCommit = new TextDecoder()
+        .decode(
+          Bun.spawnSync(["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"], {
+            cwd: jjDir,
+            stdout: "pipe",
+          }).stdout,
+        )
+        .trim();
+
+      // Dry-run leaves jj untouched
+      const jjDry = await pullAllBranchesFromRelay({
+        target: jjSetup.paperPath,
+        relay: { hostToken },
+        dryRun: true,
+        configDir: jjCfg,
+      });
+      expect(jjDry.vcs).toBe("jj");
+      expect(jjDry.wroteVcs).toBe(false);
+      expect(jjDry.branches.map((b) => b.vcsBranch)).toEqual(["prozen/main", "prozen/alt-draft"]);
+
+      // Real multi-branch jj pull creates both bookmarks and restores working copy to base commit
+      const jjReal = await pullAllBranchesFromRelay({
+        target: jjSetup.paperPath,
+        relay: { hostToken },
+        configDir: jjCfg,
+      });
+      expect(jjReal.vcs).toBe("jj");
+      expect(jjReal.wroteVcs).toBe(true);
+      expect(jjReal.branches.length).toBe(2);
+
+      // Working copy returned cleanly to original base paper
+      const jjAfterCommit = new TextDecoder()
+        .decode(
+          Bun.spawnSync(["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"], {
+            cwd: jjDir,
+            stdout: "pipe",
+          }).stdout,
+        )
+        .trim();
+      expect(jjAfterCommit).toBe(jjBaseCommit);
+      expect(readFileSync(jjSetup.paperPath, "utf8")).toContain("Original intro.");
+
+      // Each jj bookmark holds its own distinct prose edits!
+      const jjMainContent = new TextDecoder().decode(
+        Bun.spawnSync(["jj", "--no-pager", "file", "show", "-r", "prozen/main", "paper.qmd"], {
           cwd: jjDir,
           stdout: "pipe",
         }).stdout,
-      )
-      .trim();
-
-    // Dry-run leaves jj untouched
-    const jjDry = await pullAllBranchesFromRelay({
-      target: jjSetup.paperPath,
-      relay: { hostToken },
-      dryRun: true,
-      configDir: jjCfg,
-    });
-    expect(jjDry.vcs).toBe("jj");
-    expect(jjDry.wroteVcs).toBe(false);
-    expect(jjDry.branches.map((b) => b.vcsBranch)).toEqual(["prozen/main", "prozen/alt-draft"]);
-
-    // Real multi-branch jj pull creates both bookmarks and restores working copy to base commit
-    const jjReal = await pullAllBranchesFromRelay({
-      target: jjSetup.paperPath,
-      relay: { hostToken },
-      configDir: jjCfg,
-    });
-    expect(jjReal.vcs).toBe("jj");
-    expect(jjReal.wroteVcs).toBe(true);
-    expect(jjReal.branches.length).toBe(2);
-
-    // Working copy returned cleanly to original base paper
-    const jjAfterCommit = new TextDecoder()
-      .decode(
-        Bun.spawnSync(["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"], {
+      );
+      const jjAltContent = new TextDecoder().decode(
+        Bun.spawnSync(["jj", "--no-pager", "file", "show", "-r", "prozen/alt-draft", "paper.qmd"], {
           cwd: jjDir,
           stdout: "pipe",
         }).stdout,
-      )
-      .trim();
-    expect(jjAfterCommit).toBe(jjBaseCommit);
-    expect(readFileSync(jjSetup.paperPath, "utf8")).toContain("Original intro.");
-
-    // Each jj bookmark holds its own distinct prose edits!
-    const jjMainContent = new TextDecoder().decode(
-      Bun.spawnSync(["jj", "--no-pager", "file", "show", "-r", "prozen/main", "paper.qmd"], {
-        cwd: jjDir,
-        stdout: "pipe",
-      }).stdout,
-    );
-    const jjAltContent = new TextDecoder().decode(
-      Bun.spawnSync(["jj", "--no-pager", "file", "show", "-r", "prozen/alt-draft", "paper.qmd"], {
-        cwd: jjDir,
-        stdout: "pipe",
-      }).stdout,
-    );
-    expect(jjMainContent).toContain("Main branch revised intro.");
-    expect(jjAltContent).toContain("Alternative draft bold intro.");
+      );
+      expect(jjMainContent).toContain("Main branch revised intro.");
+      expect(jjAltContent).toContain("Alternative draft bold intro.");
+    }
 
     // --- Test B: Real `git`-only repository (creates `prozen/main` and `prozen/alt-draft` git branches) ---
     const gitDir = makeTempDir("prozen-pull-git-");
