@@ -117,14 +117,14 @@ prozen access paper.qmd --commenter-all-branches
 prozen access paper.qmd --grant reader@uni.edu:history
 
 # 3. Re-render computations/plots locally and refresh Pass-1 HTML for all branches
-#    while preserving collaborator prose edits and comments
-prozen publish paper.qmd --update --render -m "Updated model figures"
+#    while preserving collaborator prose edits, comments, and access permissions
+prozen update paper.qmd --render -m "Updated model figures"
 
 #    If remote branch prose conflicts with or diverges from local `.qmd` fixes,
 #    overwrite the target branch (`main` by default, or `--branch <name>`) with local files
 #    (non-destructive: auto-checkpoints the previous remote state into History first;
 #    add `--all-branches` to overwrite every active branch)
-prozen publish paper.qmd --update --overwrite --render -m "Sync local .qmd fixes"
+prozen update paper.qmd --overwrite --render -m "Sync local .qmd fixes"
 
 # 4. Inspect revision tree, branches, authors, and diff stats
 prozen log paper.qmd

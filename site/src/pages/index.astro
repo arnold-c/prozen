@@ -258,7 +258,7 @@ const toc: TocItem[] = [
       <CopyCommand
         id="cmd-collab-flow"
         label="Publish → Update figures → Pull"
-        code={`prozen publish paper.qmd \\\n  --editors alice@uni.edu \\\n  --commenters reviewer@uni.edu \\\n  --expires 7d\n\n# Re-render local figures while preserving collaborator prose and comments:\nprozen publish paper.qmd --update --render -m "Updated model figures"\n\n# Inspect diffs and merge verified prose edits back locally:\nprozen pull paper.qmd --dry-run\nprozen pull paper.qmd --jj     # or --git`}
+        code={`prozen publish paper.qmd \\\n  --editors alice@uni.edu \\\n  --commenters reviewer@uni.edu \\\n  --expires 7d\n\n# Re-render local figures while preserving collaborator prose and comments:\nprozen update paper.qmd --render -m "Updated model figures"\n\n# Inspect diffs and merge verified prose edits back locally:\nprozen pull paper.qmd --dry-run\nprozen pull paper.qmd --jj     # or --git`}
       />
 
       <p class="muted" style="font-size: 0.9rem;">
@@ -277,7 +277,7 @@ const toc: TocItem[] = [
           storyboard={[
             "Run `prozen publish paper.qmd --editors ... --commenters ...` from the manuscript directory.",
             "Open the published URL as a collaborator: edit prose, add an anchored comment, and view revision history.",
-            "Run `prozen publish paper.qmd --update --render` locally to update plots without overwriting collaborator text.",
+            "Run `prozen update paper.qmd --render` locally to update plots without overwriting collaborator text.",
             "Run `prozen pull paper.qmd --dry-run` and merge prose edits cleanly back into the local repository.",
           ]}
         />

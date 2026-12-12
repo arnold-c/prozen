@@ -1052,6 +1052,7 @@ export class RelaySessionController {
     // POST /admin/sessions/:id/publish (creates initial session OR updates existing Pass-1)
     if (pathname.endsWith("/publish") && req.method === "POST") {
       const body = (await req.json()) as {
+        mode?: "create" | "update";
         sessionId?: string;
         rootFile?: string;
         title?: string;
@@ -1070,6 +1071,23 @@ export class RelaySessionController {
 
       const sessionId = body.sessionId || sessionIdFromPath || this.store.getSessionId();
       if (!sessionId) return jsonResponse({ error: "Missing sessionId" }, 400);
+
+      if (body.mode === "create" && this.store.isInitialized()) {
+        return jsonResponse(
+          {
+            error: `Session "${sessionId}" already exists. Run 'prozen update ${sessionId}' to refresh it, or publish with --new to create a separate session.`,
+          },
+          409,
+        );
+      }
+      if (body.mode === "update" && !this.store.isInitialized()) {
+        return jsonResponse(
+          {
+            error: `Session "${sessionId}" not found on relay. Publish it first with 'prozen publish'.`,
+          },
+          404,
+        );
+      }
 
       let htmlKey: string;
       if (typeof body.html === "string") {
@@ -1120,6 +1138,7 @@ export class RelaySessionController {
         assets,
         manifest: body.manifest,
         files: body.files,
+        title: body.title,
         author: actor.email ?? actor.name,
         message: body.message,
         branchId: body.branchId,

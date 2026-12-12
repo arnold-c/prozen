@@ -35,6 +35,7 @@ import {
   revokeRelaySession,
   sanitizeVcsBranchName,
   updateRelayAccess,
+  updateRelaySession,
 } from "../cli/src/relay-client.ts";
 import { BunRelayServer } from "../relay/src/bun-server.ts";
 
@@ -172,7 +173,7 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     expect(Date.parse(iso)).toBe(1_700_000_000_000 + 24 * 3600 * 1000);
   });
 
-  test("full publish -> collaborate -> --update -> log -> dry-run pull -> 3-way merge pull -> revoke round-trip", async () => {
+  test("full publish -> collaborate -> update -> log -> dry-run pull -> 3-way merge pull -> revoke round-trip", async () => {
     const repoRoot = makeTempDir("prozen-cli-e2e-");
     const configDir = makeTempDir("prozen-cfg-");
     mkdirSync(join(repoRoot, ".git"), { recursive: true });
@@ -230,6 +231,16 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     });
     activeRelay = relay;
 
+    // 0. Running `prozen update` before publishing fails with a clear message pointing to `prozen publish`
+    await expect(
+      updateRelaySession({
+        target: paperPath,
+        relay: { relayUrl: relay.url, hostToken },
+        reuseHtmlPath: htmlPath,
+        configDir,
+      }),
+    ).rejects.toThrow(/No published session found.*prozen publish/s);
+
     // 1. Initial publish
     const pub1 = await publishToRelay({
       docPath: paperPath,
@@ -246,6 +257,39 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     expect(pub1.watchedFiles.sort()).toEqual(["intro.qmd", "paper.qmd"]);
     expect(pub1.editUrl).toBeDefined();
     expect(findPublishedSession(paperPath, configDir)?.sessionId).toBe(pub1.sessionId);
+
+    // 1b. Re-running `prozen publish` without `--new` fails and points to `prozen update` or `--new`
+    await expect(
+      publishToRelay({
+        docPath: paperPath,
+        relay: { relayUrl: relay.url, hostToken },
+        reuseHtmlPath: htmlPath,
+        configDir,
+      }),
+    ).rejects.toThrow(/already has an active published session.*prozen update.*--new/s);
+
+    // Passing an existing explicit sessionId to `publishToRelay` also fails cleanly
+    await expect(
+      publishToRelay({
+        docPath: paperPath,
+        sessionId: pub1.sessionId,
+        relay: { relayUrl: relay.url, hostToken },
+        reuseHtmlPath: htmlPath,
+        configDir,
+      }),
+    ).rejects.toThrow(/already exists.*prozen update/s);
+
+    // Even with a fresh local configDir, the relay rejects `mode: "create"` on an existing session (409)
+    const emptyCfgDir = makeTempDir("prozen-empty-cfg-");
+    await expect(
+      publishToRelay({
+        docPath: paperPath,
+        sessionId: pub1.sessionId,
+        relay: { relayUrl: relay.url, hostToken },
+        reuseHtmlPath: htmlPath,
+        configDir: emptyCfgDir,
+      }),
+    ).rejects.toThrow(/409.*already exists/);
 
     const editToken = new URL(pub1.editUrl!).searchParams.get("token")!;
 
@@ -304,12 +348,11 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
       collab.close();
     }
 
-    // 3. Host updates figure & publishes `--update` -> new figure uploaded, collaborator prose preserved!
+    // 3. Host updates figure via `prozen update` -> new figure uploaded, collaborator prose preserved!
     writeFileSync(figPath, "<svg>PLOT_V2_UPDATED</svg>");
-    const pub2 = await publishToRelay({
-      docPath: paperPath,
+    const pub2 = await updateRelaySession({
+      target: paperPath,
       relay: { relayUrl: relay.url, hostToken },
-      update: true,
       reuseHtmlPath: htmlPath,
       message: "Refreshed plots",
       configDir,
@@ -323,14 +366,14 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     );
     expect(await plotV2.text()).toBe("<svg>PLOT_V2_UPDATED</svg>");
 
-    // Re-running `--update` with unchanged figure deduplicates asset upload (`skippedAssets === 1`)
-    const pub3 = await publishToRelay({
-      docPath: paperPath,
+    // Re-running `prozen update` targeting by sessionId directly deduplicates asset upload (`skippedAssets === 1`)
+    const pub3 = await updateRelaySession({
+      target: pub1.sessionId,
       relay: { relayUrl: relay.url, hostToken },
-      update: true,
       reuseHtmlPath: htmlPath,
       configDir,
     });
+    expect(pub3.sessionId).toBe(pub1.sessionId);
     expect(pub3.uploadedAssets).toBe(0);
     expect(pub3.skippedAssets).toBe(1);
 
@@ -454,6 +497,9 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     });
     expect(listedBoth.sessions.length).toBe(2);
 
+    await expect(
+      updateRelaySession({ target: paperPath, relay: { hostToken }, reuseHtmlPath: htmlPath, configDir }),
+    ).rejects.toThrow(/Multiple Prozen sessions exist.*prozen ls/s);
     await expect(
       revokeRelaySession({ target: paperPath, relay: { hostToken }, configDir }),
     ).rejects.toThrow(/Multiple Prozen sessions exist.*prozen ls/s);
@@ -872,7 +918,7 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     expect(() => parseCollaboratorGrantSpec("bob@uni.edu:bogus-rule")).toThrow(/Unknown rule/);
   });
 
-  test("publish access defaults, --update preservation, and `prozen access` live inspect/update end-to-end", async () => {
+  test("publish access defaults, update preservation, and `prozen access` live inspect/update end-to-end", async () => {
     const dir = makeTempDir("prozen-cli-access-");
     const cfgDir = makeTempDir("prozen-cli-access-cfg-");
     const paperPath = join(dir, "paper.qmd");
@@ -947,14 +993,12 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
       })).status,
     ).toBe(403);
 
-    // 2. Partial `--update` changing only `viewerHistory: true` preserves existing editors/commenters/viewers & grants!
-    await publishToRelay({
-      docPath: paperPath,
+    // 2. `updateRelaySession` preserves existing editors/commenters/viewers & grants completely untouched!
+    await updateRelaySession({
+      target: paperPath,
       reuseHtmlPath: htmlPath,
-      update: true,
       relay: { relayUrl: relay.url, hostToken: hostSecret },
       configDir: cfgDir,
-      access: { viewerHistory: true },
     });
 
     const infoAfterUpdate = await getRelayAccess({
@@ -965,8 +1009,26 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     expect(infoAfterUpdate.accessPolicy.editors).toEqual(["alice@uni.edu"]);
     expect(infoAfterUpdate.accessPolicy.commenters).toEqual(["bob@uni.edu", "carol@uni.edu"]);
     expect(infoAfterUpdate.accessPolicy.viewers).toEqual(["dave@uni.edu"]);
-    expect(infoAfterUpdate.accessPolicy.viewerHistory).toBe(true);
+    expect(infoAfterUpdate.accessPolicy.viewerHistory).toBeUndefined();
     expect(infoAfterUpdate.accessPolicy.collaboratorPermissions?.["bob@uni.edu"]?.branches).toBe("all");
+
+    // 2b. `prozen access` updates `viewerHistory: true` live without re-rendering and preserves all role lists & grants
+    await updateRelayAccess({
+      target: paperPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      configDir: cfgDir,
+      viewerHistory: true,
+    });
+    const infoAfterViewerHistory = await getRelayAccess({
+      target: paperPath,
+      relay: { relayUrl: relay.url, hostToken: hostSecret },
+      configDir: cfgDir,
+    });
+    expect(infoAfterViewerHistory.accessPolicy.editors).toEqual(["alice@uni.edu"]);
+    expect(infoAfterViewerHistory.accessPolicy.commenters).toEqual(["bob@uni.edu", "carol@uni.edu"]);
+    expect(infoAfterViewerHistory.accessPolicy.viewers).toEqual(["dave@uni.edu"]);
+    expect(infoAfterViewerHistory.accessPolicy.viewerHistory).toBe(true);
+    expect(infoAfterViewerHistory.accessPolicy.collaboratorPermissions?.["bob@uni.edu"]?.branches).toBe("all");
     expect(
       (await fetch(`${relay.url}/s/${pub.sessionId}/__prozen/history`, {
         headers: { "X-Auth-Email": "dave@uni.edu" },
@@ -1030,7 +1092,7 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     expect(summaryText).toContain("branches=main, alt-draft");
   });
 
-  test("publishToRelay --update prunes removed includes, surfaces merge conflicts, and supports --overwrite", async () => {
+  test("updateRelaySession prunes removed includes, surfaces merge conflicts, and supports --overwrite", async () => {
     const dir = makeTempDir("cli-relay-update-fix-");
     const cfgDir = makeTempDir("cli-relay-update-cfg-");
     const hostSecret = "update-fix-secret";
@@ -1094,17 +1156,16 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
       collab.close();
     }
 
-    // 3. Host removes appendix.qmd include AND fixes missing space in summary.qmd, then runs `--update`
+    // 3. Host removes appendix.qmd include AND fixes missing space in summary.qmd, then runs `prozen update`
     writeFileSync(
       paperPath,
       ["---", 'title: "Short Paper"', "---", "", "{{< include summary.qmd >}}", ""].join("\n"),
     );
     writeFileSync(summaryPath, fixedSummary);
 
-    const pub2 = await publishToRelay({
-      docPath: paperPath,
+    const pub2 = await updateRelaySession({
+      target: paperPath,
       relay: { relayUrl: relay.url, hostToken: hostSecret },
-      update: true,
       reuseHtmlPath: htmlPath,
       configDir: cfgDir,
     });
@@ -1124,11 +1185,10 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     });
     expect(dryPull.changedFiles).toEqual(["summary.qmd"]);
 
-    // 4. Host re-runs `--update --overwrite` to push local fixed `.qmd` files onto `main`
-    const pub3 = await publishToRelay({
-      docPath: paperPath,
+    // 4. Host re-runs `prozen update --overwrite` to push local fixed `.qmd` files onto `main`
+    const pub3 = await updateRelaySession({
+      target: paperPath,
       relay: { relayUrl: relay.url, hostToken: hostSecret },
-      update: true,
       overwriteProse: true,
       reuseHtmlPath: htmlPath,
       configDir: cfgDir,

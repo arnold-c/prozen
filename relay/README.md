@@ -275,14 +275,15 @@ prozen publish paper.qmd \
 prozen ls
 
 # Re-render local computations/figures and refresh Pass-1 HTML on all branches
-# (preserves all collaborator prose edits, branches, and comments!)
-prozen publish paper.qmd --update --render -m "Updated model figures"
-# (Tip: pass --reuse-html instead of --render if you already rendered paper.html.)
+# (preserves all collaborator prose edits, branches, comments, and access permissions!)
+prozen update paper.qmd --render -m "Updated model figures"
+# (Tip: pass --reuse-html instead of --render if you already rendered paper.html,
+# or pass a session ID from `prozen ls`: `prozen update paper-0cfb551b --render`.)
 
 # Force-sync local `.qmd` files onto the target branch when remote prose conflicts or diverges
 # (non-destructive: auto-checkpoints prior remote state into revision history first;
 # targets `main` or `--branch <name>` by default—add `--all-branches` to overwrite every branch):
-prozen publish paper.qmd --update --overwrite --render -m "Sync local .qmd fixes"
+prozen update paper.qmd --overwrite --render -m "Sync local .qmd fixes"
 
 # Inspect or update a live session's roles, branch scopes, history & comment privileges
 # without re-rendering Quarto (connected tabs whose permissions change auto-reconnect):
@@ -290,8 +291,6 @@ prozen access paper.qmd
 prozen access paper.qmd --add-editor carol@uni.edu
 prozen access paper.qmd --commenter-all-branches
 prozen access paper.qmd --grant bob@uni.edu:branches=main+alt-draft,resolve
-
-# (You can also pass access flags directly on `prozen publish --update`; unspecified role lists are preserved.)
 
 # Inspect the remote revision tree, branches, verified authors, and diff stats:
 prozen log paper.qmd
@@ -386,12 +385,12 @@ prozen access paper.qmd --remove dave@uni.edu                          # remove 
 | **History** | `history`, `no-history`, `history=true\|false` | Shows or hides the History button, `/__prozen/history`, and revision diffs |
 | **Comment level** | `none` (`no-comments`), `own`, `resolve`, `moderate`, `comments=<level>` | Overrides comment action permissions (ignored for `viewer`, which is always read-only) |
 
-### Live updates, partial `--update`, and branch landing behavior
+### Live access updates, `prozen update`, and branch landing behavior
 
 - **Live updates without re-rendering (`prozen access`):** Changes take effect immediately on the relay. Connected collaborators whose role, branch scope, history access, or comment level changed are automatically reconnected so their browser UI reflects the new permissions right away; unaffected collaborators (such as editors actively typing) remain connected without interruption.
 - **Merging & resetting overrides:** Running `prozen access paper.qmd --grant bob@uni.edu:resolve` merges into Bob's existing override rather than erasing his previously granted `branches=all`. Run `prozen access paper.qmd --reset-grant bob@uni.edu` (or `--reset-grant all`) to clear overrides back to session role defaults.
-- **Preserving allowlists on `prozen publish --update`:** Passing a partial access flag during a Pass-1 refresh (e.g. `prozen publish paper.qmd --update --commenter-all-branches`) updates only the specified field(s) without wiping existing `--editors`, `--commenters`, `--viewers`, or per-user overrides.
-- **Resolving `.qmd` conflicts & diverged prose (`--overwrite`):** Plain `prozen publish --update` performs a 3-way merge to preserve collaborator prose and never silently overwrites conflicting lines (reporting any conflicts or diverged remote files in CLI output, and pruning `.qmd` includes removed locally). When you intentionally want your local `.qmd` files to supersede remote prose—for example after pulling and resolving conflicts locally, or fixing a corrupted inline expression—pass `--update --overwrite`. It auto-checkpoints any unsaved remote edits into revision history first (so rollback remains non-destructive) and overwrites only the target branch (`main`, or `--branch <name>`) while keeping other branches prose-preserving unless you also pass `--all-branches`.
+- **Preserving allowlists on `prozen update`:** `prozen update` only refreshes Pass-1 HTML, assets, and `.qmd` sources—your existing `--editors`, `--commenters`, `--viewers`, tokens, and per-user overrides remain completely untouched. Use `prozen access` whenever you want to adjust permissions.
+- **Resolving `.qmd` conflicts & diverged prose (`--overwrite`):** Plain `prozen update` performs a 3-way merge to preserve collaborator prose and never silently overwrites conflicting lines (reporting any conflicts or diverged remote files in CLI output, and pruning `.qmd` includes removed locally). When you intentionally want your local `.qmd` files to supersede remote prose—for example after pulling and resolving conflicts locally, or fixing a corrupted inline expression—pass `prozen update paper.qmd --overwrite`. It auto-checkpoints any unsaved remote edits into revision history first (so rollback remains non-destructive) and overwrites only the target branch (`main`, or `--branch <name>`) while keeping other branches prose-preserving unless you also pass `--all-branches`.
 - **Non-`main` branch allowlists:** If a collaborator is granted only specific non-`main` branch(es) (e.g. `--grant carol@uni.edu:commenter,branches=reviewer-pass`), opening the bare session URL `/s/<session-id>` automatically lands them on their first permitted branch (`reviewer-pass`), while requests to `main` or any other branch return `403`.
 - **Inspecting or scripting policies:** Run `prozen access paper.qmd` for a formatted summary (including active role defaults and every per-collaborator override), or `prozen access paper.qmd --json` for machine-readable output.
 
@@ -403,7 +402,7 @@ You do **not** need to deploy a separate Cloudflare Worker per paper.
 
 **One Worker (`prozen-relay`) + one Durable Object class (`ProzenSessionDO`) hosts unlimited documents simultaneously with full isolation:**
 - `ProzenSessionDO` is a Durable Object *class*, not a single database. Each published session gets a unique `sessionId` (e.g. `paper-a-1111`, `grant-draft-2222`), and Cloudflare spawns a **separate Durable Object instance with its own isolated SQLite database** for every session ID.
-- Each session has its own URL (`/s/<session-id>`), its own `--editors` / `--commenters` / `--viewers` email allowlist, its own allowlisted R2 asset manifest (collaborators on Paper A can never fetch figures belonging to Paper B), and independent `publish --update`, `pull`, `revoke`, and `restore`.
+- Each session has its own URL (`/s/<session-id>`), its own `--editors` / `--commenters` / `--viewers` email allowlist, its own allowlisted R2 asset manifest (collaborators on Paper A can never fetch figures belonging to Paper B), and independent `update`, `access`, `pull`, `revoke`, and `restore`.
 
 ```bash
 # Share two different papers with two completely separate collaborator groups on the same relay:
@@ -655,9 +654,9 @@ Follow the generated `./prozen-relay-docker/README.md` to copy your Linux `proze
 | `prozen relay status` or `prozen publish` fails with `302` or unexpected HTML | Check that Policy 2 in Cloudflare Zero Trust Access uses Action **`Service Auth`** (not `Allow`) and includes your `prozen-host-cli` Service Token, and run `prozen relay config` to verify `CF-Access-Client-Id, CF-Access-Client-Secret` are saved. |
 | `401 Cloudflare Access login required` when opening `/s/<id>` in a browser | You opened the unprotected `*.workers.dev` URL or a hostname not matched by your Access application. Re-run Step 5 with `--domain prozen.yourdomain.com --no-workers-dev` and open `https://prozen.yourdomain.com/s/<id>`. |
 | `401 Cloudflare Access JWT audience mismatch` or `Unexpected JWT issuer` | Double-check `--cf-aud` (must be the Application's **AUD Tag**, not the Service Token Client ID) and `--cf-team-domain` (`<team>.cloudflareaccess.com`), then re-run Step 5. |
-| `403 Account <email> is not authorized for this Prozen session` after Zero Trust login | The user authenticated via Cloudflare Access, but their email isn't in `--editors` / `--commenters` / `--viewers` or `--host-email`. Run `prozen publish paper.qmd --update --editors ... --commenters ...` with the full allowlist. |
+| `403 Account <email> is not authorized for this Prozen session` after Zero Trust login | The user authenticated via Cloudflare Access, but their email isn't in `--editors` / `--commenters` / `--viewers` or `--host-email`. Run `prozen access paper.qmd --add-editor <email>` (or `--add-commenter` / `--add-viewer`). |
 | Browser stays stuck on your Cloudflare billing/login email (`403 Account <cf-email> is not authorized`) even after trying another login method | Cloudflare Access caches two `CF_Authorization` cookies (app + team domain). Visit **both** `https://prozen.yourdomain.com/cdn-cgi/access/logout` and `https://<team>.cloudflareaccess.com/cdn-cgi/access/logout`, verify via `https://prozen.yourdomain.com/cdn-cgi/access/get-identity`, and remove your Cloudflare login email from Policy 1 (and uncheck the built-in **Cloudflare** login method on the Access app) unless you also add it as `--host-email` or `--editors`. |
-| `prozen pull` / `log` / `revoke` still hits an old `*.workers.dev` URL after switching to a custom domain | `~/.config/prozen/published.json` stored the previous URL for that file. Re-publish with `prozen publish paper.qmd --update --editors ...` to update it, or revoke the old session via `prozen revoke --relay https://prozen-relay.<subdomain>.workers.dev paper.qmd` and publish fresh. |
+| `prozen pull` / `log` / `revoke` still hits an old `*.workers.dev` URL after switching to a custom domain | `~/.config/prozen/published.json` stored the previous URL for that file. Refresh it against the new URL via `prozen update paper.qmd --relay https://prozen.yourdomain.com`, or revoke the old session via `prozen revoke --relay https://prozen-relay.<subdomain>.workers.dev paper.qmd` and publish fresh. |
 | `No loader is configured for ".html" files: paper.html` | You ran `wrangler deploy paper.html`. `wrangler` deploys the relay Worker, not Quarto output—use `prozen relay deploy cloudflare` once, then `prozen publish paper.qmd`. |
 | `Failed to create R2 bucket "prozen-relay-assets"` | Activate R2 once in Cloudflare Dashboard (**Storage & Databases → R2 Object Storage**, Step 2), then re-run `prozen relay deploy cloudflare`. |
 | `prozen relay deploy cloudflare` didn't preserve earlier domain/Access flags | Upgrade your `prozen` binary to the latest release (or re-run `bun run install:bin` if developing from source) so it includes saved `deployConfig` support, then re-run Step 5 once. |

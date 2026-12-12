@@ -88,7 +88,7 @@ prozen publish paper.qmd \\
 prozen access paper.qmd --grant reviewer@uni.edu:all-branches,resolve
 
 # 3. Re-render local figures while preserving collaborator prose and comments
-prozen publish paper.qmd --update --render -m "Updated model figures"
+prozen update paper.qmd --render -m "Updated model figures"
 
 # 4. Inspect revision tree and pull prose-only diffs back locally
 prozen log paper.qmd

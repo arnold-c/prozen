@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { existsSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type {
   BranchAccessScope,
@@ -25,6 +26,7 @@ import {
   type ParsedCollaboratorGrant,
   checkRelayStatus,
   fetchRelayLog,
+  findPublishedSession,
   formatAccessPolicySummary,
   formatRevisionTreeAscii,
   formatSessionListTable,
@@ -41,6 +43,7 @@ import {
   restoreRelaySession,
   revokeRelaySession,
   updateRelayAccess,
+  updateRelaySession,
 } from "./relay-client.ts";
 import {
   clearRelayConfig,
@@ -272,9 +275,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let cfAccessClientSecret: string | undefined;
   let sessionId: string | undefined;
   let createNew = false;
-  let update = false;
   let overwriteProse = false;
   let allBranchesExplicit = false;
+  let allBranchesFlagSeen = false;
   let localOnly = false;
   let title: string | undefined;
   let message: string | undefined;
@@ -344,7 +347,12 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else if (arg === "--cf-client-secret") cfAccessClientSecret = nextVal(arg);
     else if (arg === "--session") sessionId = nextVal(arg);
     else if (arg === "--new") createNew = true;
-    else if (arg === "--update") update = true;
+    else if (arg === "--update") {
+      throw new Error(
+        `The --update flag has been replaced by 'prozen update <document.qmd|sessionId>'.\n` +
+          `Example: prozen update paper.qmd --render -m "Updated figures"`,
+      );
+    }
     else if (arg === "--overwrite") overwriteProse = true;
     else if (arg === "--local") localOnly = true;
     else if (arg === "--title") title = nextVal(arg);
@@ -354,10 +362,12 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else if (arg === "--all-branches") {
       updateAllBranches = true;
       allBranchesExplicit = true;
+      allBranchesFlagSeen = true;
       pullAllBranches = true;
     } else if (arg === "--no-all-branches") {
       updateAllBranches = false;
       allBranchesExplicit = false;
+      allBranchesFlagSeen = true;
       pullAllBranches = false;
     } else if (arg === "--branch-prefix") branchPrefix = nextVal(arg);
     else if (arg === "--host-email") {
@@ -516,6 +526,12 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   }
 
   if (subcmd === "publish") {
+    if (overwriteProse || branchId || allBranchesFlagSeen) {
+      throw new Error(
+        `Flags --overwrite, --branch, and --all-branches/--no-all-branches apply to existing sessions. Use 'prozen update ${target} ...' instead.`,
+      );
+    }
+
     const resolvedDoc = resolve(target);
     let reuseHtmlPath: string | undefined;
     if (reuseHtmlFlag) {
@@ -527,22 +543,16 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     const effEditors = [...editors];
     const effCommenters = [...commenters];
     const effViewers = [...viewers];
-    let effEditorsSpecified = editorsSpecified;
-    let effCommentersSpecified = commentersSpecified;
-    let effViewersSpecified = viewersSpecified;
     const collaboratorPermissions: Record<string, CollaboratorPermissionOverride> = {};
 
     for (const g of grants) {
       if (g.role === "editor") {
         if (!effEditors.includes(g.email)) effEditors.push(g.email);
-        effEditorsSpecified = true;
       } else if (g.role === "commenter") {
         if (!effCommenters.includes(g.email)) effCommenters.push(g.email);
-        effCommentersSpecified = true;
       } else if (g.role === "viewer") {
         if (!effViewers.includes(g.email)) effViewers.push(g.email);
-        effViewersSpecified = true;
-      } else if (!update) {
+      } else {
         const hostNorm = hostEmail?.trim().toLowerCase();
         const hasRole =
           g.email === hostNorm ||
@@ -576,33 +586,25 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       },
       sessionId,
       createNew,
-      update,
       title,
       message,
-      branchId,
-      updateAllBranches,
-      overwriteProse,
-      overwriteAllBranches: overwriteProse && allBranchesExplicit,
-      access:
-        accessSpecified || !update
-          ? {
-              hostEmail,
-              editors: !update || effEditorsSpecified ? effEditors : undefined,
-              commenters: !update || effCommentersSpecified ? effCommenters : undefined,
-              viewers: !update || effViewersSpecified ? effViewers : undefined,
-              editToken,
-              commentToken,
-              viewToken,
-              requireToken,
-              expiresAt: !update ? (expiresAt ?? null) : expiresAt,
-              commenterBranches,
-              commenterHistory,
-              commenterCommentLevel,
-              viewerBranches,
-              viewerHistory,
-              collaboratorPermissions: hasCollabPerms ? collaboratorPermissions : undefined,
-            }
-          : undefined,
+      access: {
+        hostEmail,
+        editors: effEditors,
+        commenters: effCommenters,
+        viewers: effViewers,
+        editToken,
+        commentToken,
+        viewToken,
+        requireToken,
+        expiresAt: expiresAt ?? null,
+        commenterBranches,
+        commenterHistory,
+        commenterCommentLevel,
+        viewerBranches,
+        viewerHistory,
+        collaboratorPermissions: hasCollabPerms ? collaboratorPermissions : undefined,
+      },
       generateTokens,
       reuseHtmlPath,
       forceRender,
@@ -616,7 +618,76 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     });
 
     console.log(
-      `[prozen] ${res.mode === "created" ? "Published" : "Updated"} session "${res.sessionId}" ` +
+      `[prozen] Published session "${res.sessionId}" ` +
+        `(rev ${res.revision.id}, ${res.watchedFiles.length} .qmd file(s), ` +
+        `${res.totalAssets} allowlisted asset(s): ${res.uploadedAssets} uploaded, ${res.skippedAssets} cached)`,
+    );
+    console.log(`  Session URL: ${res.shareUrl}`);
+    if (res.editUrl) console.log(`  Editor URL:    ${res.editUrl}`);
+    if (res.commentUrl) console.log(`  Commenter URL: ${res.commentUrl}`);
+    if (res.viewUrl) console.log(`  Viewer URL:    ${res.viewUrl}`);
+    return;
+  }
+
+  if (subcmd === "update") {
+    if (createNew) {
+      throw new Error(
+        `Flag --new is only used when creating a new session with 'prozen publish ${target} --new'.`,
+      );
+    }
+    if (accessSpecified || generateTokens) {
+      throw new Error(
+        `Collaborator access flags cannot be passed to 'prozen update'. Run 'prozen access ${target} ...' to inspect or update permissions live without re-rendering.`,
+      );
+    }
+
+    let reuseHtmlPath: string | undefined;
+    if (reuseHtmlFlag) {
+      if (reuseHtmlExplicit) {
+        reuseHtmlPath = resolve(reuseHtmlExplicit);
+      } else {
+        const candidateTarget = resolve(target);
+        const docForReuse = existsSync(candidateTarget)
+          ? candidateTarget
+          : findPublishedSession(sessionId ?? target)?.rootFile;
+        if (docForReuse) {
+          reuseHtmlPath = join(
+            dirname(docForReuse),
+            `${basename(docForReuse, extname(docForReuse))}.html`,
+          );
+        }
+      }
+    }
+
+    const res = await updateRelaySession({
+      target,
+      sessionId,
+      relay: {
+        relayUrl,
+        hostToken,
+        headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
+        cfAccessClientId,
+        cfAccessClientSecret,
+      },
+      title,
+      message,
+      branchId,
+      updateAllBranches,
+      overwriteProse,
+      overwriteAllBranches: overwriteProse && allBranchesExplicit,
+      reuseHtmlPath,
+      forceRender,
+      fullRender,
+      renderCmd,
+      useCache,
+      cacheLoc,
+      quartoBin,
+      extraQuartoArgs,
+      onLog: (line) => console.error(`[prozen] ${line}`),
+    });
+
+    console.log(
+      `[prozen] Updated session "${res.sessionId}" ` +
         `(rev ${res.revision.id}, ${res.watchedFiles.length} .qmd file(s), ` +
         `${res.totalAssets} allowlisted asset(s): ${res.uploadedAssets} uploaded, ${res.skippedAssets} cached)`,
     );
@@ -649,7 +720,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         );
       }
       console.warn(
-        `  Run 'prozen pull ${target} --dry-run' to inspect remote edits, or re-run with '--update --overwrite' to sync local .qmd files.`,
+        `  Run 'prozen pull ${target} --dry-run' to inspect remote edits, or 'prozen update ${target} --overwrite' to sync local .qmd files.`,
       );
     } else if (res.staleFilesByBranch) {
       const staleEntries = Object.entries(res.staleFilesByBranch).filter(([, files]) => files.length > 0);
@@ -657,7 +728,7 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         for (const [bId, files] of staleEntries) {
           console.log(
             `[prozen] Note: branch "${bId}" has remote prose differing from local files in: ${files.join(", ")} ` +
-              `(will morph over Pass-1 HTML; run 'prozen pull ${target} --dry-run' to inspect or '--update --overwrite' to sync local .qmd files)`,
+              `(will morph over Pass-1 HTML; run 'prozen pull ${target} --dry-run' to inspect or 'prozen update ${target} --overwrite' to sync local .qmd files)`,
           );
         }
       }
@@ -1810,7 +1881,7 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
 function needsRelaySecrets(rawArgv: string[]): boolean {
   const first = rawArgv[0];
   if (!first || rawArgv.includes("-h") || rawArgv.includes("--help")) return false;
-  if (["publish", "pull", "log", "access", "revoke", "restore", "ls", "list"].includes(first)) {
+  if (["publish", "update", "pull", "log", "access", "revoke", "restore", "ls", "list"].includes(first)) {
     return true;
   }
   if (first === "relay") {
@@ -1867,6 +1938,7 @@ async function main(): Promise<void> {
   }
   if (
     first === "publish" ||
+    first === "update" ||
     first === "ls" ||
     first === "list" ||
     first === "pull" ||

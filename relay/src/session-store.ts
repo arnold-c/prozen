@@ -70,6 +70,7 @@ export interface PublishUpdateInput {
   assets: Record<string, AssetReference>;
   manifest: PreviewManifest;
   files: Record<string, string>;
+  title?: string;
   author?: string;
   message?: string;
   /** Target branch (default "main") */
@@ -846,6 +847,9 @@ export class RelaySessionStore {
     const overwriteProse = Boolean(input.overwriteProse);
     const overwriteAllBranches = overwriteProse && Boolean(input.overwriteAllBranches);
 
+    if (input.title) {
+      this.setMeta("title", input.title);
+    }
     this.setMeta("watchedFiles", JSON.stringify(Object.keys(nextBaseFiles).sort()));
     this.setMeta("knitrInlineR", input.manifest.knitrInlineR ? "1" : "0");
     this.setMeta("baseFiles", JSON.stringify(nextBaseHashes));

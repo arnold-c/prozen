@@ -46,10 +46,11 @@ import {
 
 /**
  * Host-side CLI client for Prozen's air-gapped remote collaboration relay:
- *   - `prozen publish` (initial + `--update` Pass-1 refresh preserving collaborator prose)
+ *   - `prozen publish` (initial Pass-1 publish creating a new collaborative session)
+ *   - `prozen update` (refresh Pass-1 HTML/computations on an existing session, preserving collaborator prose)
  *   - `prozen pull` (defense-in-depth local prose-only guard + 3-way merge + optional `--jj`)
  *   - `prozen log` (ASCII revision DAG & branch tree)
- *   - `prozen revoke` (immediately invalidate a shared session on the relay)
+ *   - `prozen revoke` / `prozen restore` (invalidate or re-enable a shared session on the relay)
  */
 
 export interface RelayConnectionConfig {
@@ -317,20 +318,7 @@ export function parseCollaboratorGrantSpec(raw: string): ParsedCollaboratorGrant
   return { email, role, override };
 }
 
-export interface PublishToRelayOptions {
-  docPath: string;
-  relay?: Partial<RelayConnectionConfig>;
-  sessionId?: string;
-  createNew?: boolean;
-  update?: boolean;
-  title?: string;
-  message?: string;
-  branchId?: string;
-  updateAllBranches?: boolean;
-  overwriteProse?: boolean;
-  overwriteAllBranches?: boolean;
-  access?: RelayAccessInput;
-  generateTokens?: boolean;
+export interface Pass1RenderOptions {
   reuseHtmlPath?: string;
   forceRender?: boolean;
   fullRender?: boolean;
@@ -340,6 +328,34 @@ export interface PublishToRelayOptions {
   quartoBin?: string;
   extraQuartoArgs?: string[];
   onLog?: (line: string) => void;
+}
+
+export interface PublishToRelayOptions extends Pass1RenderOptions {
+  docPath: string;
+  relay?: Partial<RelayConnectionConfig>;
+  sessionId?: string;
+  createNew?: boolean;
+  title?: string;
+  message?: string;
+  access?: RelayAccessInput;
+  generateTokens?: boolean;
+  configDir?: string;
+}
+
+export interface UpdateRelaySessionOptions extends Pass1RenderOptions {
+  /** Target `.qmd` file path or existing `sessionId` from `prozen ls` */
+  target: string;
+  /** Optional explicit `.qmd` path when `target` is a sessionId or moved file */
+  docPath?: string;
+  /** Optional explicit session ID override when a `.qmd` file has multiple sessions */
+  sessionId?: string;
+  relay?: Partial<RelayConnectionConfig>;
+  title?: string;
+  message?: string;
+  branchId?: string;
+  updateAllBranches?: boolean;
+  overwriteProse?: boolean;
+  overwriteAllBranches?: boolean;
   configDir?: string;
 }
 
@@ -363,6 +379,8 @@ export interface PublishToRelayResult {
   totalAssets: number;
   watchedFiles: string[];
 }
+
+export type UpdateRelaySessionResult = PublishToRelayResult;
 
 export interface PullExportResponse {
   sessionId: string;
@@ -1086,86 +1104,30 @@ export async function checkRelayStatus(
   }
 }
 
-// --- Command 1: `prozen publish` ---
+// --- Shared Pass-1 Render & Content-Addressed Asset Upload Pipeline ---
 
-export async function publishToRelay(options: PublishToRelayOptions): Promise<PublishToRelayResult> {
-  const resolvedDoc = resolve(options.docPath);
-  if (!existsSync(resolvedDoc)) {
-    throw new Error(`Document not found: ${resolvedDoc}`);
-  }
+interface PreparedPass1Bundle {
+  rootRelFile: string;
+  docDir: string;
+  serveRoot: string;
+  manifest: ReturnType<typeof extractManifest>;
+  files: Record<string, string>;
+  htmlSha256: string;
+  assetManifest: Record<string, { sha256: string; contentType: string }>;
+  uploadedAssets: number;
+  skippedAssets: number;
+  totalAssets: number;
+  watchedFiles: string[];
+}
 
-  const resolved = resolveEffectiveRelayConnection(options.relay, options.configDir);
-  const relayUrl = resolved.relayUrl;
-  if (!relayUrl) {
-    throw new Error(
-      "Missing relay URL. Pass --relay <url>, set PROZEN_RELAY_URL, or run 'prozen relay config'.",
-    );
-  }
-  if (!resolved.hostToken) {
-    throw new Error(
-      "Missing host relay token. Pass --token <secret>, set PROZEN_RELAY_TOKEN, or run 'prozen relay config'.",
-    );
-  }
-  const relay: RelayConnectionConfig = {
-    relayUrl,
-    hostToken: resolved.hostToken,
-    headers: resolved.headers,
-  };
-
-  const allDocMatches = findPublishedSessionsForTarget(resolvedDoc, options.configDir);
-  let existingRecord: PublishedSessionRecord | null = null;
-  let sessionId = options.sessionId?.trim();
-
-  if (sessionId) {
-    existingRecord = findPublishedSession(sessionId, options.configDir);
-  } else if (options.createNew) {
-    const existingIds = new Set(Object.keys(readPublishedRegistry(options.configDir).sessions));
-    do {
-      sessionId = makeSessionSlug(resolvedDoc);
-    } while (existingIds.has(sessionId));
-    existingRecord = null;
-  } else if (options.update) {
-    if (allDocMatches.length === 0) {
-      throw new Error(
-        `No published session found for ${resolvedDoc}. Publish it first or specify --session <id>.`,
-      );
-    }
-    if (allDocMatches.length > 1) {
-      throw formatAmbiguousSessionsError(
-        resolvedDoc,
-        allDocMatches,
-        `prozen publish ${options.docPath} --update --session <id>`,
-      );
-    }
-    existingRecord = allDocMatches[0]!;
-    sessionId = existingRecord.sessionId;
-  } else {
-    const activeMatches = allDocMatches.filter((m) => !m.revoked);
-    if (activeMatches.length > 1) {
-      throw formatAmbiguousSessionsError(
-        resolvedDoc,
-        activeMatches,
-        `prozen publish ${options.docPath} --session <id>`,
-      );
-    }
-    if (activeMatches.length === 1) {
-      existingRecord = activeMatches[0]!;
-      sessionId = existingRecord.sessionId;
-    } else {
-      const existingIds = new Set(Object.keys(readPublishedRegistry(options.configDir).sessions));
-      do {
-        sessionId = makeSessionSlug(resolvedDoc);
-      } while (existingIds.has(sessionId));
-      if (allDocMatches.length > 0) {
-        options.onLog?.(
-          `Creating new session "${sessionId}" (note: ${allDocMatches.length} revoked session(s) also exist for this file; run 'prozen ls' or 'prozen restore <id>' to manage them).`,
-        );
-      }
-    }
-  }
-
+async function prepareAndUploadPass1Bundle(
+  resolvedDoc: string,
+  relay: RelayConnectionConfig,
+  options: Pass1RenderOptions,
+  actionLabel: "publish" | "update",
+): Promise<PreparedPass1Bundle> {
   if (options.fullRender) {
-    options.onLog?.(`Running full render before publish on ${resolvedDoc}...`);
+    options.onLog?.(`Running full render before ${actionLabel} on ${resolvedDoc}...`);
     await runFullQuartoRender({
       rootPath: resolvedDoc,
       renderCmd: options.renderCmd,
@@ -1231,168 +1193,14 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
       assetManifest[key] = { sha256: info.sha256, contentType: info.contentType };
     }
 
-    // Build accessPolicy when creating or when explicitly requested
-    let accessPolicy: Record<string, unknown> | undefined;
-    let editToken = options.access?.editToken ?? existingRecord?.editToken;
-    let commentToken = options.access?.commentToken ?? existingRecord?.commentToken;
-    let viewToken = options.access?.viewToken ?? existingRecord?.viewToken;
-
-    if (options.generateTokens) {
-      editToken = editToken || `ed_${generateRandomHex(16)}`;
-      commentToken = commentToken || `cm_${generateRandomHex(16)}`;
-      viewToken = viewToken || `vw_${generateRandomHex(16)}`;
-    }
-
-    if (!options.update) {
-      accessPolicy = {
-        hostEmail: options.access?.hostEmail ?? resolved.hostEmail,
-        editors: options.access?.editors ?? [],
-        commenters: options.access?.commenters ?? [],
-        viewers: options.access?.viewers ?? [],
-        editToken,
-        commentToken,
-        viewToken,
-        requireToken: options.access?.requireToken ?? false,
-        expiresAt: options.access?.expiresAt ?? null,
-        ...(options.access?.commenterBranches !== undefined
-          ? { commenterBranches: options.access.commenterBranches }
-          : {}),
-        ...(options.access?.commenterHistory !== undefined
-          ? { commenterHistory: options.access.commenterHistory }
-          : {}),
-        ...(options.access?.commenterCommentLevel !== undefined
-          ? { commenterCommentLevel: options.access.commenterCommentLevel }
-          : {}),
-        ...(options.access?.viewerBranches !== undefined
-          ? { viewerBranches: options.access.viewerBranches }
-          : {}),
-        ...(options.access?.viewerHistory !== undefined
-          ? { viewerHistory: options.access.viewerHistory }
-          : {}),
-        ...(options.access?.collaboratorPermissions &&
-        Object.keys(options.access.collaboratorPermissions).length > 0
-          ? { collaboratorPermissions: options.access.collaboratorPermissions }
-          : {}),
-      };
-    } else if (options.access || options.generateTokens) {
-      // On `--update`, only patch explicitly provided access fields so unspecified role lists stay intact!
-      const patch: Record<string, unknown> = {};
-      if (options.access?.hostEmail !== undefined) patch.hostEmail = options.access.hostEmail;
-      if (options.access?.editors !== undefined) patch.editors = options.access.editors;
-      if (options.access?.commenters !== undefined) patch.commenters = options.access.commenters;
-      if (options.access?.viewers !== undefined) patch.viewers = options.access.viewers;
-      if (options.access?.editToken !== undefined || options.generateTokens) {
-        patch.editToken = editToken;
-      }
-      if (options.access?.commentToken !== undefined || options.generateTokens) {
-        patch.commentToken = commentToken;
-      }
-      if (options.access?.viewToken !== undefined || options.generateTokens) {
-        patch.viewToken = viewToken;
-      }
-      if (options.access?.requireToken !== undefined) {
-        patch.requireToken = options.access.requireToken;
-      }
-      if (options.access?.expiresAt !== undefined) patch.expiresAt = options.access.expiresAt;
-      if (options.access?.commenterBranches !== undefined) {
-        patch.commenterBranches = options.access.commenterBranches;
-      }
-      if (options.access?.commenterHistory !== undefined) {
-        patch.commenterHistory = options.access.commenterHistory;
-      }
-      if (options.access?.commenterCommentLevel !== undefined) {
-        patch.commenterCommentLevel = options.access.commenterCommentLevel;
-      }
-      if (options.access?.viewerBranches !== undefined) {
-        patch.viewerBranches = options.access.viewerBranches;
-      }
-      if (options.access?.viewerHistory !== undefined) {
-        patch.viewerHistory = options.access.viewerHistory;
-      }
-      if (options.access?.collaboratorPermissions !== undefined) {
-        patch.collaboratorPermissions = options.access.collaboratorPermissions;
-      }
-      if (Object.keys(patch).length > 0) {
-        accessPolicy = patch;
-      }
-    }
-
-    const pubRes = await fetch(
-      `${relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
-      {
-        method: "POST",
-        headers: buildAdminHeaders(relay, { "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          sessionId,
-          rootFile: pass1.shadow.rootRelFile,
-          title: options.title ?? basename(resolvedDoc, extname(resolvedDoc)),
-          htmlSha256,
-          assets: assetManifest,
-          manifest,
-          files,
-          accessPolicy,
-          message: options.message,
-          branchId: options.branchId,
-          updateAllBranches: options.updateAllBranches ?? true,
-          overwriteProse: options.overwriteProse,
-          overwriteAllBranches: options.overwriteAllBranches,
-        }),
-      },
-    );
-
-    if (!pubRes.ok) {
-      const errText = await pubRes.text().catch(() => "");
-      throw new Error(`Relay publish failed (${pubRes.status}): ${errText}`);
-    }
-
-    const pubJson = (await pubRes.json()) as {
-      ok: boolean;
-      mode: "created" | "updated";
-      pass1VersionId: string;
-      revision: RelayRevisionSummary;
-      updatedBranches?: string[];
-      overwrittenBranches?: string[];
-      removedFiles?: Array<{ branchId: string; files: string[] }>;
-      conflicts?: Array<{ branchId: string; file: string; conflictCount: number }>;
-      staleFilesByBranch?: Record<string, string[]>;
-    };
-
-    const nowIso = new Date().toISOString();
-    savePublishedSession(
-      {
-        sessionId,
-        relayUrl,
-        rootFile: resolvedDoc,
-        docDir: pass1.shadow.docDir,
-        serveRoot: pass1.shadow.serveRoot,
-        title: options.title ?? basename(resolvedDoc, extname(resolvedDoc)),
-        createdAt: existingRecord?.createdAt ?? nowIso,
-        updatedAt: nowIso,
-        revoked: pubJson.mode === "created" ? false : existingRecord?.revoked ?? false,
-        revokedAt: pubJson.mode === "created" ? undefined : existingRecord?.revokedAt,
-        editToken,
-        commentToken,
-        viewToken,
-      },
-      options.configDir,
-    );
-
-    const shareUrl = `${relayUrl}/s/${encodeURIComponent(sessionId)}`;
     return {
-      sessionId,
-      mode: pubJson.mode,
-      relayUrl,
-      shareUrl,
-      editUrl: editToken ? `${shareUrl}?token=${encodeURIComponent(editToken)}` : undefined,
-      commentUrl: commentToken ? `${shareUrl}?token=${encodeURIComponent(commentToken)}` : undefined,
-      viewUrl: viewToken ? `${shareUrl}?token=${encodeURIComponent(viewToken)}` : undefined,
-      pass1VersionId: pubJson.pass1VersionId,
-      revision: pubJson.revision,
-      updatedBranches: pubJson.updatedBranches,
-      overwrittenBranches: pubJson.overwrittenBranches,
-      removedFiles: pubJson.removedFiles,
-      conflicts: pubJson.conflicts,
-      staleFilesByBranch: pubJson.staleFilesByBranch,
+      rootRelFile: pass1.shadow.rootRelFile,
+      docDir: pass1.shadow.docDir,
+      serveRoot: pass1.shadow.serveRoot,
+      manifest,
+      files,
+      htmlSha256,
+      assetManifest,
       uploadedAssets,
       skippedAssets,
       totalAssets: Object.keys(assetManifest).length,
@@ -1401,6 +1209,356 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
   } finally {
     cleanupPathsList(pass1.cleanupPaths);
   }
+}
+
+// --- Command 1: `prozen publish` (initial session creation) ---
+
+export async function publishToRelay(options: PublishToRelayOptions): Promise<PublishToRelayResult> {
+  const resolvedDoc = resolve(options.docPath);
+  if (!existsSync(resolvedDoc)) {
+    throw new Error(`Document not found: ${resolvedDoc}`);
+  }
+
+  const resolved = resolveEffectiveRelayConnection(options.relay, options.configDir);
+  const relayUrl = resolved.relayUrl;
+  if (!relayUrl) {
+    throw new Error(
+      "Missing relay URL. Pass --relay <url>, set PROZEN_RELAY_URL, or run 'prozen relay config'.",
+    );
+  }
+  if (!resolved.hostToken) {
+    throw new Error(
+      "Missing host relay token. Pass --token <secret>, set PROZEN_RELAY_TOKEN, or run 'prozen relay config'.",
+    );
+  }
+  const relay: RelayConnectionConfig = {
+    relayUrl,
+    hostToken: resolved.hostToken,
+    headers: resolved.headers,
+  };
+
+  const allDocMatches = findPublishedSessionsForTarget(resolvedDoc, options.configDir);
+  let sessionId = options.sessionId?.trim();
+
+  if (sessionId) {
+    const existingById = findPublishedSession(sessionId, options.configDir);
+    if (existingById) {
+      throw new Error(
+        `Session "${sessionId}" already exists.\n` +
+          `To refresh it with local changes, run: prozen update ${sessionId}\n` +
+          `To create a new sharing session, choose a different --session ID or omit --session with --new.`,
+      );
+    }
+  } else if (options.createNew) {
+    const existingIds = new Set(Object.keys(readPublishedRegistry(options.configDir).sessions));
+    do {
+      sessionId = makeSessionSlug(resolvedDoc);
+    } while (existingIds.has(sessionId));
+  } else {
+    const activeMatches = allDocMatches.filter((m) => !m.revoked);
+    if (activeMatches.length === 1) {
+      const active = activeMatches[0]!;
+      throw new Error(
+        `Document "${options.docPath}" already has an active published session (${active.sessionId}).\n` +
+          `To refresh it with local changes, run:\n` +
+          `  prozen update ${options.docPath}\n` +
+          `To create a separate new sharing session, re-run with --new:\n` +
+          `  prozen publish ${options.docPath} --new`,
+      );
+    }
+    if (activeMatches.length > 1) {
+      const list = activeMatches.map((m) => `  • ${m.sessionId} (${m.relayUrl})`).join("\n");
+      throw new Error(
+        `Document "${options.docPath}" already has ${activeMatches.length} active published sessions:\n` +
+          `${list}\n` +
+          `To refresh an existing session, run 'prozen ls' and then 'prozen update <sessionId>'.\n` +
+          `To create another isolated sharing session, re-run with --new:\n` +
+          `  prozen publish ${options.docPath} --new`,
+      );
+    }
+    const existingIds = new Set(Object.keys(readPublishedRegistry(options.configDir).sessions));
+    do {
+      sessionId = makeSessionSlug(resolvedDoc);
+    } while (existingIds.has(sessionId));
+    if (allDocMatches.length > 0) {
+      options.onLog?.(
+        `Creating new session "${sessionId}" (note: ${allDocMatches.length} revoked session(s) also exist for this file; run 'prozen ls' or 'prozen restore <id>' to manage them).`,
+      );
+    }
+  }
+
+  const bundle = await prepareAndUploadPass1Bundle(resolvedDoc, relay, options, "publish");
+
+  let editToken = options.access?.editToken;
+  let commentToken = options.access?.commentToken;
+  let viewToken = options.access?.viewToken;
+
+  if (options.generateTokens) {
+    editToken = editToken || `ed_${generateRandomHex(16)}`;
+    commentToken = commentToken || `cm_${generateRandomHex(16)}`;
+    viewToken = viewToken || `vw_${generateRandomHex(16)}`;
+  }
+
+  const accessPolicy: Record<string, unknown> = {
+    hostEmail: options.access?.hostEmail ?? resolved.hostEmail,
+    editors: options.access?.editors ?? [],
+    commenters: options.access?.commenters ?? [],
+    viewers: options.access?.viewers ?? [],
+    editToken,
+    commentToken,
+    viewToken,
+    requireToken: options.access?.requireToken ?? false,
+    expiresAt: options.access?.expiresAt ?? null,
+    ...(options.access?.commenterBranches !== undefined
+      ? { commenterBranches: options.access.commenterBranches }
+      : {}),
+    ...(options.access?.commenterHistory !== undefined
+      ? { commenterHistory: options.access.commenterHistory }
+      : {}),
+    ...(options.access?.commenterCommentLevel !== undefined
+      ? { commenterCommentLevel: options.access.commenterCommentLevel }
+      : {}),
+    ...(options.access?.viewerBranches !== undefined
+      ? { viewerBranches: options.access.viewerBranches }
+      : {}),
+    ...(options.access?.viewerHistory !== undefined
+      ? { viewerHistory: options.access.viewerHistory }
+      : {}),
+    ...(options.access?.collaboratorPermissions &&
+    Object.keys(options.access.collaboratorPermissions).length > 0
+      ? { collaboratorPermissions: options.access.collaboratorPermissions }
+      : {}),
+  };
+
+  const title = options.title ?? basename(resolvedDoc, extname(resolvedDoc));
+  const pubRes = await fetch(
+    `${relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
+    {
+      method: "POST",
+      headers: buildAdminHeaders(relay, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        mode: "create",
+        sessionId,
+        rootFile: bundle.rootRelFile,
+        title,
+        htmlSha256: bundle.htmlSha256,
+        assets: bundle.assetManifest,
+        manifest: bundle.manifest,
+        files: bundle.files,
+        accessPolicy,
+        message: options.message,
+      }),
+    },
+  );
+
+  if (!pubRes.ok) {
+    const errText = await pubRes.text().catch(() => "");
+    throw new Error(`Relay publish failed (${pubRes.status}): ${errText}`);
+  }
+
+  const pubJson = (await pubRes.json()) as {
+    ok: boolean;
+    mode: "created" | "updated";
+    pass1VersionId: string;
+    revision: RelayRevisionSummary;
+  };
+
+  const nowIso = new Date().toISOString();
+  savePublishedSession(
+    {
+      sessionId,
+      relayUrl,
+      rootFile: resolvedDoc,
+      docDir: bundle.docDir,
+      serveRoot: bundle.serveRoot,
+      title,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      revoked: false,
+      editToken,
+      commentToken,
+      viewToken,
+    },
+    options.configDir,
+  );
+
+  const shareUrl = `${relayUrl}/s/${encodeURIComponent(sessionId)}`;
+  return {
+    sessionId,
+    mode: pubJson.mode,
+    relayUrl,
+    shareUrl,
+    editUrl: editToken ? `${shareUrl}?token=${encodeURIComponent(editToken)}` : undefined,
+    commentUrl: commentToken ? `${shareUrl}?token=${encodeURIComponent(commentToken)}` : undefined,
+    viewUrl: viewToken ? `${shareUrl}?token=${encodeURIComponent(viewToken)}` : undefined,
+    pass1VersionId: pubJson.pass1VersionId,
+    revision: pubJson.revision,
+    uploadedAssets: bundle.uploadedAssets,
+    skippedAssets: bundle.skippedAssets,
+    totalAssets: bundle.totalAssets,
+    watchedFiles: bundle.watchedFiles,
+  };
+}
+
+// --- Command 2: `prozen update` (refresh Pass-1 HTML/computations on an existing session) ---
+
+export async function updateRelaySession(
+  options: UpdateRelaySessionOptions,
+): Promise<UpdateRelaySessionResult> {
+  let sessionId = options.sessionId?.trim();
+  let existingRecord: PublishedSessionRecord | null = null;
+
+  if (sessionId) {
+    existingRecord = findPublishedSession(sessionId, options.configDir);
+  } else {
+    const matches = findPublishedSessionsForTarget(options.target, options.configDir);
+    if (matches.length === 0) {
+      throw new Error(
+        `No published session found for "${options.target}". Publish it first with 'prozen publish ${options.target}' or specify --session <id>.`,
+      );
+    }
+    if (matches.length > 1) {
+      throw formatAmbiguousSessionsError(options.target, matches, "prozen update <id>");
+    }
+    existingRecord = matches[0]!;
+    sessionId = existingRecord.sessionId;
+  }
+
+  let resolvedDoc: string | null = null;
+  if (options.docPath) {
+    resolvedDoc = resolve(options.docPath);
+  } else {
+    const candidateTarget = resolve(options.target);
+    if (existsSync(candidateTarget) && statSync(candidateTarget).isFile()) {
+      resolvedDoc = candidateTarget;
+    } else if (existingRecord?.rootFile) {
+      resolvedDoc = resolve(existingRecord.rootFile);
+    }
+  }
+
+  if (!resolvedDoc || !existsSync(resolvedDoc)) {
+    throw new Error(
+      `Document not found for session "${sessionId}": ${resolvedDoc ?? "(unknown path)"}. Pass the local .qmd file path along with --session ${sessionId}.`,
+    );
+  }
+
+  const resolved = resolveEffectiveRelayConnection(
+    {
+      relayUrl: options.relay?.relayUrl || existingRecord?.relayUrl,
+      hostToken: options.relay?.hostToken,
+      headers: options.relay?.headers,
+      cfAccessClientId: options.relay?.cfAccessClientId,
+      cfAccessClientSecret: options.relay?.cfAccessClientSecret,
+    },
+    options.configDir,
+  );
+  const relayUrl = resolved.relayUrl;
+  if (!relayUrl) {
+    throw new Error(
+      `Missing relay URL for "${options.target}". Pass --relay <url>, set PROZEN_RELAY_URL, or run 'prozen relay config'.`,
+    );
+  }
+  if (!resolved.hostToken) {
+    throw new Error(
+      "Missing host relay token. Pass --token <secret>, set PROZEN_RELAY_TOKEN, or run 'prozen relay config'.",
+    );
+  }
+  const relay: RelayConnectionConfig = {
+    relayUrl,
+    hostToken: resolved.hostToken,
+    headers: resolved.headers,
+  };
+
+  const bundle = await prepareAndUploadPass1Bundle(resolvedDoc, relay, options, "update");
+
+  const title = options.title ?? existingRecord?.title ?? basename(resolvedDoc, extname(resolvedDoc));
+  const pubRes = await fetch(
+    `${relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
+    {
+      method: "POST",
+      headers: buildAdminHeaders(relay, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        mode: "update",
+        sessionId,
+        rootFile: bundle.rootRelFile,
+        title: options.title,
+        htmlSha256: bundle.htmlSha256,
+        assets: bundle.assetManifest,
+        manifest: bundle.manifest,
+        files: bundle.files,
+        message: options.message,
+        branchId: options.branchId,
+        updateAllBranches: options.updateAllBranches ?? true,
+        overwriteProse: options.overwriteProse,
+        overwriteAllBranches: options.overwriteAllBranches,
+      }),
+    },
+  );
+
+  if (!pubRes.ok) {
+    const errText = await pubRes.text().catch(() => "");
+    throw new Error(`Relay update failed (${pubRes.status}): ${errText}`);
+  }
+
+  const pubJson = (await pubRes.json()) as {
+    ok: boolean;
+    mode: "created" | "updated";
+    pass1VersionId: string;
+    revision: RelayRevisionSummary;
+    updatedBranches?: string[];
+    overwrittenBranches?: string[];
+    removedFiles?: Array<{ branchId: string; files: string[] }>;
+    conflicts?: Array<{ branchId: string; file: string; conflictCount: number }>;
+    staleFilesByBranch?: Record<string, string[]>;
+  };
+
+  const nowIso = new Date().toISOString();
+  savePublishedSession(
+    {
+      sessionId,
+      relayUrl,
+      rootFile: resolvedDoc,
+      docDir: bundle.docDir,
+      serveRoot: bundle.serveRoot,
+      title,
+      createdAt: existingRecord?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      revoked: existingRecord?.revoked ?? false,
+      revokedAt: existingRecord?.revokedAt,
+      editToken: existingRecord?.editToken,
+      commentToken: existingRecord?.commentToken,
+      viewToken: existingRecord?.viewToken,
+    },
+    options.configDir,
+  );
+
+  const shareUrl = `${relayUrl}/s/${encodeURIComponent(sessionId)}`;
+  return {
+    sessionId,
+    mode: pubJson.mode,
+    relayUrl,
+    shareUrl,
+    editUrl: existingRecord?.editToken
+      ? `${shareUrl}?token=${encodeURIComponent(existingRecord.editToken)}`
+      : undefined,
+    commentUrl: existingRecord?.commentToken
+      ? `${shareUrl}?token=${encodeURIComponent(existingRecord.commentToken)}`
+      : undefined,
+    viewUrl: existingRecord?.viewToken
+      ? `${shareUrl}?token=${encodeURIComponent(existingRecord.viewToken)}`
+      : undefined,
+    pass1VersionId: pubJson.pass1VersionId,
+    revision: pubJson.revision,
+    updatedBranches: pubJson.updatedBranches,
+    overwrittenBranches: pubJson.overwrittenBranches,
+    removedFiles: pubJson.removedFiles,
+    conflicts: pubJson.conflicts,
+    staleFilesByBranch: pubJson.staleFilesByBranch,
+    uploadedAssets: bundle.uploadedAssets,
+    skippedAssets: bundle.skippedAssets,
+    totalAssets: bundle.totalAssets,
+    watchedFiles: bundle.watchedFiles,
+  };
 }
 
 // --- Command 2: `prozen pull` ---

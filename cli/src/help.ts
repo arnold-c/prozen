@@ -3,7 +3,7 @@
  *
  * Supports:
  *   - `prozen --help` / `prozen help`
- *   - `prozen <command> --help` (`publish`, `ls`, `pull`, `log`, `revoke`, `restore`, `relay`)
+ *   - `prozen <command> --help` (`publish`, `update`, `ls`, `pull`, `log`, `access`, `revoke`, `restore`, `relay`)
  *   - `prozen relay <subcommand> --help` (`config`, `status`, `serve`, `deploy`, `destroy`, `export`)
  *   - `prozen relay <deploy|destroy|export> <provider> --help` (`cloudflare`, `docker`)
  *   - `prozen help [command...]`
@@ -175,6 +175,17 @@ const RELAY_CONNECTION_OPTIONS: HelpOptionItem[] = [
   { flags: "--cf-client-secret", arg: "<sec>", description: "Cloudflare Access Service Token Client Secret" },
 ];
 
+const PASS1_RENDER_OPTIONS: HelpOptionItem[] = [
+  { flags: "--render", description: "Force a fresh Pass-1 shadow render (bypass cache)" },
+  { flags: "--full-render", description: "Run a full quarto render before Pass-1 upload" },
+  { flags: "--render-cmd", arg: "<cmd>", description: "Custom shell command for --full-render" },
+  { flags: "--reuse-html", arg: "[path]", description: "Reuse an existing rendered HTML instead of running Pass 1" },
+  { flags: "--no-cache", description: "Disable persistent Pass-1 disk cache" },
+  { flags: "--cache-loc", arg: "<tmp|adjacent>", description: "Where to keep Pass-1 _files/ cache (default: tmp)" },
+  { flags: "--quarto-bin", arg: "<path>", description: "Path to the quarto executable (default: quarto)" },
+  { flags: "--quarto-args", arg: "<args>", description: "Extra space-separated args passed to quarto render" },
+];
+
 const HELP_FLAG: HelpOptionItem = {
   flags: "-h, --help",
   description: "Show help for this command",
@@ -215,7 +226,8 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
           title: "Remote Collaboration Commands",
           kind: "commands",
           items: [
-            { name: "publish", description: "Publish or refresh a Quarto document on a Prozen Relay" },
+            { name: "publish", description: "Publish a Quarto document to a new Prozen Relay session" },
+            { name: "update", description: "Refresh Pass-1 HTML/computations on an existing session (preserves prose)" },
             { name: "ls", description: "List published sessions (IDs, status, branches, URLs)" },
             { name: "pull", description: "Verify & 3-way merge remote prose edits (single or all branches)" },
             { name: "log", description: "Show remote revision tree, branches, authors, and diff stats" },
@@ -230,6 +242,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       examples: [
         "prozen paper.qmd -o                           # local live prose preview",
         "prozen publish paper.qmd --editors a@uni.edu  # share via Zero Trust Access",
+        "prozen update paper.qmd --render              # refresh plots/tables, keep prose",
         "prozen pull paper.qmd --all-branches          # pull all branches to jj/git",
       ],
       footer: "Run 'prozen <command> --help' or 'prozen help <command>' for command-specific options.",
@@ -237,22 +250,21 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
 
     publish: {
       title: "prozen publish",
-      summary: "Render locally and publish Pass-1 HTML, allowlisted assets, and prose to a relay",
+      summary: "Render locally and create a new Prozen Relay session (Pass-1 HTML, assets, prose, and access policy)",
       usage: ["prozen publish <document.qmd> [options] [-- <quarto render args...>]"],
+      notes: [
+        "Creates a new session. To refresh an already-published session, run 'prozen update <document.qmd|sessionId>'.",
+        "If an active session already exists for the document, pass --new to create a separate isolated session.",
+      ],
       sections: [
         {
           title: "Session & Access Control",
           kind: "options",
           items: [
-            { flags: "--session", arg: "<id>", description: "Target or name a specific remote session ID" },
+            { flags: "--session", arg: "<id>", description: "Explicitly name the new remote session ID" },
             { flags: "--new", description: "Create a brand-new isolated session even if one already exists" },
-            { flags: "--update", description: "Refresh Pass-1 HTML on an existing session (preserves prose)" },
-            { flags: "--overwrite", description: "With --update, overwrite target branch prose with local .qmd files (non-destructive: auto-checkpoints prior state)" },
             { flags: "--title", arg: "<text>", description: "Custom display title for the session" },
-            { flags: "-m, --message", arg: "<msg>", description: "Revision message recorded in history" },
-            { flags: "-b, --branch", arg: "<name>", description: "Target a single branch when refreshing with --update" },
-            { flags: "--all-branches", description: "Refresh Pass-1 HTML across all branches on --update (default)" },
-            { flags: "--no-all-branches", description: "Refresh only the target branch on --update" },
+            { flags: "-m, --message", arg: "<msg>", description: "Initial revision message recorded in history" },
             { flags: "--host-email", arg: "<email>", description: "Host email granted 'host' role via Access/OIDC" },
             { flags: "--editors", arg: "<emails>", description: "Comma-separated collaborator emails with edit+branch access" },
             { flags: "--commenters", arg: "<emails>", description: "Comma-separated emails with comment access (default: main + history, own comments)" },
@@ -276,16 +288,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
         {
           title: "Pass-1 Render Options",
           kind: "options",
-          items: [
-            { flags: "--render", description: "Force a fresh Pass-1 shadow render (bypass cache)" },
-            { flags: "--full-render", description: "Run a full quarto render before Pass-1 publish" },
-            { flags: "--render-cmd", arg: "<cmd>", description: "Custom shell command for --full-render" },
-            { flags: "--reuse-html", arg: "[path]", description: "Reuse an existing rendered HTML instead of running Pass 1" },
-            { flags: "--no-cache", description: "Disable persistent Pass-1 disk cache" },
-            { flags: "--cache-loc", arg: "<tmp|adjacent>", description: "Where to keep Pass-1 _files/ cache (default: tmp)" },
-            { flags: "--quarto-bin", arg: "<path>", description: "Path to the quarto executable (default: quarto)" },
-            { flags: "--quarto-args", arg: "<args>", description: "Extra space-separated args passed to quarto render" },
-          ],
+          items: PASS1_RENDER_OPTIONS,
         },
         {
           title: "Relay Connection",
@@ -297,9 +300,49 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
         "prozen publish paper.qmd --editors alice@uni.edu --commenters rev@uni.edu --expires 7d",
         "prozen publish paper.qmd --commenters bob@uni.edu,carol@uni.edu --grant bob@uni.edu:all-branches,resolve",
         "prozen publish paper.qmd --viewers reader@uni.edu --viewer-history  # opt viewer into history",
-        "prozen publish paper.qmd --update --render -m \"Updated figures\"",
-        "prozen publish paper.qmd --update --overwrite --render -m \"Sync local .qmd fixes\"",
         "prozen publish paper.qmd --new --editors group2@lab.org  # separate isolated group",
+      ],
+    },
+
+    update: {
+      title: "prozen update",
+      summary: "Refresh Pass-1 HTML, assets, and computations on an existing session while preserving collaborator prose",
+      usage: ["prozen update <document.qmd|sessionId> [options] [-- <quarto render args...>]"],
+      notes: [
+        "Preserves collaborator prose edits, comments, and access permissions by default (3-way merges non-conflicting host .qmd changes).",
+        "Pass --overwrite to sync local .qmd files onto the target branch (non-destructive: auto-checkpoints prior remote state first).",
+        "To inspect or change collaborator permissions without re-rendering, use 'prozen access'.",
+      ],
+      sections: [
+        {
+          title: "Update Options",
+          kind: "options",
+          items: [
+            { flags: "--session", arg: "<id>", description: "Target a specific remote session ID (when a file has multiple sessions)" },
+            { flags: "--overwrite", description: "Overwrite target branch prose with local .qmd files (auto-checkpoints prior state)" },
+            { flags: "-b, --branch", arg: "<name>", description: "Target a single branch (default: main for --overwrite)" },
+            { flags: "--all-branches", description: "Refresh Pass-1 HTML across all active branches (default); with --overwrite, overwrite all branches" },
+            { flags: "--no-all-branches", description: "Refresh only the target branch" },
+            { flags: "-m, --message", arg: "<msg>", description: "Revision message recorded in history" },
+            { flags: "--title", arg: "<text>", description: "Update display title for the session" },
+          ],
+        },
+        {
+          title: "Pass-1 Render Options",
+          kind: "options",
+          items: PASS1_RENDER_OPTIONS,
+        },
+        {
+          title: "Relay Connection",
+          kind: "options",
+          items: [...RELAY_CONNECTION_OPTIONS, HELP_FLAG],
+        },
+      ],
+      examples: [
+        "prozen update paper.qmd --render -m \"Updated model figures\"",
+        "prozen update paper-0cfb551b --render                            # target by session ID",
+        "prozen update paper.qmd --overwrite --render -m \"Sync local .qmd fixes\"",
+        "prozen update paper.qmd --branch alt-draft --no-all-branches     # refresh one branch only",
       ],
     },
 
@@ -307,7 +350,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       title: "prozen ls",
       summary: "List published Prozen sessions (merges local registry and remote relay index)",
       usage: ["prozen ls [document.qmd|sessionId] [options]"],
-      notes: ["Alias: 'prozen list'. Use returned session IDs with pull/log/revoke/restore when a file has multiple sessions."],
+      notes: ["Alias: 'prozen list'. Use returned session IDs with update/pull/log/access/revoke/restore when a file has multiple sessions."],
       sections: [
         {
           title: "Options",

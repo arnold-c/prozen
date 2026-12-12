@@ -47,13 +47,18 @@ describe("CLI color-coded, nested per-subcommand --help", () => {
     const cases: Array<{ path: string[]; mustContain: string[]; mustNotContain: string[] }> = [
       {
         path: [],
-        mustContain: ["prozen v0.1.0", "Preview Options:", "Remote Collaboration Commands:", "publish", "restore", "relay"],
+        mustContain: ["prozen v0.1.0", "Preview Options:", "Remote Collaboration Commands:", "publish", "update", "restore", "relay"],
         mustNotContain: ["--s3-endpoint", "--skip-bucket", "--keep-bucket"],
       },
       {
         path: ["publish"],
-        mustContain: ["prozen publish", "--editors", "--new", "--update", "--reuse-html"],
-        mustNotContain: ["--keep-bucket", "--s3-endpoint", "--branch-prefix"],
+        mustContain: ["prozen publish", "--editors", "--new", "--reuse-html"],
+        mustNotContain: ["--update", "--overwrite", "--keep-bucket", "--s3-endpoint", "--branch-prefix"],
+      },
+      {
+        path: ["update"],
+        mustContain: ["prozen update", "--overwrite", "--branch", "--all-branches", "--reuse-html"],
+        mustNotContain: ["--editors", "--new", "--keep-bucket", "--s3-endpoint", "--branch-prefix"],
       },
       {
         path: ["ls"],
@@ -208,5 +213,23 @@ describe("CLI color-coded, nested per-subcommand --help", () => {
     expect(publishHelp.stdout).toContain("--commenter-all-branches");
     expect(publishHelp.stdout).toContain("--commenter-level");
     expect(publishHelp.stdout).toContain("--grant");
+    expect(publishHelp.stdout).not.toContain("--update");
+
+    const updateHelp = runCliHelp(["update", "--help"], { NO_COLOR: "1" });
+    expect(updateHelp.exitCode).toBe(0);
+    expect(updateHelp.stdout).toContain("prozen update");
+    expect(updateHelp.stdout).toContain("--overwrite");
+    expect(updateHelp.stdout).toContain("--all-branches");
+    expect(updateHelp.stdout).not.toContain("--editors");
+
+    const removedUpdateFlag = runCliHelp(["publish", "paper.qmd", "--update"], { NO_COLOR: "1" });
+    expect(removedUpdateFlag.exitCode).not.toBe(0);
+    expect(removedUpdateFlag.stderr).toContain("prozen update");
+
+    const updateAccessFlag = runCliHelp(["update", "paper.qmd", "--editors", "a@uni.edu"], {
+      NO_COLOR: "1",
+    });
+    expect(updateAccessFlag.exitCode).not.toBe(0);
+    expect(updateAccessFlag.stderr).toContain("prozen access");
   });
 });
