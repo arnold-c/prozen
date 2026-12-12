@@ -16,24 +16,24 @@ export interface HelpRenderOptions {
   color?: boolean;
 }
 
-interface HelpOptionItem {
+export interface HelpOptionItem {
   flags: string;
   arg?: string;
   description: string;
 }
 
-interface HelpCommandItem {
+export interface HelpCommandItem {
   name: string;
   description: string;
 }
 
-interface HelpSection {
+export interface HelpSection {
   title: string;
   kind: "commands" | "options";
   items: HelpCommandItem[] | HelpOptionItem[];
 }
 
-interface HelpPage {
+export interface HelpPage {
   title: string;
   summary: string;
   usage: string[];
@@ -235,6 +235,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
             { name: "revoke", description: "Immediately disable collaborator access (keeps history pullable)" },
             { name: "restore", description: "Re-enable collaborator access on a revoked session" },
             { name: "relay", description: "Configure, check, self-host, deploy, destroy, or export a relay" },
+            { name: "completion", description: "Generate shell completion script (bash, zsh, fish, powershell)" },
             { name: "help", description: "Show help for any command or nested subcommand" },
           ],
         },
@@ -934,22 +935,59 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
         "prozen relay export docker --out-dir ./prozen-relay-docker --domain prozen.yourdomain.com",
       ],
     },
+
+    completion: {
+      title: "prozen completion",
+      summary: "Generate dynamic shell completion script for bash, zsh, fish, or powershell",
+      usage: ["prozen completion <bash|zsh|fish|powershell>"],
+      notes: [
+        "Completions dynamically resolve subcommands, flags, enum values, .qmd files, and published session IDs from ~/.config/prozen/published.json.",
+      ],
+      sections: [
+        {
+          title: "Shells",
+          kind: "commands",
+          items: [
+            { name: "bash", description: "Generate Bash completion script" },
+            { name: "zsh", description: "Generate Zsh completion script" },
+            { name: "fish", description: "Generate Fish completion script" },
+            { name: "powershell", description: "Generate PowerShell completion script" },
+          ],
+        },
+        {
+          title: "Options",
+          kind: "options",
+          items: [HELP_FLAG],
+        },
+      ],
+      examples: [
+        "eval \"$(prozen completion bash)\"                     # add to ~/.bashrc",
+        "eval \"$(prozen completion zsh)\"                      # add to ~/.zshrc",
+        "prozen completion fish | source                      # or save to ~/.config/fish/completions/prozen.fish",
+        "prozen completion powershell | Out-String | Invoke-Expression",
+      ],
+    },
   };
 }
 
-const PATH_ALIASES: Record<string, string> = {
+export const HELP_PATH_ALIASES: Record<string, string> = {
   list: "ls",
+  completions: "completion",
   "relay deploy cloudflare": "relay deploy",
   "relay destroy cloudflare": "relay destroy",
   "relay purge": "relay reset",
 };
+
+export function getHelpPages(defaultPort = 4343): Record<string, HelpPage> {
+  return buildHelpPages(defaultPort);
+}
 
 export function resolveHelpKey(commandPath: string[]): string | null {
   const normalized = commandPath
     .map((p) => p.trim().toLowerCase())
     .filter((p) => p && !p.startsWith("-"));
   const rawKey = normalized.join(" ");
-  const key = PATH_ALIASES[rawKey] ?? rawKey;
+  const key = HELP_PATH_ALIASES[rawKey] ?? rawKey;
   const pages = buildHelpPages(4343);
   return key in pages ? key : null;
 }

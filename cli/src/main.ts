@@ -65,6 +65,12 @@ import {
   materializeCloudflareDeployDir,
 } from "./relay-deploy.ts";
 import { renderHelp, resolveHelpKey } from "./help.ts";
+import {
+  SUPPORTED_SHELLS,
+  generateCompletionScript,
+  isSupportedShell,
+  runCompleteCommand,
+} from "./completion.ts";
 import rootPackage from "../../package.json" with { type: "json" };
 
 const VERSION = rootPackage.version;
@@ -1880,7 +1886,16 @@ async function runRelayAdminSubcommand(argv: string[]): Promise<void> {
 
 function needsRelaySecrets(rawArgv: string[]): boolean {
   const first = rawArgv[0];
-  if (!first || rawArgv.includes("-h") || rawArgv.includes("--help")) return false;
+  if (
+    !first ||
+    first === "__complete" ||
+    first === "completion" ||
+    first === "completions" ||
+    rawArgv.includes("-h") ||
+    rawArgv.includes("--help")
+  ) {
+    return false;
+  }
   if (["publish", "update", "pull", "log", "access", "revoke", "restore", "ls", "list"].includes(first)) {
     return true;
   }
@@ -1924,10 +1939,30 @@ function maybeReexecWithSecretInjector(rawArgv: string[]): boolean {
 
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
+  const first = rawArgv[0];
+  if (first === "__complete") {
+    const out = runCompleteCommand(rawArgv.slice(1));
+    process.stdout.write(`${out}\n`);
+    return;
+  }
+  if (first === "completion" || first === "completions") {
+    const rest = rawArgv.slice(1);
+    if (rest.length === 0 || rest.includes("-h") || rest.includes("--help")) {
+      printHelp(["completion"]);
+      return;
+    }
+    const shell = rest[0]!.toLowerCase();
+    if (!isSupportedShell(shell)) {
+      throw new Error(
+        `Unsupported shell "${rest[0]}". Expected one of: ${SUPPORTED_SHELLS.join(", ")}.`,
+      );
+    }
+    process.stdout.write(generateCompletionScript(shell));
+    return;
+  }
   if (maybeReexecWithSecretInjector(rawArgv)) {
     return;
   }
-  const first = rawArgv[0];
   if (first === "help") {
     printHelp(rawArgv.slice(1));
     return;

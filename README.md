@@ -33,6 +33,9 @@ prozen path/to/paper.qmd --open
 prozen --help
 prozen help publish
 prozen help relay
+
+# Enable shell tab-completion (bash, zsh, fish, or powershell)
+eval "$(prozen completion zsh)"   # or: bash | fish | powershell
 ```
 
 ## Key Features
