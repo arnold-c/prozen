@@ -1,0 +1,552 @@
+---
+import Layout, { type TocItem } from "../../layouts/Layout.astro";
+import CopyCommand from "../../components/CopyCommand.astro";
+
+const toc: TocItem[] = [
+  { id: "before-you-start", label: "Before you start" },
+  { id: "initial-deploy", label: "Initial deploy" },
+  { id: "step-wrangler", label: "1. Authenticate Wrangler", depth: 3 },
+  { id: "step-r2", label: "2. Activate R2", depth: 3 },
+  { id: "step-deploy", label: "3. Deploy Worker & domain", depth: 3 },
+  { id: "zero-trust", label: "Zero Trust Access" },
+  { id: "step-zt-onboarding", label: "4a. Team & login methods", depth: 3 },
+  { id: "step-zt-token", label: "4b. Host CLI service token", depth: 3 },
+  { id: "step-zt-app", label: "4c. Application & policies", depth: 3 },
+  { id: "step-wire", label: "5. Wire Access & lock down", depth: 3 },
+  { id: "verify", label: "Verification" },
+  { id: "lifecycle", label: "Upgrades, secrets & teardown" },
+  { id: "troubleshooting", label: "Troubleshooting" },
+];
+---
+
+<Layout
+  title="Cloudflare Relay Setup — Prozen"
+  description="Step-by-step guide to deploying a Prozen remote collaboration relay on Cloudflare Workers, SQLite Durable Objects, private R2, and Zero Trust Access."
+  toc={toc}
+  relatedLinks={[{ href: "/relay/", label: "← Relay overview" }]}
+>
+  <article>
+    <header class="article-header">
+      <div class="meta-line">
+        <a href="/relay/">Relay</a>
+        <span class="meta-sep">/</span>
+        <span>Cloudflare Workers + R2</span>
+        <span class="meta-sep">/</span>
+        <span>Zero Trust Access</span>
+      </div>
+      <h1>Cloudflare Workers setup</h1>
+      <p class="lede">
+        Deploy the Prozen relay once on your own Cloudflare account using the standalone{" "}
+        <code>prozen</code> binary and <code>wrangler</code>. No cloned repository or Cloudflare
+        dashboard template is required—a single Worker hosts unlimited manuscripts with isolated
+        SQLite Durable Objects, private R2 asset storage, and Zero Trust Access login.
+      </p>
+      <nav class="subpage-nav" aria-label="Relay guides">
+        <a class="subpage-link" href="/relay/">← Relay overview</a>
+        <a class="subpage-link" href="/relay/cloudflare/" aria-current="page">
+          Cloudflare Workers + Zero Trust setup guide
+        </a>
+      </nav>
+    </header>
+
+    <section id="before-you-start" class="article-section" style="padding-top: 2rem;">
+      <span class="section-index">01 / Before You Start</span>
+      <h2>Prerequisites and free-tier footprint</h2>
+      <p class="muted" style="font-size: 0.94rem;">
+        Infrastructure setup (Steps 1–5) runs once per relay. After that, you share, refresh, pull,
+        and revoke individual manuscripts from any project directory using the{" "}
+        <a href="/relay/#commands">per-document commands</a>.
+      </p>
+
+      <ul class="detail-list">
+        <li>
+          <strong>Standalone binary</strong>
+          <span>
+            <code>prozen</code> installed on <code>PATH</code> (check with{" "}
+            <code>prozen --version</code>; see <a href="/install/">Install</a>).
+          </span>
+        </li>
+        <li>
+          <strong>Wrangler CLI</strong>
+          <span>
+            Cloudflare's{" "}
+            <a
+              href="https://developers.cloudflare.com/workers/wrangler/install-and-update/"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <code>wrangler</code>
+            </a>{" "}
+            CLI on <code>PATH</code> (<code>brew install cloudflare-wrangler</code>,{" "}
+            <code>npm i -g wrangler</code>, or <code>npx wrangler</code>).
+          </span>
+        </li>
+        <li>
+          <strong>Cloudflare domain</strong>
+          <span>
+            A Cloudflare account and a domain managed on Cloudflare DNS (for example{" "}
+            <code>yourdomain.com</code>, hosting the relay at <code>prozen.yourdomain.com</code>).
+            Without a custom domain, you can omit <code>--domain</code> and deploy to{" "}
+            <code>prozen-relay.&lt;subdomain&gt;.workers.dev</code>.
+          </span>
+        </li>
+        <li>
+          <strong>Free tier</strong>
+          <span>
+            Typical academic usage fits inside Cloudflare's $0 free tier: Workers + SQLite Durable
+            Objects (100,000 requests/day, 13,000 GB-s/day), R2 Object Storage (10 GB storage, 1M
+            writes/month, 10M reads/month, $0 egress), and Zero Trust Access (up to 50 users with
+            Email OTP and GitHub/Google OAuth). Cloudflare requires a payment method on file to
+            activate R2 even within the free tier.
+          </span>
+        </li>
+        <li>
+          <strong>One Worker, many papers</strong>
+          <span>
+            You do not need a separate Worker per manuscript. Each <code>prozen publish</code>{" "}
+            creates an isolated Durable Object instance with its own SQLite database, email
+            allowlist, and allowlisted R2 asset manifest. Never run{" "}
+            <code>wrangler deploy paper.html</code>—deploy the relay once, then publish documents
+            with <code>prozen publish paper.qmd</code>.
+          </span>
+        </li>
+      </ul>
+    </section>
+
+    <section id="initial-deploy" class="article-section">
+      <span class="section-index">02 / Initial Deploy</span>
+      <h2>Authenticate Wrangler, activate R2, and deploy the Worker</h2>
+
+      <h3 id="step-wrangler" style="margin-top: 1.25rem;">1. Authenticate Wrangler</h3>
+      <p class="muted" style="font-size: 0.94rem;">
+        Authorize your local machine to create and deploy Cloudflare resources, then verify the
+        active account. This only authenticates local deployments; browser collaborator login is
+        handled separately by Zero Trust Access in Step 4.
+      </p>
+      <CopyCommand
+        id="cf-wrangler-login"
+        label="Authenticate Wrangler"
+        code={`wrangler login\nwrangler whoami`}
+      />
+
+      <h3 id="step-r2" style="margin-top: 2rem;">2. Activate R2 in the Cloudflare Dashboard</h3>
+      <ol class="step-list">
+        <li>
+          Open the{" "}
+          <a href="https://dash.cloudflare.com/" target="_blank" rel="noreferrer">
+            Cloudflare Dashboard
+          </a>{" "}
+          and navigate to <strong>Storage &amp; Databases → R2 Object Storage</strong>.
+        </li>
+        <li>
+          Click <strong>Purchase R2 Plan</strong> to activate the $0 free tier (up to 10 GB/month;
+          Cloudflare requires a billing method on file).
+        </li>
+        <li>
+          Stop there—do not create a bucket manually. Step 3 provisions the private{" "}
+          <code>prozen-relay-assets</code> bucket automatically.
+        </li>
+      </ol>
+      <div class="note-box">
+        <span class="note-box-label">Security note</span>
+        <p>
+          Leave the R2 bucket completely private. Do not enable public <code>r2.dev</code> access,
+          attach a public custom domain to the bucket, or create R2 S3 API keys. The Worker reads
+          and writes assets privately through its native <code>ASSETS_BUCKET</code> binding,
+          enforcing per-session authentication and instant revocation on every request.
+        </p>
+      </div>
+
+      <h3 id="step-deploy" style="margin-top: 2rem;">3. Deploy the relay Worker and custom domain</h3>
+      <p class="muted" style="font-size: 0.94rem;">
+        Run this from any directory, replacing <code>prozen.yourdomain.com</code> with your chosen
+        subdomain and <code>you@yourdomain.com</code> with the email you want to sign in with
+        (<code>--host-email</code> appears next to your edits and comments in revision history and
+        does not need to match your Cloudflare billing email).
+      </p>
+      <CopyCommand
+        id="cf-initial-deploy"
+        label="Deploy Worker & custom domain"
+        code={`prozen relay deploy cloudflare \\\n  --domain prozen.yourdomain.com \\\n  --host-email you@yourdomain.com\n\nprozen relay status`}
+      />
+      <p class="muted" style="font-size: 0.92rem;">
+        This command creates the private R2 bucket (<code>prozen-relay-assets</code>), deploys the{" "}
+        <code>prozen-relay</code> Worker and <code>ProzenSessionDO</code> SQLite Durable Object,
+        attaches your Custom Domain (DNS and TLS are provisioned automatically in 15–30 seconds),
+        uploads a random 64-character <code>PROZEN_HOST_SECRET</code> as an encrypted Worker
+        secret, and writes your connection profile to <code>~/.config/prozen/relay.json</code>{" "}
+        (mode <code>0600</code>). Confirm <code>prozen relay status</code> reports{" "}
+        <code>Health: OK (prozen-relay)</code> before continuing.
+      </p>
+      <p class="muted" style="font-size: 0.9rem;">
+        <strong>No custom domain on Cloudflare DNS?</strong> Omit <code>--domain</code> to deploy
+        to <code>https://prozen-relay.&lt;your-subdomain&gt;.workers.dev</code>. You can quick-test
+        with <code>prozen publish paper.qmd --with-tokens</code>, or protect the{" "}
+        <code>workers.dev</code> route with Zero Trust Access in Step 4.
+      </p>
+    </section>
+
+    <section id="zero-trust" class="article-section">
+      <span class="section-index">03 / Cloudflare Zero Trust Access</span>
+      <h2>Protect the relay with OAuth, 2FA, or Email OTP</h2>
+      <p class="muted" style="font-size: 0.94rem;">
+        Zero Trust Access sits at Cloudflare's edge in front of <code>prozen.yourdomain.com</code>{" "}
+        so unauthenticated requests never reach your Worker. Inside the Worker, Prozen also
+        cryptographically verifies the signed RS256 Access JWT on every HTTP and WebSocket request
+        and checks the email against each manuscript's{" "}
+        <a href="/relay/#access">per-document allowlist</a>.
+      </p>
+
+      <h3 id="step-zt-onboarding" style="margin-top: 1.5rem;">4a. Team onboarding and login methods</h3>
+      <ol class="step-list">
+        <li>
+          In the Cloudflare Dashboard sidebar, open <strong>Zero Trust</strong> (
+          <code>one.dash.cloudflare.com</code>).
+        </li>
+        <li>
+          If this is your first visit, choose a team name (for example <code>myresearchlab</code>,
+          giving you <code>myresearchlab.cloudflareaccess.com</code>) and select the{" "}
+          <strong>Zero Trust Free</strong> plan ($0/month, up to 50 users).
+        </li>
+        <li>
+          <strong>One-time PIN</strong> (email codes) is enabled by default. If you also want
+          one-click <strong>GitHub</strong> or <strong>Google</strong> OAuth (so collaborators
+          inherit their existing 2FA and passkeys), configure those once under{" "}
+          <strong>Integrations → Identity providers</strong> (older UI:{" "}
+          <strong>Settings → Authentication → Login methods</strong>).
+        </li>
+      </ol>
+
+      <h3 id="step-zt-token" style="margin-top: 1.75rem;">
+        4b. Create a Service Token for your local CLI
+      </h3>
+      <p class="muted" style="font-size: 0.94rem;">
+        Because Zero Trust places a login gate in front of <code>prozen.yourdomain.com</code>, your
+        local <code>prozen</code> CLI (<code>publish</code>, <code>update</code>,{" "}
+        <code>pull</code>, <code>log</code>, <code>revoke</code>, <code>relay status</code>) needs
+        a machine-to-machine Service Token to pass through the edge cleanly.
+      </p>
+      <ol class="step-list">
+        <li>
+          In Zero Trust, go to{" "}
+          <strong>Access controls → Service credentials → Service Tokens</strong> (older UI:{" "}
+          <strong>Access → Service Auth → Service Tokens</strong>).
+        </li>
+        <li>
+          Click <strong>Create Service Token</strong>, name it <code>prozen-host-cli</code>, pick a
+          duration (e.g. <code>1 year</code>), and click <strong>Generate token</strong>.
+        </li>
+        <li>
+          Save both <strong>Client ID</strong> (<code>CF-Access-Client-Id</code>) and{" "}
+          <strong>Client Secret</strong> (<code>CF-Access-Client-Secret</code>, shown once; newer
+          secrets may start with <code>cfast_</code>). If the secret does not display after
+          creation, click <strong>Rotate</strong> (or <strong>Refresh</strong>) on the token to
+          generate a fresh secret.
+        </li>
+      </ol>
+
+      <h3 id="step-zt-app" style="margin-top: 1.75rem;">
+        4c. Create the Self-hosted Application and two policies
+      </h3>
+      <ol class="step-list">
+        <li>
+          Go to{" "}
+          <strong>Access controls → Applications → Add an application → Self-hosted</strong> (older
+          UI: <strong>Access → Applications</strong>).
+        </li>
+        <li>
+          Configure the application:
+          <ul>
+            <li>
+              <strong>Application name:</strong> <code>Prozen Relay</code>
+            </li>
+            <li>
+              <strong>Session Duration:</strong> <code>24 hours</code> (or <code>7 days</code>)
+            </li>
+            <li>
+              <strong>Public hostname:</strong> subdomain <code>prozen</code>, domain{" "}
+              <code>yourdomain.com</code>. Leave <strong>Path</strong> blank so Access covers{" "}
+              <code>/s/*</code>, <code>/admin/*</code>, and <code>/health</code>.
+            </li>
+          </ul>
+        </li>
+        <li>
+          Attach <strong>two policies</strong>:
+          <ul>
+            <li>
+              <strong>Policy 1 — Interactive browser login:</strong> name{" "}
+              <code>Collaborators</code>, Action <strong><code>Allow</code></strong>, Include rule{" "}
+              <strong>Emails</strong> (your <code>--host-email</code> plus collaborators) and/or{" "}
+              <strong>Emails ending in</strong> (e.g. <code>@university.edu</code>) or{" "}
+              <strong>GitHub Organizations</strong>. Allowing a broader domain at Access is safe:
+              each published session still enforces its own exact per-document allowlist inside the
+              Worker.
+            </li>
+            <li>
+              <strong>Policy 2 — Local <code>prozen</code> CLI:</strong> name{" "}
+              <code>Host CLI Service Auth</code>, Action{" "}
+              <strong><code>Service Auth</code></strong> (not <code>Allow</code>, otherwise CLI
+              requests redirect to the HTML login page), Include rule{" "}
+              <strong>Service Token</strong> → select <code>prozen-host-cli</code>.
+            </li>
+          </ul>
+        </li>
+        <li>
+          Under <strong>Login methods</strong>, enable <strong>One-time PIN</strong> (plus GitHub
+          or Google if configured in Step 4a). Uncheck the built-in <strong>Cloudflare</strong>{" "}
+          login method unless you intentionally want to sign in with your Cloudflare billing email.
+        </li>
+        <li>
+          Save the application, then open <strong>Additional settings</strong> and copy the{" "}
+          <strong>Application Audience (AUD) Tag</strong> (a 64-character hex string).
+        </li>
+      </ol>
+      <div class="note-box">
+        <span class="note-box-label">Cloudflare account email &amp; workers.dev notes</span>
+        <p>
+          If your Cloudflare Dashboard email differs from <code>--host-email</code>, leave it out
+          of Policy 1 and uncheck the built-in <strong>Cloudflare</strong> login method—otherwise
+          an active Dashboard session can mint an Access cookie for that email and return{" "}
+          <code>403 Account &lt;email&gt; is not authorized</code>.
+        </p>
+        <p style="margin-top: 0.55rem;">
+          Using <code>*.workers.dev</code> without a custom domain? Skip creating a Self-hosted app
+          here; open <strong>Workers &amp; Pages → <code>prozen-relay</code> → Settings → Domains
+          &amp; Routes</strong>, click <strong>Enable Cloudflare Access</strong> on the{" "}
+          <code>workers.dev</code> route, then open the auto-created application under Zero Trust
+          to attach the two policies above and copy its AUD tag.
+        </p>
+      </div>
+
+      <h3 id="step-wire" style="margin-top: 2rem;">
+        5. Wire Zero Trust verification and disable <code>*.workers.dev</code>
+      </h3>
+      <p class="muted" style="font-size: 0.94rem;">
+        Re-deploy once to pass <code>CF_ACCESS_TEAM_DOMAIN</code> and <code>CF_ACCESS_AUD</code>{" "}
+        into the Worker, disable the unprotected <code>*.workers.dev</code> route, and store your
+        Service Token headers in <code>~/.config/prozen/relay.json</code>.
+      </p>
+      <CopyCommand
+        id="cf-wire-zt"
+        label="Enable Zero Trust & disable workers.dev"
+        code={`prozen relay deploy cloudflare \\\n  --skip-bucket --skip-secret \\\n  --domain prozen.yourdomain.com \\\n  --no-workers-dev \\\n  --host-email you@yourdomain.com \\\n  --cf-team-domain myresearchlab.cloudflareaccess.com \\\n  --cf-aud <your-application-aud-tag> \\\n  --cf-client-id <service-token-client-id> \\\n  --cf-client-secret <service-token-client-secret>`}
+      />
+      <p class="muted" style="font-size: 0.9rem;">
+        If you are protecting <code>*.workers.dev</code> without a custom domain, omit{" "}
+        <code>--domain</code> and <code>--no-workers-dev</code>. All deploy settings are saved in{" "}
+        <code>~/.config/prozen/relay.json</code> so future upgrades preserve them without re-typing
+        flags.
+      </p>
+    </section>
+
+    <section id="verify" class="article-section">
+      <span class="section-index">04 / Verification</span>
+      <h2>Confirm edge protection and browser sign-in</h2>
+      <p class="muted" style="font-size: 0.94rem;">
+        Run these three checks once after Step 5 to verify that unauthenticated traffic is blocked
+        at the edge, your CLI authenticates via Service Token, and the <code>workers.dev</code>{" "}
+        bypass is closed.
+      </p>
+
+      <CopyCommand
+        id="cf-verify-cmds"
+        label="Verify Cloudflare relay"
+        code={`# 1. Edge redirects unauthenticated traffic (expect HTTP/2 302 -> *.cloudflareaccess.com)\ncurl -i https://prozen.yourdomain.com/health\n\n# 2. Local CLI passes through via Service Token (expect Health: OK + Auth Headers)\nprozen relay status\n\n# 3. Unprotected workers.dev route is disabled (expect 404 or DNS error)\ncurl -i https://prozen-relay.<your-subdomain>.workers.dev/health`}
+      />
+
+      <p class="muted" style="font-size: 0.94rem;">
+        Then publish a document with email allowlists—no <code>--with-tokens</code> flag is needed
+        (add <code>--with-tokens --require-token</code> if you want both Zero Trust login and a
+        capability link). Your <code>--host-email</code> receives the <code>host</code> role
+        automatically.
+      </p>
+      <CopyCommand
+        id="cf-verify-publish"
+        label="Publish with Zero Trust allowlists"
+        code={`prozen publish paper.qmd \\\n  --editors alice@uni.edu,bob@uni.edu \\\n  --commenters reviewer@uni.edu \\\n  --expires 7d`}
+      />
+      <p class="muted" style="font-size: 0.92rem;">
+        Open the printed <code>https://prozen.yourdomain.com/s/&lt;session-id&gt;</code> URL in a
+        private browser window, complete the Cloudflare Access prompt, and open the{" "}
+        <strong>History</strong> or <strong>Comments</strong> drawer to confirm your verified email
+        badge. Signing in with an address that passes your Access policy but is absent from the
+        paper's allowlist should return <code>403</code>.
+      </p>
+      <p class="muted" style="font-size: 0.9rem;">
+        <strong>Switching browser accounts:</strong> Cloudflare Access sets two{" "}
+        <code>CF_Authorization</code> cookies (application and team domain). To switch accounts
+        cleanly in a normal window, visit both{" "}
+        <code>https://prozen.yourdomain.com/cdn-cgi/access/logout</code> and{" "}
+        <code>https://&lt;team&gt;.cloudflareaccess.com/cdn-cgi/access/logout</code>, or inspect
+        your active identity at{" "}
+        <code>https://prozen.yourdomain.com/cdn-cgi/access/get-identity</code>.
+      </p>
+      <p class="muted" style="font-size: 0.9rem;">
+        For everyday publishing, refreshing figures, pulling prose diffs, and adjusting roles live,
+        return to the <a href="/relay/#commands">Relay workflow</a> and{" "}
+        <a href="/relay/#access">roles &amp; grants table</a>.
+      </p>
+    </section>
+
+    <section id="lifecycle" class="article-section">
+      <span class="section-index">05 / Upgrades, Secrets &amp; Teardown</span>
+      <h2>Maintaining your Cloudflare relay</h2>
+
+      <ul class="detail-list">
+        <li>
+          <strong>Upgrading the Worker</strong>
+          <span>
+            After installing a newer <code>prozen</code> binary, re-deploy with{" "}
+            <code>prozen relay deploy cloudflare --skip-bucket --skip-secret</code>. Saved domain,{" "}
+            <code>--no-workers-dev</code>, Zero Trust vars, Service Token headers, and existing
+            sessions in SQLite Durable Objects and R2 remain intact.
+          </span>
+        </li>
+        <li>
+          <strong>Local secret storage</strong>
+          <span>
+            By default, <code>PROZEN_HOST_SECRET</code> and Service Token headers live in{" "}
+            <code>~/.config/prozen/relay.json</code> (mode <code>0600</code>). Move them into a
+            dedicated <code>.env</code>, an <code>age</code>-encrypted file, Proton Pass{" "}
+            (<code>pass-cli</code>), or 1Password (<code>op run</code>) with{" "}
+            <a href="/cli/#relay-secrets"><code>prozen relay secrets migrate</code></a>.
+          </span>
+        </li>
+        <li>
+          <strong>Resetting relay data</strong>
+          <span>
+            Wipe session histories, comments, and R2 assets while keeping your Worker, R2 bucket,
+            Zero Trust setup, and local config ready for fresh publishes with{" "}
+            <a href="/cli/#relay-reset"><code>prozen relay reset --yes</code></a> (or scope to one
+            paper with <code>--session paper.qmd</code>).
+          </span>
+        </li>
+        <li>
+          <strong>Full teardown</strong>
+          <span>
+            Run <a href="/cli/#relay-destroy"><code>prozen relay destroy cloudflare --yes</code></a>{" "}
+            to purge private R2 objects through the Worker's host-only{" "}
+            <code>DELETE /admin/assets</code> route, delete the Worker and R2 bucket, and clear
+            local config (omit <code>--yes</code> for a dry-run preview; pass{" "}
+            <code>--keep-bucket</code> to keep R2). Delete the Zero Trust Application and Service
+            Token separately in the Zero Trust Dashboard if no longer needed.
+          </span>
+        </li>
+        <li>
+          <strong>Custom Wrangler / GitOps</strong>
+          <span>
+            Want to inspect or version-control <code>wrangler.toml</code> and{" "}
+            <code>worker.mjs</code> before deploying? Export the materialized bundle with{" "}
+            <a href="/cli/#relay-export"><code>prozen relay export cloudflare</code></a>.
+          </span>
+        </li>
+      </ul>
+
+      <CopyCommand
+        id="cf-lifecycle-cmds"
+        label="Common maintenance commands"
+        code={`# Upgrade Worker after updating the prozen binary\nprozen relay deploy cloudflare --skip-bucket --skip-secret\n\n# Move plaintext secrets out of relay.json (e.g. .env, age, or pass-cli)\nprozen relay secrets migrate env-file\n\n# Preview or wipe stored sessions while keeping infrastructure intact\nprozen relay reset\nprozen relay reset --yes\n\n# Preview or tear down the Worker, R2 bucket, and local config\nprozen relay destroy cloudflare\nprozen relay destroy cloudflare --yes`}
+      />
+
+      <p class="muted" style="font-size: 0.9rem;">
+        Full flag tables for <a href="/cli/#relay-deploy"><code>relay deploy</code></a>,{" "}
+        <a href="/cli/#relay-secrets"><code>relay secrets</code></a>,{" "}
+        <a href="/cli/#relay-reset"><code>relay reset</code></a>,{" "}
+        <a href="/cli/#relay-destroy"><code>relay destroy</code></a>, and{" "}
+        <a href="/cli/#relay-export"><code>relay export</code></a> are on the{" "}
+        <a href="/cli/#relay-admin">CLI reference page</a>.
+      </p>
+    </section>
+
+    <section id="troubleshooting" class="article-section">
+      <span class="section-index">06 / Troubleshooting</span>
+      <h2>Common Cloudflare setup errors</h2>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Symptom</th>
+              <th>Cause &amp; fix</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <code>https://prozen.yourdomain.com/</code> returns{" "}
+                <code>404 {`{"error":"Not found"}`}</code>
+              </td>
+              <td>
+                Expected—the relay has no index page at <code>/</code>. Health lives at{" "}
+                <code>/health</code> and published documents live at <code>/s/&lt;session-id&gt;</code>.
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>prozen relay status</code> or <code>publish</code> gets a <code>302</code> or
+                HTML login page
+              </td>
+              <td>
+                Verify Policy 2 uses Action <strong><code>Service Auth</code></strong> (not{" "}
+                <code>Allow</code>) with your <code>prozen-host-cli</code> Service Token, and run{" "}
+                <code>prozen relay config</code> to confirm <code>CF-Access-Client-Id</code> and{" "}
+                <code>CF-Access-Client-Secret</code> are saved.
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>401 Cloudflare Access login required</code> on <code>/s/&lt;id&gt;</code>
+              </td>
+              <td>
+                You opened the unprotected <code>*.workers.dev</code> URL or a hostname outside
+                your Access application. Re-run Step 5 with <code>--domain</code> and{" "}
+                <code>--no-workers-dev</code> and use the custom domain URL.
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>401 JWT audience mismatch</code> or <code>Unexpected JWT issuer</code>
+              </td>
+              <td>
+                Confirm <code>--cf-aud</code> is the Application's <strong>AUD Tag</strong> (not
+                the Service Token Client ID) and <code>--cf-team-domain</code> is{" "}
+                <code>&lt;team&gt;.cloudflareaccess.com</code>, then re-run Step 5.
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>403 Account &lt;email&gt; is not authorized</code> after Zero Trust login
+              </td>
+              <td>
+                The signed-in email is not in the paper's allowlist—add it with{" "}
+                <code>prozen access paper.qmd --add-editor &lt;email&gt;</code>. If the browser is
+                stuck on your Cloudflare billing email, clear both{" "}
+                <code>/cdn-cgi/access/logout</code> URLs (app and team domain) and remove your
+                billing email from Policy 1.
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>Failed to create R2 bucket "prozen-relay-assets"</code>
+              </td>
+              <td>
+                Activate R2 once in <strong>Cloudflare Dashboard → R2 Object Storage</strong> (Step
+                2), then re-run <code>prozen relay deploy cloudflare</code>.
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <code>No loader is configured for ".html" files</code>
+              </td>
+              <td>
+                Do not run <code>wrangler deploy paper.html</code>. Deploy the relay Worker once
+                with <code>prozen relay deploy cloudflare</code>, then publish manuscripts with{" "}
+                <code>prozen publish paper.qmd</code>.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </article>
+</Layout>

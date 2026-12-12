@@ -15,6 +15,7 @@ const toc: TocItem[] = [
   title="Remote Relay — Prozen"
   description="Deploy an air-gapped Prozen collaboration relay on Cloudflare Workers or a self-hosted Linux/Docker server."
   toc={toc}
+  relatedLinks={[{ href: "/relay/cloudflare/", label: "Cloudflare setup guide →" }]}
 >
   <article>
     <header class="article-header">
@@ -29,6 +30,12 @@ const toc: TocItem[] = [
         HTTPS. You deploy the relay once on your own account or server, then publish individual
         documents as needed.
       </p>
+      <nav class="subpage-nav" aria-label="Relay guides">
+        <a class="subpage-link" href="/relay/" aria-current="page">Relay overview</a>
+        <a class="subpage-link is-highlight" href="/relay/cloudflare/">
+          Cloudflare Workers + Zero Trust setup guide →
+        </a>
+      </nav>
     </header>
 
     <section id="hosting" class="article-section" style="padding-top: 2rem;">
@@ -49,6 +56,19 @@ const toc: TocItem[] = [
         label="Deploy Cloudflare relay"
         code={`wrangler login\n\nprozen relay deploy cloudflare \\\n  --domain prozen.yourdomain.com \\\n  --host-email you@yourdomain.com\n\nprozen relay status`}
       />
+      <a class="guide-card" href="/relay/cloudflare/">
+        <span>
+          <span class="guide-card-kicker">Full setup guide · 5 steps</span>
+          <span class="guide-card-title">
+            Cloudflare Workers, R2 &amp; Zero Trust Access walkthrough
+          </span>
+          <span class="guide-card-desc">
+            First-time R2 activation, custom domain, Service Tokens, Access policies, verification,
+            and teardown.
+          </span>
+        </span>
+        <span class="guide-card-cta">Read guide →</span>
+      </a>
 
       <h3 id="self-hosted" style="margin-top: 2rem;">
         Option B: Self-hosted binary or Docker + Caddy

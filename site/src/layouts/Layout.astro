@@ -7,16 +7,23 @@ export interface TocItem {
   depth?: 2 | 3;
 }
 
+export interface RelatedLink {
+  href: string;
+  label: string;
+}
+
 interface Props {
   title: string;
   description?: string;
   toc?: TocItem[];
+  relatedLinks?: RelatedLink[];
 }
 
 const {
   title,
   description = "Live prose preview and air-gapped remote collaboration for Quarto HTML documents without re-executing code cells.",
   toc = [],
+  relatedLinks = [],
 } = Astro.props;
 
 const pathname = Astro.url.pathname;
@@ -136,6 +143,16 @@ const hasToc = toc.length > 0;
                   </li>
                 ))}
               </ul>
+              {relatedLinks.length > 0 && (
+                <div class="toc-related">
+                  <p class="toc-heading">Guides</p>
+                  {relatedLinks.map((link) => (
+                    <a class="toc-related-link" href={link.href}>
+                      {link.label}
+                    </a>
+                  ))}
+                </div>
+              )}
             </details>
             <slot />
           </div>
@@ -154,6 +171,16 @@ const hasToc = toc.length > 0;
                 </li>
               ))}
             </ul>
+            {relatedLinks.length > 0 && (
+              <div class="toc-related">
+                <p class="toc-heading">Guides</p>
+                {relatedLinks.map((link) => (
+                  <a class="toc-related-link" href={link.href}>
+                    {link.label}
+                  </a>
+                ))}
+              </div>
+            )}
           </aside>
         </div>
       ) : (
