@@ -371,12 +371,16 @@ export class ProzenClient {
     };
   }
 
+  private supportsLocalEditor(): boolean {
+    return this.mode === "local" && this.sandboxStatusLabel === null;
+  }
+
   private isBrowserEditActive(): boolean {
     return (
       !this.isPreviewingRevision &&
       this.capabilities.canEdit &&
       this.serverBrowserEdit &&
-      this.prefs.browserEditEnabled
+      (!this.supportsLocalEditor() || this.prefs.browserEditEnabled)
     );
   }
 
@@ -605,7 +609,7 @@ export class ProzenClient {
         <span>Prozen Editor Settings</span>
         <button type="button" class="prozen-config-close" title="Close">×</button>
       </div>
-      <div class="prozen-config-row">
+      <div class="prozen-config-row prozen-edit-mode-row">
         <div class="prozen-config-label">Editing Mode</div>
         <div class="prozen-config-seg" data-group="mode">
           <button type="button" class="prozen-config-opt" data-mode="browser">In-browser</button>
@@ -646,7 +650,7 @@ export class ProzenClient {
 
     panel.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (!this.serverBrowserEdit) return;
+        if (!this.supportsLocalEditor() || !this.serverBrowserEdit) return;
         const nextEnabled = btn.dataset.mode === "browser";
         this.setBrowserEditEnabled(nextEnabled);
       });
@@ -894,9 +898,10 @@ export class ProzenClient {
   }
 
   private syncCapabilitiesUI(): void {
-    // Strictly hide Re-sync and Full Render on remote relay sessions (or whenever disallowed)
+    // Strictly hide Re-sync, Full Render, and local-editor Scroll Sync when not hosting locally
     this.resyncBtn.style.display = this.capabilities.canResync ? "" : "none";
     this.renderBtn.style.display = this.capabilities.canFullRender ? "" : "none";
+    this.scrollBtn.style.display = this.supportsLocalEditor() ? "" : "none";
 
     const canViewHistory = this.capabilities.canViewHistory !== false;
     // History button visible in relay mode once capabilities arrive (or if restored open on branch switch)
@@ -923,6 +928,7 @@ export class ProzenClient {
     // Hide Edit config button for read-only viewer/commenter roles on relay
     if (this.mode === "relay" && !this.capabilities.canEdit) {
       this.configBtn.style.display = "none";
+      this.configPopoverEl.classList.remove("visible");
       if (this.activeEditor) {
         this.closeBlockEditor();
       }
@@ -968,6 +974,12 @@ export class ProzenClient {
   }
 
   private syncConfigPopoverUI(): void {
+    const supportsLocalEditor = this.supportsLocalEditor();
+    const editModeRow = this.configPopoverEl.querySelector<HTMLElement>(".prozen-edit-mode-row");
+    if (editModeRow) {
+      editModeRow.style.display = supportsLocalEditor ? "" : "none";
+    }
+
     const browserActive = this.isBrowserEditActive();
     this.configPopoverEl.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
       const isBrowser = btn.dataset.mode === "browser";

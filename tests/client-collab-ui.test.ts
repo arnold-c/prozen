@@ -1163,4 +1163,124 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     panel.destroy();
     doc.destroy();
   });
+
+  test("ProzenClient hides Editing Mode and Scroll Sync controls on relay and sandbox, while preserving them for local servers", () => {
+    const manifest: PreviewManifest = {
+      version: MANIFEST_VERSION,
+      rootFile: "paper.qmd",
+      projectDir: "/paper",
+      docDir: "/paper",
+      renderedAt: "2026-12-12T00:00:00Z",
+      watchedFiles: ["paper.qmd"],
+      regions: {},
+      cells: {},
+      inlines: {},
+      xrefs: {},
+      citations: {},
+    };
+
+    // 1. Relay mode hides Editing Mode row and Scroll Sync button, and ignores stale local browserEditEnabled=false
+    const relayWin = installDom(`<!doctype html>
+      <html>
+        <head>
+          <meta name="prozen-mode" content="relay" />
+          <meta name="prozen-base" content="/s/paper-demo" />
+          <meta name="prozen-branch" content="main" />
+        </head>
+        <body><main><p>Shared doc</p></main></body>
+      </html>`);
+    relayWin.localStorage.setItem(
+      "prozen:prefs:v1",
+      JSON.stringify({
+        browserEditEnabled: false,
+        editLayout: "split",
+        userName: "Alice",
+        userColor: "#2563eb",
+      }),
+    );
+
+    const relayClient = new ProzenClient({ autoConnect: false });
+    relayClient.handleMessage({
+      type: "connected",
+      manifest,
+      syncing: false,
+      rendering: false,
+      editors: [],
+      browserEdit: true,
+      crdt: true,
+      mode: "relay",
+      role: "editor",
+      user: { name: "Alice", email: "alice@uni.edu" },
+      sessionId: "paper-demo",
+      branchId: "main",
+      capabilities: {
+        canComment: true,
+        canEdit: true,
+        canCheckpoint: true,
+        canRollback: true,
+        canBranch: true,
+        canResync: false,
+        canFullRender: false,
+      },
+    });
+
+    const relayEditModeRow = document.querySelector<HTMLElement>(".prozen-edit-mode-row")!;
+    const relayScrollBtn = document.querySelector<HTMLButtonElement>(".prozen-scroll-btn")!;
+    expect(relayEditModeRow.style.display).toBe("none");
+    expect(relayScrollBtn.style.display).toBe("none");
+    expect(document.documentElement.getAttribute("data-prozen-edit-mode")).toBe("active");
+
+    // Clicking the hidden external-mode button is a no-op on relay
+    document.querySelector<HTMLButtonElement>('[data-mode="external"]')!.click();
+    expect(document.documentElement.getAttribute("data-prozen-edit-mode")).toBe("active");
+    relayWin.close();
+    activeWin = null;
+
+    // 2. Local server keeps Editing Mode row and Scroll Sync visible and interactive
+    const localWin = installDom(`<!doctype html>
+      <html>
+        <head></head>
+        <body><main><p>Local doc</p></main></body>
+      </html>`);
+    const localClient = new ProzenClient({ autoConnect: false });
+    localClient.handleMessage({
+      type: "connected",
+      manifest,
+      syncing: false,
+      rendering: false,
+      editors: [],
+      browserEdit: true,
+      crdt: true,
+      mode: "local",
+    });
+
+    const localEditModeRow = document.querySelector<HTMLElement>(".prozen-edit-mode-row")!;
+    const localScrollBtn = document.querySelector<HTMLButtonElement>(".prozen-scroll-btn")!;
+    expect(localEditModeRow.style.display).not.toBe("none");
+    expect(localScrollBtn.style.display).not.toBe("none");
+    expect(document.documentElement.getAttribute("data-prozen-edit-mode")).toBe("active");
+
+    document.querySelector<HTMLButtonElement>('[data-mode="external"]')!.click();
+    expect(document.documentElement.getAttribute("data-prozen-edit-mode")).toBe("preview");
+    localWin.close();
+    activeWin = null;
+
+    // 3. Browser sandbox also hides Editing Mode row and Scroll Sync even when mode is "local" (no history)
+    installDom(`<!doctype html>
+      <html>
+        <head></head>
+        <body><main><p>Sandbox doc</p></main></body>
+      </html>`);
+    const sandboxClient = new ProzenClient({ autoConnect: false });
+    sandboxClient.bootLocalSandbox({
+      manifest,
+      files: { "paper.qmd": "# Sandbox\n\nHello.\n" },
+    });
+
+    const sandboxEditModeRow = document.querySelector<HTMLElement>(".prozen-edit-mode-row")!;
+    const sandboxScrollBtn = document.querySelector<HTMLButtonElement>(".prozen-scroll-btn")!;
+    expect(sandboxEditModeRow.style.display).toBe("none");
+    expect(sandboxScrollBtn.style.display).toBe("none");
+    expect(document.documentElement.getAttribute("data-prozen-edit-mode")).toBe("active");
+  });
 });
