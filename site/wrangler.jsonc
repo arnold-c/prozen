@@ -5,9 +5,8 @@
   "assets": {
     "directory": "./dist",
     "not_found_handling": "404-page"
-  }
-  // Uncomment to attach a custom domain on Cloudflare DNS:
-  // "routes": [
-  //   { "pattern": "prozen.yourdomain.com", "custom_domain": true }
-  // ]
+  },
+  "routes": [
+    { "pattern": "prozen-docs.callumarnold.com", "custom_domain": true }
+  ]
 }
