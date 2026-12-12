@@ -484,9 +484,12 @@ prozen relay secrets migrate pass-cli \
   --item "Prozen Relay" \
   --show-secrets
 
-# Step B: Create the item in Proton Pass with fields:
+# Step B: Create the item ("Prozen Relay") in Proton Pass with custom fields:
 #   host_token, cf_client_id, cf_client_secret
-# Then re-run with --yes to scrub plaintext secrets from relay.json and activate auto-injection:
+# Then verify Proton Pass resolves them cleanly before scrubbing plaintext from relay.json:
+pass-cli run --env-file ~/.config/prozen/secrets.env -- prozen relay status
+
+# Step C: Re-run with --yes to scrub plaintext secrets from relay.json and activate auto-injection:
 prozen relay secrets migrate pass-cli \
   --vault "Personal" \
   --item "Prozen Relay" \
