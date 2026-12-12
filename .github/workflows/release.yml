@@ -44,12 +44,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: bun-darwin-arm64
             artifact: prozen-darwin-arm64
             ext: tar.gz
             smoke: true
-          - os: macos-14
+          - os: macos-latest
             target: bun-darwin-x64
             artifact: prozen-darwin-x64
             ext: tar.gz
