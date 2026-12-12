@@ -178,6 +178,7 @@ export const CLI_COMMANDS: CliCommandDoc[] = [
     notes: [
       "Reuses the persistent Pass-1 cache when available and automatically queues any `.qmd` edits saved since the cached render.",
       "Edits made in the browser CodeMirror 6 editor write back to disk and merge live with external editors (Neovim, Positron/VS Code, Zed).",
+      "Built-in browser autocomplete suggests `@` citations & cross-references (`sec-`, `fig-`, `tbl-`, `eq-`), `](#` custom HTML `id=*` anchors & fragment targets, `[^` footnotes across `{{< include >}}` files, and `\\` KaTeX equation commands/symbols inside `$...$` / `$$...$$`.",
       "If default port 4343 is busy and `--port` was not passed explicitly, Prozen automatically binds a free port.",
     ],
     optionGroups: [
@@ -249,7 +250,7 @@ prozen paper.qmd -- -P alpha:0.05`,
           {
             flags: "[command...]",
             description:
-              "Optional command path, e.g. `publish`, `access`, `relay`, `relay deploy`, `relay secrets`, `relay export cloudflare`, or `relay export docker`.",
+              "Optional command path, e.g. `publish`, `access`, `completion`, `relay`, `relay deploy`, `relay secrets`, `relay export cloudflare`, or `relay export docker`.",
           },
           {
             flags: "-h, --help",
@@ -260,8 +261,46 @@ prozen paper.qmd -- -P alpha:0.05`,
     ],
     examples: `prozen --help
 prozen help publish
+prozen help completion
 prozen help relay secrets
 prozen relay export docker --help`,
+  },
+  {
+    id: "completion",
+    name: "prozen completion",
+    shortLabel: "completion",
+    category: "preview",
+    aliases: ["prozen completions"],
+    summary:
+      "Generate a dynamic shell completion script for Bash, Zsh, Fish, or PowerShell.",
+    usage: ["prozen completion <bash|zsh|fish|powershell>"],
+    notes: [
+      "Generated scripts invoke `prozen __complete` dynamically so subcommands, nested `relay` actions, flags, enum values, `.qmd`/`.html` paths, and published session IDs from `~/.config/prozen/published.json` always stay up to date.",
+      "Never triggers network requests or external secret-injector wrappers (`pass-cli`, `age`, `op`) during tab-completion.",
+      "After `--`, stops suggesting `prozen` flags and falls back to file completion for `quarto render` passthrough arguments.",
+    ],
+    subItems: {
+      heading: "Supported Shells",
+      keyLabel: "Shell",
+      items: [
+        { name: "bash", description: "Generates a Bash `complete` function (`eval \"$(prozen completion bash)\"`)." },
+        { name: "zsh", description: "Generates a Zsh `#compdef prozen` script with descriptions (works via `eval` or `$fpath/_prozen`)." },
+        { name: "fish", description: "Generates a Fish `complete -c prozen` script with descriptions and suffix filtering." },
+        { name: "powershell", description: "Generates a native `Register-ArgumentCompleter` script for PowerShell." },
+      ],
+    },
+    optionGroups: [],
+    examples: `# Bash (add to ~/.bashrc)
+eval "$(prozen completion bash)"
+
+# Zsh (add to ~/.zshrc)
+eval "$(prozen completion zsh)"
+
+# Fish
+prozen completion fish > ~/.config/fish/completions/prozen.fish
+
+# PowerShell (add to $PROFILE)
+prozen completion powershell | Out-String | Invoke-Expression`,
   },
 
   // =========================================================================
@@ -1679,4 +1718,38 @@ export const VSCODE_COMMANDS: Array<{ title: string; id: string; description: st
 
 export const VSCODE_SETTINGS: Array<{ setting: string; defaultVal: string; description: string }> = [
   { setting: "prozen.binaryPath", defaultVal: '"prozen"', description: "Path to the `prozen` CLI executable." },
+];
+
+export const BROWSER_AUTOCOMPLETE_TRIGGERS: Array<{ trigger: string; scope: string; description: string }> = [
+  {
+    trigger: "@",
+    scope: "Citations & Quarto xrefs",
+    description:
+      "Completes BibTeX/CSL citations (`@key`, updated live when `.bib` files change) and Quarto cross-references (`@sec-*`, `@fig-*`, `@tbl-*`, `@eq-*`, `@lst-*`, `@thm-*`, etc.) across the root `.qmd` and all `{{< include >}}` files—including live unsynced labels and `#| label:` cells. Skips email addresses and inline code spans.",
+  },
+  {
+    trigger: "](#",
+    scope: "Custom HTML anchors & fragments",
+    description:
+      "Inside Markdown links (`[text](#...)`), completes any custom HTML anchor (`<span id=\"...\">`, `<div id=\"...\">`), Pandoc `{#id}` heading/div/span, and Quarto xref target across all included files.",
+  },
+  {
+    trigger: "[^",
+    scope: "Footnotes",
+    description:
+      "Completes existing `[^label]:` footnote definitions across the root `.qmd` and all included `.qmd` files with a preview of the footnote text.",
+  },
+  {
+    trigger: "\\ (inside $...$ or $$...$$)",
+    scope: "KaTeX math commands & symbols",
+    description:
+      "Inside inline or display equations, completes common KaTeX math symbols and commands (Greek letters, `\\frac`, `\\sqrt`, `\\sum`, `\\int`, operators, relations, arrows, delimiters, and `\\begin{aligned}`/`cases`/`bmatrix`/`pmatrix`) with Unicode previews and Tab-jumpable snippet placeholders. Ignored in prose, code, and `\\\\` row breaks.",
+  },
+];
+
+export const BROWSER_EDITOR_KEYBINDINGS: Array<{ key: string; description: string }> = [
+  { key: "Tab / Enter", description: "Accept the highlighted autocomplete suggestion. After inserting a KaTeX snippet (e.g. `\\frac{}{}`), `Tab` / `Shift-Tab` jumps between placeholders." },
+  { key: "Ctrl+Space", description: "Explicitly open autocomplete at the cursor (including bare `\\` inside equations)." },
+  { key: "Escape", description: "Close an open autocomplete popup or clear an active snippet first; press again to close the inline block editor." },
+  { key: "Cmd/Ctrl+Enter", description: "Finish editing and close the inline block editor." },
 ];

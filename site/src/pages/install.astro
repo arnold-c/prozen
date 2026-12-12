@@ -4,6 +4,7 @@ import CopyCommand from "../components/CopyCommand.astro";
 
 const toc: TocItem[] = [
   { id: "binary", label: "Standalone binary" },
+  { id: "shell-completion", label: "Shell autocomplete" },
   { id: "editors", label: "Editor integrations" },
   { id: "neovim", label: "Neovim", depth: 3 },
   { id: "positron-vscode", label: "Positron & VS Code", depth: 3 },
@@ -83,8 +84,48 @@ const toc: TocItem[] = [
       />
     </section>
 
+    <section id="shell-completion" class="article-section">
+      <span class="section-index">02 / Shell Autocomplete</span>
+      <h2>Enable tab-completion</h2>
+      <p class="muted" style="font-size: 0.92rem;">
+        <code>prozen completion</code> generates dynamic completions for top-level commands, nested{" "}
+        <code>relay</code> subcommands, flags, enum values, <code>.qmd</code>/<code>.html</code>{" "}
+        files, and published session IDs from <code>~/.config/prozen/published.json</code>. See{" "}
+        <a href="/cli/#completion"><code>prozen completion</code></a> in the CLI reference for full
+        details.
+      </p>
+
+      <h3 style="margin-top: 1.25rem;">Zsh</h3>
+      <CopyCommand
+        id="comp-zsh"
+        label="Add to ~/.zshrc"
+        code={`eval "$(prozen completion zsh)"`}
+      />
+
+      <h3 style="margin-top: 1.25rem;">Bash</h3>
+      <CopyCommand
+        id="comp-bash"
+        label="Add to ~/.bashrc"
+        code={`eval "$(prozen completion bash)"`}
+      />
+
+      <h3 style="margin-top: 1.25rem;">Fish</h3>
+      <CopyCommand
+        id="comp-fish"
+        label="Save to Fish completions"
+        code={`prozen completion fish > ~/.config/fish/completions/prozen.fish`}
+      />
+
+      <h3 style="margin-top: 1.25rem;">PowerShell</h3>
+      <CopyCommand
+        id="comp-pwsh"
+        label="Add to $PROFILE"
+        code={`prozen completion powershell | Out-String | Invoke-Expression`}
+      />
+    </section>
+
     <section id="editors" class="article-section">
-      <span class="section-index">02 / Editor Integrations</span>
+      <span class="section-index">03 / Editor Integrations</span>
       <h2>Connect an editor</h2>
       <p>
         Browser-only editing works out of the box. To sync keystrokes and scroll position with an
@@ -130,7 +171,7 @@ const toc: TocItem[] = [
     </section>
 
     <section id="source" class="article-section">
-      <span class="section-index">03 / Source Builds</span>
+      <span class="section-index">04 / Source Builds</span>
       <h2>Building from source</h2>
       <p class="muted" style="font-size: 0.92rem;">
         Only required when developing Prozen itself. Requires{" "}

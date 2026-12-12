@@ -74,7 +74,8 @@ const toc: TocItem[] = [
         Requires <a href="https://quarto.org/" target="_blank" rel="noreferrer">Quarto</a> on{" "}
         <code>PATH</code>. Try the <a href="/demo/">interactive browser demo</a>, browse the{" "}
         <a href="/cli/">full CLI &amp; flags reference</a>, or see{" "}
-        <a href="/install/">Install</a> for manual downloads, editor plugins, and source builds.
+        <a href="/install/">Install</a> for manual downloads,{" "}
+        <a href="/install/#shell-completion">shell autocomplete</a>, editor plugins, and source builds.
       </p>
 
       <div class="figure-bleed">
@@ -160,12 +161,16 @@ const toc: TocItem[] = [
 
       <ul class="detail-list">
         <li>
-          <strong>Inline editing</strong>
+          <strong>Inline editing &amp; autocomplete</strong>
           <span>
-            Click any prose block in the rendered page to open a CodeMirror 6 editor. You can toggle
-            per user between Horizontal Split (Markdown above preview), Vertical Split
-            (side-by-side), or Markdown-only, with a preview caret synced to the Markdown cursor
-            across math, citations, and formatting.
+            Click any prose block in the rendered page to open a CodeMirror 6 editor. Toggle per
+            user between Horizontal Split (Markdown above preview), Vertical Split (side-by-side),
+            or Markdown-only, with a synced preview caret and built-in autocomplete across{" "}
+            <code>{`{{< include >}}`}</code> trees for <code>@citations</code>,{" "}
+            <code>@sec-</code>/<code>@fig-</code>/<code>@tbl-</code>/<code>@eq-</code>{" "}
+            cross-references, custom HTML <code>id=*</code> anchors (<code>](#</code>), footnotes
+            (<code>[^</code>), and KaTeX equation commands/symbols (<code>\</code> inside{" "}
+            <code>$…$</code> / <code>$$…$$</code> with <code>Tab</code> snippet placeholders).
           </span>
         </li>
         <li>

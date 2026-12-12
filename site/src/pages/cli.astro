@@ -4,6 +4,8 @@ import CopyCommand from "../components/CopyCommand.astro";
 import OptionTable from "../components/OptionTable.astro";
 import InlineCode from "../components/InlineCode.astro";
 import {
+  BROWSER_AUTOCOMPLETE_TRIGGERS,
+  BROWSER_EDITOR_KEYBINDINGS,
   CLI_COMMANDS,
   CLI_ENV_VARS,
   GRANT_RULES,
@@ -22,7 +24,7 @@ const relayCommands = CLI_COMMANDS.filter((c) => c.category === "relay");
 
 const toc: TocItem[] = [
   { id: "index", label: "Command index" },
-  { id: "local-preview", label: "Local preview & help" },
+  { id: "local-preview", label: "Preview, completion & help" },
   ...previewCommands.map((c) => ({ id: c.id, label: c.shortLabel, depth: 3 as const })),
   { id: "remote-collab", label: "Remote collaboration" },
   ...collabCommands.map((c) => ({ id: c.id, label: c.shortLabel, depth: 3 as const })),
@@ -45,10 +47,10 @@ const sections: Array<{
 }> = [
   {
     id: "local-preview",
-    index: "01 / Local Preview & Help",
-    title: "Local preview server & built-in help",
+    index: "01 / Local Preview, Completion & Help",
+    title: "Local preview server, shell completion & help",
     intro:
-      "Start a fast local Pass-1 + live CRDT preview server for any Quarto HTML document, or inspect nested help topics directly in your terminal.",
+      "Start a fast local Pass-1 + live CRDT preview server for any Quarto HTML document, generate shell tab-completions, or inspect nested help topics directly in your terminal.",
     commands: previewCommands,
   },
   {
@@ -99,7 +101,7 @@ const sections: Array<{
             id="cli-filter-input"
             type="search"
             class="cli-filter-input"
-            placeholder="e.g. --overwrite, --grant, pass-cli, --s3-bucket, pull, PROZEN_..."
+            placeholder="e.g. completion, --overwrite, --grant, pass-cli, katex, pull, PROZEN_..."
             autocomplete="off"
             spellcheck="false"
           />
@@ -418,10 +420,72 @@ const sections: Array<{
 
     <section id="editor-reference" class="article-section">
       <span class="section-index">06 / Editor Integrations</span>
-      <h2>Editor plugin commands &amp; options</h2>
+      <h2>Browser editor autocomplete &amp; plugin reference</h2>
       <p>
-        See <a href="/install/#editors">Install → Editor integrations</a> for installation snippets.
+        See <a href="/install/#editors">Install → Editor integrations</a> for external editor
+        installation snippets.
       </p>
+
+      <div class="cli-cmd-card" data-cmd-card data-cmd-search="browser editor codemirror autocomplete citations xref sec fig tbl eq custom html anchor id footnote katex math latex equation snippet tab">
+        <div class="cli-cmd-header">
+          <h3 class="cli-cmd-title">Browser Editor (<code>CodeMirror 6</code>)</h3>
+        </div>
+        <div class="cli-subgroup">
+          <h4>Autocomplete Triggers (Cross-File Include Aware)</h4>
+          <div class="table-wrap cli-table-wrap">
+            <table class="cli-opt-table">
+              <thead>
+                <tr>
+                  <th class="col-flag">Trigger</th>
+                  <th>Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  BROWSER_AUTOCOMPLETE_TRIGGERS.map((t) => (
+                    <tr class="cli-opt-row" data-search={`browser autocomplete ${t.trigger} ${t.scope} ${t.description}`.toLowerCase()}>
+                      <td class="cli-flag-cell">
+                        <div class="cli-grant-cat">{t.scope}</div>
+                        <code class="cli-flag-name">{t.trigger}</code>
+                      </td>
+                      <td class="cli-desc-cell">
+                        <InlineCode text={t.description} />
+                      </td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="cli-subgroup">
+          <h4>Autocomplete &amp; Editor Shortcuts</h4>
+          <div class="table-wrap cli-table-wrap">
+            <table class="cli-opt-table">
+              <thead>
+                <tr>
+                  <th class="col-flag">Key</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  BROWSER_EDITOR_KEYBINDINGS.map((k) => (
+                    <tr class="cli-opt-row" data-search={`browser shortcut keybinding ${k.key} ${k.description}`.toLowerCase()}>
+                      <td class="cli-flag-cell">
+                        <code class="cli-flag-name">{k.key}</code>
+                      </td>
+                      <td class="cli-desc-cell">
+                        <InlineCode text={k.description} />
+                      </td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
 
       <div class="cli-cmd-card" data-cmd-card data-cmd-search="neovim nvim ProzenStart ProzenSync ProzenRender ProzenScrollSync ProzenStop ProzenStatus debounce_ms cursor_debounce_ms scroll_sync auto_attach">
         <div class="cli-cmd-header">

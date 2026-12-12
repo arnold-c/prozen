@@ -40,7 +40,8 @@ eval "$(prozen completion zsh)"   # or: bash | fish | powershell
 
 ## Key Features
 
-- **Two-pass local editing:** Runs `quarto render` once (cached on disk), then hydrates prose blocks in the browser with CodeMirror 6, Yjs, `markdown-it`, KaTeX, and Idiomorph (~5–15 ms DOM morphing without resetting live plots or widgets).
+- **Two-pass local editing:** Runs `quarto render` once (cached on disk), then hydrates prose blocks in the browser with CodeMirror 6, Yjs, `markdown-it`, KaTeX, and Idiomorph (~5–15 ms DOM morphing without resetting live plots or widgets). Includes cross-file autocomplete for `@citations`, `@sec-`/`@fig-`/`@tbl-`/`@eq-` cross-references, custom HTML `id=*` anchors (`](#`), footnotes (`[^`), and KaTeX equation commands/symbols (`\` inside `$...$` / `$$...$$`).
+- **CLI shell autocomplete:** Run `prozen completion <bash|zsh|fish|powershell>` for dynamic tab-completion of commands, nested `relay` subcommands, flags, `.qmd` files, and published session IDs.
 - **Editor integrations:** Pure-Lua Neovim plugin ([`editors/nvim/`](editors/nvim/)), Positron / VS Code extension ([`editors/vscode/`](editors/vscode/)), and OS file-watcher support for Zed and other editors.
 - **Air-gapped remote collaboration:** Share Pass-1 HTML, allowlisted assets, anchored comments, revision history, and branching over HTTPS via a relay you host yourself—either on Cloudflare Workers + private R2 + Zero Trust Access (`prozen relay deploy cloudflare`) or self-hosted with SQLite + local disk / S3 (`prozen relay serve` / `prozen relay export docker`). Pull verified prose-only diffs back locally into `git` or `jj` with `prozen pull`.
 
