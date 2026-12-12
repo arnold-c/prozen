@@ -1,0 +1,576 @@
+---
+interface Props {
+  scene: "hero" | "local" | "collab";
+  figure: string;
+  label: string;
+  caption: string;
+  height?: number;
+}
+
+const { scene, figure, label, caption, height } = Astro.props;
+const isCollab = scene === "collab";
+const autoHeight = true;
+const frameHeight = height ?? (isCollab ? 580 : 600);
+
+const primaryId = `live-${scene}-primary`;
+const secondaryId = `live-${scene}-secondary`;
+
+const primaryUrl = isCollab
+  ? `/demo-frame/?fixture=short&user=Alice&color=%232563eb&channel=prozen-walkthrough-collab&compact=1&autoHeight=1&layout=split&frameId=${primaryId}`
+  : `/demo-frame/?fixture=short&user=Author&color=%232563eb&channel=none&compact=1&autoHeight=1&layout=split&frameId=${primaryId}`;
+
+const secondaryUrl = `/demo-frame/?fixture=short&user=Bob&color=%23059669&channel=prozen-walkthrough-collab&compact=1&autoHeight=1&layout=split&frameId=${secondaryId}`;
+
+const eager = scene === "hero";
+---
+
+<figure
+  class:list={["video-figure", "live-demo-figure", isCollab && "is-wide"]}
+  data-live-demo={scene}
+  data-auto-height={autoHeight ? "1" : undefined}
+  data-primary-id={primaryId}
+  data-secondary-id={isCollab ? secondaryId : undefined}
+>
+  <div class="video-shell">
+    <div class="live-demo-topbar">
+      <div class="live-demo-title">
+        <strong>{figure}</strong>
+        <span class="meta-sep">—</span>
+        <span>{label}</span>
+      </div>
+      <div class="live-demo-controls">
+        <span class="live-demo-beat" data-demo-beat aria-live="polite">Loading live sandbox…</span>
+        <button type="button" class="live-demo-btn" data-demo-toggle>Pause</button>
+        <button type="button" class="live-demo-btn" data-demo-replay>Replay</button>
+        <a class="live-demo-btn" href="/demo/">Full demo ↗</a>
+      </div>
+    </div>
+
+    {isCollab && (
+      <div class="live-demo-cli" data-demo-cli>
+        <span class="cmd-prompt">$</span>
+        <code data-demo-cli-text>prozen publish paper.qmd --editors alice@uni.edu --commenters bob@uni.edu</code>
+      </div>
+    )}
+
+    {isCollab ? (
+      <div class="live-demo-collab-grid">
+        <div class="live-demo-pane">
+          <div class="live-demo-pane-bar">
+            <span class="pane-dot" style="background: #2563eb;"></span>
+            <strong>Alice</strong>
+            <span class="muted">Editor · live CRDT</span>
+          </div>
+          <div class="live-demo-viewport">
+            <iframe
+              class="live-demo-iframe"
+              data-demo-frame="primary"
+              data-frame-id={primaryId}
+              data-src={primaryUrl}
+              title={`${figure} — Alice (Editor)`}
+              style={`height: ${frameHeight}px;`}
+            />
+          </div>
+        </div>
+        <div class="live-demo-pane">
+          <div class="live-demo-pane-bar">
+            <span class="pane-dot" style="background: #059669;"></span>
+            <strong>Bob</strong>
+            <span class="muted">Commenter · live CRDT</span>
+          </div>
+          <div class="live-demo-viewport">
+            <iframe
+              class="live-demo-iframe"
+              data-demo-frame="secondary"
+              data-frame-id={secondaryId}
+              data-src={secondaryUrl}
+              title={`${figure} — Bob (Commenter)`}
+              style={`height: ${frameHeight}px;`}
+            />
+          </div>
+        </div>
+      </div>
+    ) : (
+      <div class="live-demo-viewport">
+        <iframe
+          class="live-demo-iframe"
+          data-demo-frame="primary"
+          data-frame-id={primaryId}
+          src={eager ? primaryUrl : undefined}
+          data-src={eager ? undefined : primaryUrl}
+          title={`${figure} — ${label}`}
+          style={`height: ${frameHeight}px;`}
+        />
+      </div>
+    )}
+  </div>
+
+  <figcaption class="video-caption">
+    <strong>{figure}.</strong>
+    {caption} <span class="live-demo-hint">Click inside anytime to take over and edit directly.</span>
+  </figcaption>
+</figure>
+
+<script>
+  type FrameMsg = Record<string, unknown>;
+
+  interface DemoController {
+    root: HTMLElement;
+    scene: "hero" | "local" | "collab";
+    autoHeight: boolean;
+    maxHeight: number;
+    primary: HTMLIFrameElement;
+    secondary: HTMLIFrameElement | null;
+    primaryId: string;
+    secondaryId: string | null;
+    beatEl: HTMLElement | null;
+    cliTextEl: HTMLElement | null;
+    toggleBtn: HTMLButtonElement | null;
+    replayBtn: HTMLButtonElement | null;
+    readyFrames: Set<string>;
+    inView: boolean;
+    userPaused: boolean;
+    userTookOver: boolean;
+    running: boolean;
+    token: number;
+  }
+
+  const controllers = new Map<HTMLElement, DemoController>();
+  const frameToController = new Map<string, DemoController>();
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  function post(iframe: HTMLIFrameElement | null, msg: FrameMsg) {
+    if (!iframe?.contentWindow) return;
+    iframe.contentWindow.postMessage(msg, window.location.origin);
+  }
+
+  function setBeat(ctrl: DemoController, text: string) {
+    if (ctrl.beatEl) ctrl.beatEl.textContent = text;
+  }
+
+  function setCli(ctrl: DemoController, text: string) {
+    if (ctrl.cliTextEl) ctrl.cliTextEl.textContent = text;
+  }
+
+  function updateToggleUI(ctrl: DemoController) {
+    if (!ctrl.toggleBtn) return;
+    const paused = ctrl.userPaused || ctrl.userTookOver;
+    ctrl.toggleBtn.textContent = paused ? "Play" : "Pause";
+    ctrl.toggleBtn.classList.toggle("is-paused", paused);
+  }
+
+  function sleep(ctrl: DemoController, token: number, ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const start = performance.now();
+      const tick = () => {
+        if (ctrl.token !== token || !ctrl.inView || ctrl.userPaused || ctrl.userTookOver) {
+          resolve(false);
+          return;
+        }
+        if (performance.now() - start >= ms) {
+          resolve(true);
+          return;
+        }
+        setTimeout(tick, Math.min(50, Math.max(12, ms - (performance.now() - start))));
+      };
+      setTimeout(tick, Math.min(50, ms));
+    });
+  }
+
+  async function animateSlider(
+    ctrl: DemoController,
+    token: number,
+    iframe: HTMLIFrameElement,
+    from: number,
+    to: number,
+    steps = 12,
+    stepMs = 55,
+  ): Promise<boolean> {
+    for (let i = 1; i <= steps; i++) {
+      const val = from + ((to - from) * i) / steps;
+      post(iframe, { type: "prozen-demo-slider", value: val });
+      if (!(await sleep(ctrl, token, stepMs))) return false;
+    }
+    return true;
+  }
+
+  async function typeChunks(
+    ctrl: DemoController,
+    token: number,
+    iframe: HTMLIFrameElement,
+    text: string,
+    charDelayMs = 42,
+  ): Promise<boolean> {
+    // Type 1–2 chars per step for smooth, natural cadence
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      post(iframe, { type: "prozen-demo-insert-at-end", text: ch });
+      const jitter = ch === " " ? charDelayMs * 1.15 : ch === "." || ch === "," ? charDelayMs * 2 : charDelayMs;
+      if (!(await sleep(ctrl, token, jitter))) return false;
+    }
+    return true;
+  }
+
+  async function runHeroScene(ctrl: DemoController, token: number): Promise<boolean> {
+    const f = ctrl.primary;
+    post(f, { type: "prozen-demo-reset", layout: "split", sliderValue: 0.42, scrollTop: 0 });
+    setBeat(ctrl, "1/3 · Adjust frozen KDE plot (h = 0.42 → 0.16)");
+    if (!(await sleep(ctrl, token, 700))) return false;
+
+    if (!(await animateSlider(ctrl, token, f, 0.42, 0.16, 13, 55))) return false;
+    if (!(await sleep(ctrl, token, 650))) return false;
+
+    setBeat(ctrl, "2/3 · Edit prose, math & @fig-kde live");
+    post(f, { type: "prozen-demo-open-block", startLine: 7, endLine: 7, cursor: "end" });
+    if (!(await sleep(ctrl, token, 500))) return false;
+
+    // Replace line 7 with a concise live-typed note showing Markdown + KaTeX + @fig-kde
+    post(f, {
+      type: "prozen-demo-replace-text",
+      find: "Click this paragraph to edit with Prozen's inline editor while the interactive plot below stays mounted.",
+      insert: "Notice how ",
+    });
+    if (!(await sleep(ctrl, token, 300))) return false;
+
+    if (
+      !(await typeChunks(
+        ctrl,
+        token,
+        f,
+        "at $h = 0.16$, the **5 modes** in @fig-kde stay mounted while prose morphs live.",
+        40,
+      ))
+    ) {
+      return false;
+    }
+
+    if (!(await sleep(ctrl, token, 1200))) return false;
+    setBeat(ctrl, "3/3 · Close editor — widget stays at h = 0.16");
+    post(f, { type: "prozen-demo-close-block" });
+    if (!(await sleep(ctrl, token, 2600))) return false;
+    return true;
+  }
+
+  async function runLocalScene(ctrl: DemoController, token: number): Promise<boolean> {
+    const f = ctrl.primary;
+    post(f, { type: "prozen-demo-reset", layout: "split", sliderValue: 0.42, scrollTop: 0 });
+    setBeat(ctrl, "1/4 · Set bandwidth to h = 0.78 (1 mode)");
+    if (!(await sleep(ctrl, token, 650))) return false;
+
+    if (!(await animateSlider(ctrl, token, f, 0.42, 0.78, 12, 50))) return false;
+    if (!(await sleep(ctrl, token, 550))) return false;
+
+    setBeat(ctrl, "2/4 · Open H-Split & sync preview caret");
+    post(f, { type: "prozen-demo-open-block", startLine: 17, endLine: 17, cursor: 0 });
+    if (!(await sleep(ctrl, token, 500))) return false;
+
+    for (const pos of [18, 44, 72, 110]) {
+      post(f, { type: "prozen-demo-set-cursor", offset: pos });
+      if (!(await sleep(ctrl, token, 380))) return false;
+    }
+
+    setBeat(ctrl, "3/4 · Switch to V-Split & type live math");
+    post(f, { type: "prozen-demo-set-layout", layout: "split-vertical" });
+    if (!(await sleep(ctrl, token, 650))) return false;
+
+    if (
+      !(await typeChunks(
+        ctrl,
+        token,
+        f,
+        " At $h = 0.78$, **oversmoothing** merges both peaks.",
+        42,
+      ))
+    ) {
+      return false;
+    }
+
+    if (!(await sleep(ctrl, token, 1000))) return false;
+    setBeat(ctrl, "4/4 · Toggle MD only → Done");
+    post(f, { type: "prozen-demo-set-layout", layout: "source" });
+    if (!(await sleep(ctrl, token, 950))) return false;
+    post(f, { type: "prozen-demo-set-layout", layout: "split-vertical" });
+    if (!(await sleep(ctrl, token, 700))) return false;
+    post(f, { type: "prozen-demo-close-block" });
+    if (!(await sleep(ctrl, token, 2300))) return false;
+    return true;
+  }
+
+  async function runCollabScene(ctrl: DemoController, token: number): Promise<boolean> {
+    const alice = ctrl.primary;
+    const bob = ctrl.secondary;
+    if (!bob) return false;
+
+    post(alice, {
+      type: "prozen-demo-reset",
+      layout: "split",
+      sliderValue: 0.42,
+      scrollTop: 0,
+      broadcast: true,
+    });
+    post(bob, {
+      type: "prozen-demo-reset",
+      layout: "split",
+      sliderValue: 0.42,
+      scrollTop: 0,
+      broadcast: false,
+    });
+
+    setCli(
+      ctrl,
+      "prozen publish paper.qmd --editors alice@uni.edu --commenters bob@uni.edu --expires 7d",
+    );
+    setBeat(ctrl, "1/5 · Published Pass-1 HTML over HTTPS");
+    if (!(await sleep(ctrl, token, 1300))) return false;
+
+    setBeat(ctrl, "2/5 · Alice edits prose → Bob syncs live");
+    post(alice, { type: "prozen-demo-open-block", startLine: 3, endLine: 3, cursor: "end" });
+    if (!(await sleep(ctrl, token, 500))) return false;
+
+    post(alice, {
+      type: "prozen-demo-replace-text",
+      find: "across the two modes:",
+      insert: "across ",
+    });
+    if (!(await sleep(ctrl, token, 280))) return false;
+
+    if (!(await typeChunks(ctrl, token, alice, "both modes ($n = 36$):", 48))) return false;
+    if (!(await sleep(ctrl, token, 950))) return false;
+    post(alice, { type: "prozen-demo-close-block" });
+    if (!(await sleep(ctrl, token, 650))) return false;
+
+    setBeat(ctrl, "3/5 · Bob anchors a margin review comment");
+    post(bob, {
+      type: "prozen-demo-add-comment",
+      quote: "cross-validation selects",
+      body: "Worth mentioning Silverman's rule-of-thumb bandwidth here too?",
+    });
+    if (!(await sleep(ctrl, token, 800))) return false;
+    post(bob, { type: "prozen-demo-toggle-comments", open: true });
+    if (!(await sleep(ctrl, token, 2000))) return false;
+
+    setBeat(ctrl, "4/5 · Branch history & alt-intro fork");
+    post(bob, { type: "prozen-demo-toggle-comments", open: false });
+    post(alice, { type: "prozen-demo-toggle-history", open: true, view: "timeline" });
+    if (!(await sleep(ctrl, token, 2200))) return false;
+
+    setBeat(ctrl, "5/5 · Multi-branch Graph view & prose-only pull");
+    post(alice, { type: "prozen-demo-toggle-history", open: true, view: "graph" });
+    setCli(ctrl, "prozen pull paper.qmd --jj   # verified prose-only 3-way merge");
+    if (!(await sleep(ctrl, token, 3200))) return false;
+
+    post(alice, { type: "prozen-demo-toggle-history", open: false });
+    return true;
+  }
+
+  function isReady(ctrl: DemoController): boolean {
+    if (!ctrl.readyFrames.has(ctrl.primaryId)) return false;
+    if (ctrl.secondaryId && !ctrl.readyFrames.has(ctrl.secondaryId)) return false;
+    return true;
+  }
+
+  async function startLoop(ctrl: DemoController) {
+    if (ctrl.running || !isReady(ctrl) || !ctrl.inView || ctrl.userPaused || ctrl.userTookOver) {
+      return;
+    }
+    ctrl.running = true;
+    const token = ++ctrl.token;
+    updateToggleUI(ctrl);
+
+    while (ctrl.token === token && ctrl.inView && !ctrl.userPaused && !ctrl.userTookOver) {
+      let ok = false;
+      if (ctrl.scene === "hero") ok = await runHeroScene(ctrl, token);
+      else if (ctrl.scene === "local") ok = await runLocalScene(ctrl, token);
+      else ok = await runCollabScene(ctrl, token);
+      if (!ok) break;
+    }
+
+    if (ctrl.token === token) {
+      ctrl.running = false;
+    }
+  }
+
+  function stopLoop(ctrl: DemoController) {
+    ctrl.token++;
+    ctrl.running = false;
+  }
+
+  function ensureLoaded(ctrl: DemoController) {
+    for (const frame of [ctrl.primary, ctrl.secondary]) {
+      if (!frame) continue;
+      const dataSrc = frame.getAttribute("data-src");
+      if (dataSrc && !frame.getAttribute("src")) {
+        frame.setAttribute("src", dataSrc);
+      }
+    }
+  }
+
+  // Listen to readiness, auto-height & user-takeover events from embedded demo frames
+  window.addEventListener("message", (ev) => {
+    if (ev.origin !== window.location.origin) return;
+    const data = ev.data as { type?: string; frameId?: string; height?: number } | null;
+    if (!data || typeof data !== "object" || !data.frameId) return;
+    const ctrl = frameToController.get(data.frameId);
+    if (!ctrl) return;
+
+    if (data.type === "prozen-demo-height" && ctrl.autoHeight && typeof data.height === "number") {
+      // Reserve editor headroom on first measurement and grow monotonically so opening/closing
+      // the inline editor never shifts content below the figure. For collab, keep both panes
+      // synchronized at the same height and tall enough for the full Branch & Graph drawers.
+      const minFloor = ctrl.scene === "collab" ? 560 : 0;
+      const headroom = ctrl.scene === "collab" ? 130 : 140;
+      const candidate =
+        ctrl.maxHeight === 0
+          ? Math.max(minFloor, data.height + headroom)
+          : Math.max(ctrl.maxHeight, minFloor, data.height + 16);
+      if (candidate !== ctrl.maxHeight) {
+        ctrl.maxHeight = candidate;
+        const hPx = `${Math.ceil(candidate)}px`;
+        ctrl.primary.style.height = hPx;
+        if (ctrl.secondary) ctrl.secondary.style.height = hPx;
+      }
+      return;
+    }
+
+    if (data.type === "prozen-demo-ready") {
+      ctrl.readyFrames.add(data.frameId);
+      if (isReady(ctrl)) {
+        if (reducedMotion) {
+          ctrl.userPaused = true;
+          updateToggleUI(ctrl);
+          setBeat(ctrl, "Interactive — click Play for scripted walkthrough");
+        } else if (ctrl.inView && !ctrl.userPaused && !ctrl.userTookOver) {
+          void startLoop(ctrl);
+        } else {
+          setBeat(ctrl, "Ready · scrolls to play");
+        }
+      }
+      return;
+    }
+
+    if (data.type === "prozen-demo-user-takeover") {
+      if (!ctrl.userTookOver) {
+        ctrl.userTookOver = true;
+        stopLoop(ctrl);
+        updateToggleUI(ctrl);
+        setBeat(ctrl, "Interactive — edit freely (Replay to restart)");
+      }
+    }
+  });
+
+  const loadObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const ctrl = controllers.get(entry.target as HTMLElement);
+        if (ctrl) ensureLoaded(ctrl);
+      }
+    },
+    { rootMargin: "320px 0px" },
+  );
+
+  const playObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const ctrl = controllers.get(entry.target as HTMLElement);
+        if (!ctrl) continue;
+        ctrl.inView = entry.isIntersecting;
+        if (ctrl.inView) {
+          ensureLoaded(ctrl);
+          if (isReady(ctrl) && !ctrl.userPaused && !ctrl.userTookOver) {
+            void startLoop(ctrl);
+          }
+        } else {
+          stopLoop(ctrl);
+        }
+      }
+    },
+    { threshold: 0.15 },
+  );
+
+  document.querySelectorAll<HTMLElement>("[data-live-demo]").forEach((root) => {
+    const scene = root.getAttribute("data-live-demo") as "hero" | "local" | "collab";
+    const primary = root.querySelector<HTMLIFrameElement>('[data-demo-frame="primary"]');
+    const secondary = root.querySelector<HTMLIFrameElement>('[data-demo-frame="secondary"]');
+    const primaryId = root.getAttribute("data-primary-id") || "";
+    const secondaryId = root.getAttribute("data-secondary-id");
+    if (!primary || !primaryId) return;
+
+    const ctrl: DemoController = {
+      root,
+      scene,
+      autoHeight: root.getAttribute("data-auto-height") === "1",
+      maxHeight: 0,
+      primary,
+      secondary,
+      primaryId,
+      secondaryId,
+      beatEl: root.querySelector<HTMLElement>("[data-demo-beat]"),
+      cliTextEl: root.querySelector<HTMLElement>("[data-demo-cli-text]"),
+      toggleBtn: root.querySelector<HTMLButtonElement>("[data-demo-toggle]"),
+      replayBtn: root.querySelector<HTMLButtonElement>("[data-demo-replay]"),
+      readyFrames: new Set<string>(),
+      inView: false,
+      userPaused: reducedMotion,
+      userTookOver: false,
+      running: false,
+      token: 0,
+    };
+
+    controllers.set(root, ctrl);
+    frameToController.set(primaryId, ctrl);
+    if (secondaryId) frameToController.set(secondaryId, ctrl);
+
+    // Ping already-loaded frames to avoid any startup race with prozen-demo-ready
+    for (const frame of [primary, secondary]) {
+      if (!frame) continue;
+      const ping = () => post(frame, { type: "prozen-demo-ping" });
+      frame.addEventListener("load", ping);
+      if (frame.getAttribute("src")) ping();
+    }
+
+    ctrl.toggleBtn?.addEventListener("click", () => {
+      if (ctrl.userPaused || ctrl.userTookOver) {
+        ctrl.userPaused = false;
+        ctrl.userTookOver = false;
+        updateToggleUI(ctrl);
+        ensureLoaded(ctrl);
+        void startLoop(ctrl);
+      } else {
+        ctrl.userPaused = true;
+        stopLoop(ctrl);
+        updateToggleUI(ctrl);
+        setBeat(ctrl, "Paused — click inside to edit or Play");
+      }
+    });
+
+    ctrl.replayBtn?.addEventListener("click", () => {
+      ctrl.userPaused = false;
+      ctrl.userTookOver = false;
+      stopLoop(ctrl);
+      updateToggleUI(ctrl);
+      ensureLoaded(ctrl);
+      void startLoop(ctrl);
+    });
+
+    loadObserver.observe(root);
+    playObserver.observe(root);
+  });
+
+  // Re-measure full-height figures if viewport width changes (e.g. window resize / orientation)
+  let lastWindowWidth = window.innerWidth;
+  window.addEventListener(
+    "resize",
+    () => {
+      if (Math.abs(window.innerWidth - lastWindowWidth) < 20) return;
+      lastWindowWidth = window.innerWidth;
+      controllers.forEach((ctrl) => {
+        if (!ctrl.autoHeight) return;
+        ctrl.maxHeight = 0;
+        post(ctrl.primary, { type: "prozen-demo-measure" });
+        if (ctrl.secondary) post(ctrl.secondary, { type: "prozen-demo-measure" });
+      });
+    },
+    { passive: true },
+  );
+</script>

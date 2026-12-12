@@ -554,6 +554,22 @@ export class ProzenBlockEditor {
     });
   }
 
+  public getText(): string {
+    return this.view.state.doc.toString();
+  }
+
+  public replaceRange(from: number, to: number, insert: string): void {
+    if (this.destroyed) return;
+    const len = this.view.state.doc.length;
+    const a = Math.max(0, Math.min(len, from));
+    const b = Math.max(a, Math.min(len, to));
+    this.previewDrivenFocus = true;
+    this.view.dispatch({
+      changes: { from: a, to: b, insert },
+      selection: EditorSelection.cursor(a + insert.length),
+    });
+  }
+
   public setLayout(layout: EditLayoutMode): void {
     this.layout = layout;
     this.updateToolbarUI();

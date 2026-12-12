@@ -6,12 +6,22 @@ import {
   DEMO_MANIFEST,
   DEMO_QMD,
   DEMO_REGION_ID,
+  DEMO_SHORT_HISTORY,
+  DEMO_SHORT_MANIFEST,
+  DEMO_SHORT_QMD,
 } from "../data/demo-fixture.generated";
 
 const sandboxConfigJson = JSON.stringify({
   manifest: DEMO_MANIFEST,
   files: { [DEMO_FILE]: DEMO_QMD },
   history: DEMO_HISTORY,
+  statusLabel: "Live Sandbox",
+});
+
+const shortSandboxConfigJson = JSON.stringify({
+  manifest: DEMO_SHORT_MANIFEST,
+  files: { [DEMO_FILE]: DEMO_SHORT_QMD },
+  history: DEMO_SHORT_HISTORY,
   statusLabel: "Live Sandbox",
 });
 
@@ -307,6 +317,155 @@ const regionHtml = [
       .prozen-inline {
         border-bottom: 1px dotted rgba(39, 88, 130, 0.55);
       }
+
+      /* Compact layout when embedded in landing-page walkthrough figures */
+      body.is-compact {
+        font-size: 13.5px;
+        line-height: 1.48;
+      }
+
+      body.is-compact main.quarto-content {
+        max-width: 100%;
+        padding: 0.75rem 1.1rem 3.5rem;
+      }
+
+      body.is-compact .quarto-title-meta {
+        display: none;
+      }
+
+      body.is-compact h1 {
+        font-size: 1.24rem;
+        margin: 0 0 0.45rem;
+      }
+
+      body.is-compact h2 {
+        font-size: 1.05rem;
+        margin: 0.85rem 0 0.35rem;
+        padding-bottom: 0.2rem;
+      }
+
+      body.is-compact p {
+        margin: 0 0 0.5rem;
+      }
+
+      body.is-compact .katex-display {
+        margin: 0.35rem 0;
+        font-size: 0.94em;
+      }
+
+      body.is-compact .kde-widget {
+        margin: 0.6rem 0;
+        padding: 0.55rem 0.7rem;
+      }
+
+      body.is-compact .kde-header {
+        margin-bottom: 0.35rem;
+        font-size: 0.75rem;
+        gap: 0.4rem;
+      }
+
+      body.is-compact #kde-svg {
+        height: 136px;
+        width: 100%;
+      }
+
+      body.is-compact .kde-caption {
+        margin-top: 0.32rem;
+        font-size: 0.73rem;
+        line-height: 1.38;
+      }
+
+      body.is-compact .prozen-drawer {
+        width: min(330px, 62%);
+        font-size: 12px;
+      }
+
+      body.is-compact .prozen-history-drawer {
+        width: min(360px, 66%);
+      }
+
+      body.is-compact .prozen-drawer-header {
+        padding: 8px 10px;
+      }
+
+      body.is-compact .prozen-history-controls {
+        padding: 6px 10px;
+        gap: 5px;
+      }
+
+      body.is-compact .prozen-pill {
+        bottom: 8px;
+        right: 8px;
+        transform: scale(0.9);
+        transform-origin: bottom right;
+      }
+
+      @media (max-width: 480px) {
+        body.is-compact {
+          font-size: 12.5px;
+          line-height: 1.44;
+        }
+
+        body.is-compact main.quarto-content {
+          padding: 0.65rem 0.8rem 3.5rem;
+        }
+
+        body.is-compact h1 {
+          font-size: 1.12rem;
+        }
+
+        body.is-compact h2 {
+          font-size: 0.98rem;
+        }
+
+        body.is-compact .kde-slider-label input[type="range"] {
+          width: 82px;
+        }
+
+        body.is-compact .kde-check-label {
+          display: none;
+        }
+
+        body.is-compact #kde-svg {
+          height: 110px;
+        }
+
+        body.is-compact .kde-caption {
+          display: none;
+        }
+
+        body.is-compact .prozen-editor-toolbar {
+          padding: 4px 6px;
+          gap: 4px;
+        }
+
+        body.is-compact .prozen-editor-meta {
+          display: none;
+        }
+
+        body.is-compact .prozen-seg-btn,
+        body.is-compact .prozen-editor-done-btn {
+          font-size: 10.5px;
+          padding: 2px 5px;
+        }
+
+        body.is-compact .prozen-drawer,
+        body.is-compact .prozen-history-drawer {
+          width: min(335px, 96%);
+        }
+
+        body.is-compact .prozen-pill {
+          transform: scale(0.84);
+        }
+      }
+
+      body.is-auto-height {
+        overflow: hidden;
+      }
+
+      body.is-auto-height main.quarto-content {
+        padding-bottom: 4rem;
+      }
     </style>
   </head>
   <body>
@@ -523,28 +682,245 @@ const regionHtml = [
 
     <!-- Boot real Prozen browser client in 100% offline in-browser sandbox mode -->
     <script is:inline set:html={`(function () {
-      var base = ${sandboxConfigJson};
       var params = new URLSearchParams(window.location.search);
+      var base = params.get("fixture") === "short" ? ${shortSandboxConfigJson} : ${sandboxConfigJson};
       var user = params.get("user");
       var color = params.get("color");
       var channel = params.get("channel") || "prozen-demo-crdt-v1";
+      var layout = params.get("layout");
+      if (params.get("compact") === "1") {
+        document.body.classList.add("is-compact");
+      }
+      if (params.get("narrow") === "1") {
+        document.body.classList.add("is-narrow");
+      }
+      if (params.get("autoHeight") === "1") {
+        document.body.classList.add("is-auto-height");
+      }
       if (user) base.userName = user;
       if (color) base.userColor = color;
+      if (layout === "split" || layout === "split-vertical" || layout === "source") {
+        base.initialLayout = layout;
+      }
       if (channel !== "none") base.broadcastChannel = channel;
       window.__PROZEN_SANDBOX__ = base;
     })();`}></script>
     <script src="/__prozen/client.js" defer></script>
     <script is:inline>
-      window.addEventListener("message", function (ev) {
-        if (ev.origin !== window.location.origin) return;
-        if (ev.data && ev.data.type === "prozen-demo-reset") {
-          const client = window.__PROZEN_SANDBOX_CLIENT__;
-          const cfg = window.__PROZEN_SANDBOX__;
-          if (client && cfg && cfg.files) {
-            client.resetLocalSandbox(cfg.files);
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var frameId = params.get("frameId") || "";
+        var autoHeight = params.get("autoHeight") === "1";
+        var rootFile = "demo.qmd";
+
+        function notifyParent(payload) {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(
+              Object.assign({ frameId: frameId }, payload),
+              window.location.origin,
+            );
           }
         }
-      });
+
+        var lastReportedHeight = 0;
+        function reportHeight(force) {
+          if (!autoHeight) return;
+          var main = document.getElementById("quarto-document-content");
+          var h = main ? Math.ceil(main.getBoundingClientRect().height) : document.documentElement.scrollHeight;
+          if (h > 0 && (force || Math.abs(h - lastReportedHeight) >= 2)) {
+            lastReportedHeight = h;
+            notifyParent({ type: "prozen-demo-height", height: h });
+          }
+        }
+
+        if (autoHeight && typeof ResizeObserver !== "undefined") {
+          var mainEl = document.getElementById("quarto-document-content");
+          if (mainEl) {
+            var ro = new ResizeObserver(function () {
+              reportHeight(false);
+            });
+            ro.observe(mainEl);
+          }
+        }
+
+        // Signal when the real Prozen sandbox client is booted and hydrated
+        function waitForReady(attempts) {
+          if (window.__PROZEN_SANDBOX_CLIENT__) {
+            notifyParent({ type: "prozen-demo-ready" });
+            requestAnimationFrame(function () {
+              reportHeight(true);
+            });
+            return;
+          }
+          if (attempts < 120) {
+            setTimeout(function () {
+              waitForReady(attempts + 1);
+            }, 50);
+          }
+        }
+        waitForReady(0);
+
+        // If a visitor clicks or types inside the iframe, let the parent pause scripted playback
+        function onUserInteract(ev) {
+          if (!ev.isTrusted) return;
+          notifyParent({ type: "prozen-demo-user-takeover" });
+        }
+        window.addEventListener("pointerdown", onUserInteract, { capture: true, passive: true });
+        window.addEventListener("keydown", onUserInteract, { capture: true, passive: true });
+
+        window.addEventListener("message", function (ev) {
+          if (ev.origin !== window.location.origin) return;
+          var data = ev.data;
+          if (!data || typeof data !== "object") return;
+          var client = window.__PROZEN_SANDBOX_CLIENT__;
+          var cfg = window.__PROZEN_SANDBOX__;
+          if (!client) return;
+
+          switch (data.type) {
+            case "prozen-demo-ping": {
+              notifyParent({ type: "prozen-demo-ready" });
+              reportHeight(true);
+              break;
+            }
+            case "prozen-demo-measure": {
+              reportHeight(true);
+              break;
+            }
+            case "prozen-demo-reset": {
+              client.sandboxToggleComments(false);
+              client.sandboxToggleHistory(false);
+              client.sandboxSetLayout(data.layout || "split");
+              if (cfg && cfg.files) {
+                client.resetLocalSandbox(cfg.files, data.broadcast !== false);
+              }
+              var slider = document.getElementById("kde-bw");
+              if (slider && typeof data.sliderValue === "number") {
+                slider.value = String(data.sliderValue);
+                slider.dispatchEvent(new Event("input", { bubbles: true }));
+              } else if (slider && data.resetSlider !== false) {
+                slider.value = "0.42";
+                slider.dispatchEvent(new Event("input", { bubbles: true }));
+              }
+              if (data.scrollTop !== undefined) {
+                window.scrollTo({ top: data.scrollTop, behavior: "instant" });
+              }
+              break;
+            }
+            case "prozen-demo-scroll": {
+              window.scrollTo({
+                top: typeof data.top === "number" ? data.top : 0,
+                behavior: data.behavior || "smooth",
+              });
+              break;
+            }
+            case "prozen-demo-scroll-to": {
+              var targetEl =
+                typeof data.selector === "string" ? document.querySelector(data.selector) : null;
+              if (targetEl) {
+                var offset = typeof data.offset === "number" ? data.offset : 14;
+                var rect = targetEl.getBoundingClientRect();
+                var nextTop = Math.max(0, Math.round(rect.top + window.scrollY - offset));
+                window.scrollTo({
+                  top: nextTop,
+                  behavior: data.behavior || "smooth",
+                });
+              }
+              break;
+            }
+            case "prozen-demo-ensure-visible": {
+              var startEl =
+                typeof data.startSelector === "string"
+                  ? document.querySelector(data.startSelector)
+                  : null;
+              var endEl =
+                typeof data.endSelector === "string"
+                  ? document.querySelector(data.endSelector)
+                  : startEl;
+              if (startEl && endEl) {
+                var pad = typeof data.offset === "number" ? data.offset : 14;
+                var rStart = startEl.getBoundingClientRect();
+                var rEnd = endEl.getBoundingClientRect();
+                if (rStart.top < pad || rEnd.bottom > window.innerHeight - 12) {
+                  var idealTop = Math.max(0, Math.round(rStart.top + window.scrollY - pad));
+                  window.scrollTo({
+                    top: idealTop,
+                    behavior: data.behavior || "smooth",
+                  });
+                }
+              }
+              break;
+            }
+            case "prozen-demo-slider": {
+              var bw = document.getElementById("kde-bw");
+              if (bw && typeof data.value === "number") {
+                bw.value = data.value.toFixed(2);
+                bw.dispatchEvent(new Event("input", { bubbles: true }));
+              }
+              break;
+            }
+            case "prozen-demo-open-block": {
+              client.sandboxOpenBlock(
+                data.file || rootFile,
+                data.startLine,
+                data.endLine,
+                data.cursor,
+              );
+              break;
+            }
+            case "prozen-demo-close-block": {
+              client.sandboxCloseBlock();
+              break;
+            }
+            case "prozen-demo-set-layout": {
+              if (data.layout) client.sandboxSetLayout(data.layout);
+              break;
+            }
+            case "prozen-demo-set-cursor": {
+              var edCursor = client.sandboxGetEditor();
+              if (edCursor && typeof data.offset === "number") {
+                edCursor.setSelection(data.offset, data.offset, { fromPreview: true });
+              }
+              break;
+            }
+            case "prozen-demo-replace-text": {
+              var ed = client.sandboxGetEditor();
+              if (!ed) break;
+              if (typeof data.from === "number" && typeof data.to === "number") {
+                ed.replaceRange(data.from, data.to, String(data.insert || ""));
+              } else if (typeof data.find === "string") {
+                var txt = ed.getText();
+                var idx = txt.indexOf(data.find);
+                if (idx >= 0) {
+                  ed.replaceRange(idx, idx + data.find.length, String(data.insert || ""));
+                }
+              }
+              break;
+            }
+            case "prozen-demo-insert-at-end": {
+              var edEnd = client.sandboxGetEditor();
+              if (edEnd && typeof data.text === "string") {
+                var len = edEnd.getText().length;
+                edEnd.replaceRange(len, len, data.text);
+              }
+              break;
+            }
+            case "prozen-demo-add-comment": {
+              if (typeof data.quote === "string" && typeof data.body === "string") {
+                client.sandboxAddComment(data.quote, data.body, data.file || rootFile);
+              }
+              break;
+            }
+            case "prozen-demo-toggle-comments": {
+              client.sandboxToggleComments(Boolean(data.open));
+              break;
+            }
+            case "prozen-demo-toggle-history": {
+              client.sandboxToggleHistory(Boolean(data.open), data.view);
+              break;
+            }
+          }
+        });
+      })();
     </script>
   </body>
 </html>

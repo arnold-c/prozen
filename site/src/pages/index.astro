@@ -1,6 +1,6 @@
 ---
 import Layout, { type TocItem } from "../layouts/Layout.astro";
-import VideoShowcase from "../components/VideoShowcase.astro";
+import LiveDemoShowcase from "../components/LiveDemoShowcase.astro";
 import CopyCommand from "../components/CopyCommand.astro";
 
 const unixInstallCmd =
@@ -78,19 +78,11 @@ const toc: TocItem[] = [
       </p>
 
       <div class="figure-bleed">
-        <VideoShowcase
-          name="hero-demo"
+        <LiveDemoShowcase
+          scene="hero"
           figure="Fig. 1"
           label="prozen paper.qmd"
-          title="Keystroke prose updates beside frozen code outputs"
-          caption="Editing prose, KaTeX math, and citations in the browser while a zoomed interactive chart stays mounted without re-running."
-          duration="0:20 loop"
-          autoplayLoop={true}
-          storyboard={[
-            "Open a rendered Quarto document containing a zoomed interactive chart, KaTeX math, and BibTeX citations.",
-            "Click a paragraph in the browser (or type in Neovim / Positron) to edit prose and equations.",
-            "Show the synced preview caret and ~10–30 ms DOM morph while the chart keeps its zoom state.",
-          ]}
+          caption="Adjusting the interactive KDE widget to h = 0.16 (5 modes), then editing prose, KaTeX math, and @fig-kde live while the plot stays mounted without re-running."
         />
       </div>
     </header>
@@ -201,19 +193,11 @@ const toc: TocItem[] = [
       />
 
       <div class="figure-bleed">
-        <VideoShowcase
-          name="local-editing"
+        <LiveDemoShowcase
+          scene="local"
           figure="Fig. 2"
-          label="Local editing & editor sync"
-          title="Inline split modes, synced preview cursor, and external editor bridge"
-          caption="Opening from the Pass-1 cache, switching between horizontal and vertical splits, syncing edits with Neovim or Positron, and running Full Render after editing code."
-          duration="~1:00"
-          storyboard={[
-            "Run `prozen paper.qmd --open` to launch from the persistent Pass-1 cache.",
-            "Click a paragraph in the browser, toggle Horizontal ↔ Vertical split, and show the synced preview caret.",
-            "Edit the same .qmd in Neovim or Positron to show bidirectional CRDT and scroll sync.",
-            "Modify a code chunk and run Full Render to refresh computed figures on demand.",
-          ]}
+          label="Inline split modes & synced caret"
+          caption="Opening H-Split with a synced preview caret, switching to side-by-side V-Split and MD-only while morphing live math and Markdown beside the frozen KDE plot."
         />
       </div>
     </section>
@@ -270,19 +254,11 @@ const toc: TocItem[] = [
       </p>
 
       <div class="figure-bleed">
-        <VideoShowcase
-          name="remote-collab"
+        <LiveDemoShowcase
+          scene="collab"
           figure="Fig. 3"
           label="Remote collaboration"
-          title="Publishing a manuscript, browser review, and pulling prose diffs locally"
-          caption="Sharing a Pass-1 render over HTTPS with role-scoped access, editing and commenting in the browser, refreshing figures locally, and pulling prose-only diffs into git/jj."
-          duration="~1:15"
-          storyboard={[
-            "Run `prozen publish paper.qmd --editors ... --commenters ...` from the manuscript directory.",
-            "Open the published URL as a collaborator: edit prose, add an anchored comment, and view revision history.",
-            "Run `prozen update paper.qmd --render` locally to update plots without overwriting collaborator text.",
-            "Run `prozen pull paper.qmd --dry-run` and merge prose edits cleanly back into the local repository.",
-          ]}
+          caption="Two live browser clients synced via Yjs CRDT: Alice edits prose in real time, Bob anchors a margin review comment, and Alice inspects the multi-branch revision graph."
         />
       </div>
     </section>

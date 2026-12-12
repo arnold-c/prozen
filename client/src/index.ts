@@ -13,6 +13,7 @@ import {
   CRDT_MSG_SYNC,
   MARKERS,
   Y,
+  addAnchoredComment,
   awarenessProtocol,
   decoding,
   encodeAwarenessUpdateFrame,
@@ -241,6 +242,8 @@ export interface LocalSandboxConfig {
   broadcastChannel?: string;
   /** Optional in-browser History / Branching seed so the History drawer & Git graph work offline */
   history?: SandboxHistorySeed;
+  /** Optional starting editor layout without modifying localStorage */
+  initialLayout?: EditLayoutMode;
 }
 
 export class ProzenClient {
@@ -1362,7 +1365,7 @@ export class ProzenClient {
     startLine: number,
     endLine: number,
     initialCursor?: "start" | "end" | number,
-    focusOptions?: { preventScroll?: boolean },
+    focusOptions?: { preventScroll?: boolean; skipFocus?: boolean },
   ): void {
     const yText = getFilesMap(this.ydoc).get(file);
     if (!yText) return;
@@ -1413,7 +1416,11 @@ export class ProzenClient {
     // Morph the target file immediately with activeEdit set so the editor mounts into
     // its permanent `#prozen-active-editor-slot` parent before focusing (zero focus loss!).
     this.patchFile(file, yText.toString());
-    editor.focus({ preventScroll: focusOptions?.preventScroll });
+    if (focusOptions?.skipFocus) {
+      this.syncPreviewCursor();
+    } else {
+      editor.focus({ preventScroll: focusOptions?.preventScroll });
+    }
   }
 
   private closeBlockEditor(): void {
@@ -2367,6 +2374,10 @@ export class ProzenClient {
     if (config.userColor) {
       this.prefs = { ...this.prefs, userColor: config.userColor };
     }
+    if (config.initialLayout) {
+      this.prefs = { ...this.prefs, editLayout: config.initialLayout };
+      this.applyDomPrefs();
+    }
 
     const hasHistory = Boolean(config.history && config.history.revisions.length > 0);
     if (hasHistory && config.history) {
@@ -2512,6 +2523,88 @@ export class ProzenClient {
     }
     this.commentsPanel.refreshMarkers();
     this.updateCommentsBadge();
+  }
+
+  public sandboxOpenBlock(
+    file: string,
+    startLine: number,
+    endLine: number,
+    initialCursor?: "start" | "end" | number,
+  ): boolean {
+    const yText = getFilesMap(this.ydoc).get(file);
+    if (!yText) return false;
+    this.openBlockEditor(file, startLine, endLine, initialCursor, {
+      preventScroll: true,
+      skipFocus: true,
+    });
+    return Boolean(this.activeEditor);
+  }
+
+  public sandboxCloseBlock(): void {
+    this.closeBlockEditor();
+  }
+
+  public sandboxGetEditor(): ProzenBlockEditor | null {
+    return this.activeEditor;
+  }
+
+  public sandboxSetLayout(layout: EditLayoutMode): void {
+    this.prefs.editLayout = layout;
+    this.applyDomPrefs();
+    this.activeEditor?.setLayout(layout);
+    this.syncPreviewCursor();
+    this.syncConfigPopoverUI();
+    this.updatePillUI();
+  }
+
+  public sandboxAddComment(quote: string, body: string, file?: string): string | null {
+    const targetFile = file || this.manifest?.rootFile;
+    if (!targetFile) return null;
+    const yText = getFilesMap(this.ydoc).get(targetFile);
+    if (!yText) return null;
+    const text = yText.toString();
+    const startOffset = text.indexOf(quote);
+    if (startOffset < 0) return null;
+    const created = addAnchoredComment(this.ydoc, {
+      file: targetFile,
+      startOffset,
+      endOffset: startOffset + quote.length,
+      exactQuote: quote,
+      body,
+      author: this.userIdentity,
+    });
+    if (!created) return null;
+    this.commentsPanel.refreshMarkers();
+    this.updateCommentsBadge();
+    return created.id;
+  }
+
+  public sandboxToggleComments(open: boolean): void {
+    if (open) {
+      this.historyPanel?.close();
+      this.historyBtn.classList.remove("active");
+      this.commentsPanel.open();
+      this.commentsBtn.classList.add("active");
+    } else {
+      this.commentsPanel.close();
+      this.commentsBtn.classList.remove("active");
+    }
+  }
+
+  public sandboxToggleHistory(open: boolean, view?: "timeline" | "graph"): void {
+    if (!this.historyPanel) return;
+    if (open) {
+      this.commentsPanel.close();
+      this.commentsBtn.classList.remove("active");
+      if (view) {
+        this.historyPanel.setViewMode(view);
+      }
+      this.historyPanel.open();
+      this.historyBtn.classList.add("active");
+    } else {
+      this.historyPanel.close();
+      this.historyBtn.classList.remove("active");
+    }
   }
 
   private reloadStylesheets(): void {

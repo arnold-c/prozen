@@ -155,6 +155,8 @@ pre code {
 
 .doc-main {
   grid-column: 2;
+  position: relative;
+  z-index: 2;
   width: 100%;
   min-width: 0;
   padding: 0 var(--gutter);
@@ -164,6 +166,7 @@ pre code {
   grid-column: 3;
   position: sticky;
   top: 88px;
+  z-index: 1;
   max-height: calc(100vh - 96px);
   overflow-y: auto;
   padding: clamp(3rem, 6vw, 4.75rem) 1.5rem 2rem 1.75rem;
@@ -296,6 +299,7 @@ h3[id] {
 
 main {
   flex: 1;
+  overflow-x: clip;
 }
 
 /* ==========================================================================
@@ -685,6 +689,145 @@ p {
   color: var(--text);
   font-weight: 600;
   margin-right: 0.35rem;
+}
+
+/* ==========================================================================
+   LIVE SCRIPTED DEMO FIGURES (REAL IN-BROWSER PROZEN SANDBOX)
+   ========================================================================== */
+.live-demo-figure.is-wide {
+  position: relative;
+  z-index: 10;
+  width: min(1260px, calc(100vw - 2 * var(--gutter) - 12px));
+  max-width: none;
+  margin-left: 50%;
+  transform: translateX(-50%);
+  padding: 0.5rem 0;
+  background: var(--bg);
+}
+
+.live-demo-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem 0.9rem;
+  padding: 0.5rem 0.85rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  color: var(--text-muted);
+}
+
+.live-demo-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.live-demo-title strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.live-demo-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.live-demo-beat {
+  color: var(--accent);
+  font-weight: 500;
+  margin-right: 0.25rem;
+}
+
+.live-demo-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.18rem 0.52rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--surface-raised);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.live-demo-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.live-demo-btn.is-paused {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.live-demo-cli {
+  display: flex;
+  align-items: center;
+  padding: 0.48rem 0.85rem;
+  background: var(--code-bg);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--code-text);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.live-demo-cli code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+  color: inherit;
+}
+
+.live-demo-viewport {
+  background: #ffffff;
+}
+
+.live-demo-iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: #ffffff;
+}
+
+.live-demo-collab-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: var(--border-strong);
+  gap: 1px;
+}
+
+.live-demo-pane {
+  min-width: 0;
+  background: #ffffff;
+}
+
+.live-demo-pane-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.36rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.76rem;
+  color: var(--text);
+}
+
+.live-demo-hint {
+  color: var(--text-muted);
 }
 
 /* ==========================================================================
@@ -1566,6 +1709,10 @@ tr:last-child td {
     flex-direction: column;
     align-items: flex-start;
     gap: 0.85rem;
+  }
+
+  .live-demo-collab-grid {
+    grid-template-columns: 1fr;
   }
 
   .header-nav {

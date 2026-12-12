@@ -300,6 +300,88 @@ const hasToc = toc.length > 0;
           updateOnScroll();
         }
       }
+
+      // Keep sticky side TOC cleanly above wide breakout figures, then jump it below
+      // once the TOC above the figure scrolls out of view behind the site header.
+      const tocAside = document.querySelector<HTMLElement>(".doc-toc");
+      const docShell = document.querySelector<HTMLElement>(".doc-shell");
+      const wideFigures = Array.from(
+        document.querySelectorAll<HTMLElement>(".live-demo-figure.is-wide"),
+      );
+      if (tocAside && docShell && wideFigures.length > 0) {
+        let appliedShift = 0;
+        let rafPending = false;
+
+        const updateTocAvoidance = () => {
+          rafPending = false;
+          const asideStyle = getComputedStyle(tocAside);
+          if (asideStyle.display === "none") {
+            if (appliedShift !== 0) {
+              appliedShift = 0;
+              tocAside.style.transform = "";
+            }
+            return;
+          }
+
+          const firstChild = tocAside.firstElementChild as HTMLElement | null;
+          const lastChild = tocAside.lastElementChild as HTMLElement | null;
+          if (!firstChild || !lastChild) return;
+
+          const asideRect = tocAside.getBoundingClientRect();
+          const natTop = firstChild.getBoundingClientRect().top - appliedShift;
+          const natBottom = lastChild.getBoundingClientRect().bottom - appliedShift;
+          const tocVisH = Math.max(0, natBottom - natTop);
+          const headerH = 60;
+          const gap = 20;
+
+          let nextShift = 0;
+          for (const fig of wideFigures) {
+            const figRect = fig.getBoundingClientRect();
+            if (figRect.right <= asideRect.left - 8) continue;
+
+            const zoneTop = figRect.top - gap;
+            const zoneBottom = figRect.bottom + gap;
+            if (zoneTop < natBottom && zoneBottom > natTop) {
+              if (zoneTop > headerH) {
+                // Stay pinned cleanly above the wide figure as it approaches
+                nextShift = zoneTop - tocVisH - natTop;
+              } else {
+                // Once the TOC above has scrolled out of view behind the header,
+                // jump it below the wide figure so it glides back in underneath
+                nextShift = zoneBottom - natTop;
+              }
+              break;
+            }
+          }
+
+          // Never push the TOC past the bottom of the article shell into the footer
+          if (nextShift > 0) {
+            const shellBottom = docShell.getBoundingClientRect().bottom;
+            const maxShift = Math.max(0, shellBottom - 16 - natBottom);
+            nextShift = Math.min(nextShift, maxShift);
+          }
+
+          const rounded = Math.round(nextShift);
+          if (rounded !== appliedShift) {
+            appliedShift = rounded;
+            tocAside.style.transform = rounded === 0 ? "" : `translateY(${rounded}px)`;
+          }
+        };
+
+        const scheduleTocAvoidance = () => {
+          if (rafPending) return;
+          rafPending = true;
+          requestAnimationFrame(updateTocAvoidance);
+        };
+
+        window.addEventListener("scroll", scheduleTocAvoidance, { passive: true });
+        window.addEventListener("resize", scheduleTocAvoidance, { passive: true });
+        if (typeof ResizeObserver !== "undefined") {
+          const ro = new ResizeObserver(scheduleTocAvoidance);
+          for (const fig of wideFigures) ro.observe(fig);
+        }
+        updateTocAvoidance();
+      }
     </script>
   </body>
 </html>
