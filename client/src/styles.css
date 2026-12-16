@@ -1714,6 +1714,34 @@
   border-bottom: 1px solid rgba(0, 0, 0, 0.08);
 }
 
+.prozen-comments-scope-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  background: rgba(0, 0, 0, 0.02);
+}
+
+.prozen-scope-btn {
+  appearance: none;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+}
+
+.prozen-scope-btn.active {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+  opacity: 1;
+}
+
 .prozen-tab-btn {
   appearance: none;
   border: none;

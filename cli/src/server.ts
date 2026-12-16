@@ -464,6 +464,68 @@ export class ProzenServer {
     return page ? page.manifest : this.manifest;
   }
 
+  private findRouteForFile(relFile: string): string | null {
+    if (!this.pages) return null;
+    for (const page of this.pages.values()) {
+      if (page.sourceFile === relFile) return page.route;
+    }
+    for (const page of this.pages.values()) {
+      if (relFile in page.manifest.regions) return page.route;
+    }
+    return null;
+  }
+
+  private pageContainsFile(pageRoute: string | undefined, relFile: string): boolean {
+    if (!this.isMultiPageProject) return true;
+    const page = this.resolvePageEntry(pageRoute);
+    if (!page) return false;
+    return relFile in page.manifest.regions || page.sourceFile === relFile;
+  }
+
+  /**
+   * Send `scroll_to` to browsers already viewing a page containing `relFile`, and
+   * `navigate` to browsers currently viewing a different page in a multi-page project.
+   */
+  private syncEditorFocusToBrowsers(
+    relFile: string,
+    line: number,
+    wsFilter?: (ws: ServerWebSocket<WsData>) => boolean,
+  ): void {
+    if (!this.isMultiPageProject) {
+      this.broadcastToBrowsers({ type: "scroll_to", file: relFile, line }, wsFilter, true);
+      return;
+    }
+
+    const targetRoute = this.findRouteForFile(relFile);
+    for (const ws of this.clients) {
+      if (ws.data.role !== "browser") continue;
+      if (wsFilter && !wsFilter(ws)) continue;
+      if (this.pageContainsFile(ws.data.pageRoute, relFile)) {
+        this.sendJson(ws, { type: "scroll_to", file: relFile, line });
+      } else if (targetRoute) {
+        this.sendJson(ws, { type: "navigate", route: targetRoute, file: relFile, line });
+      }
+    }
+    for (const peer of this.ssePeers.values()) {
+      if (this.pageContainsFile(peer.pageRoute, relFile)) {
+        peer.sendEvent(
+          "json",
+          JSON.stringify({ type: "scroll_to", file: relFile, line } satisfies ServerToClientMessage),
+        );
+      } else if (targetRoute) {
+        peer.sendEvent(
+          "json",
+          JSON.stringify({
+            type: "navigate",
+            route: targetRoute,
+            file: relFile,
+            line,
+          } satisfies ServerToClientMessage),
+        );
+      }
+    }
+  }
+
   private rebuildWatchedQmdMap(watchedQmdFiles: string[]): void {
     this.watchedQmdCanonical.clear();
     const baseDir = this.keyBaseDir;
@@ -647,7 +709,7 @@ export class ProzenServer {
       case "cursor_move": {
         const rel = this.resolveToRelFile(msg.file);
         if (rel) {
-          this.broadcastToBrowsers({ type: "scroll_to", file: rel, line: msg.line });
+          this.syncEditorFocusToBrowsers(rel, msg.line);
         }
         break;
       }
@@ -687,13 +749,9 @@ export class ProzenServer {
       false,
     );
 
-    // CRDT browsers already received the minimal Yjs diff; still forward cursor scroll sync
+    // CRDT browsers already received the minimal Yjs diff; still forward cursor scroll / cross-page navigation
     if (typeof cursorLine === "number") {
-      this.broadcastToBrowsers(
-        { type: "scroll_to", file: rel, line: cursorLine },
-        (ws) => ws.data.crdt,
-        true,
-      );
+      this.syncEditorFocusToBrowsers(rel, cursorLine, (ws) => ws.data.crdt);
     }
     return true;
   }
@@ -1063,7 +1121,7 @@ export class ProzenServer {
         }
         const rel = this.resolveToRelFile(body.file);
         if (!rel) return Response.json({ ok: false }, { status: 404 });
-        this.broadcastToBrowsers({ type: "scroll_to", file: rel, line: body.line });
+        this.syncEditorFocusToBrowsers(rel, body.line);
         return Response.json({ ok: true });
       } catch {
         return Response.json({ error: "Invalid JSON body" }, { status: 400 });

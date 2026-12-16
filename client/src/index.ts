@@ -803,6 +803,11 @@ export class ProzenClient {
       onJumpToFileLine: (file, line) => {
         this.jumpToFileLine(file, line);
       },
+      getActivePageFiles: () => {
+        if (!this.manifest) return null;
+        const keys = Object.keys(this.manifest.regions);
+        return keys.length > 0 ? new Set(keys) : null;
+      },
       onCountChange: (openCount, totalCount) => {
         this.openCommentCount = openCount;
         this.totalCommentCount = totalCount;
@@ -1024,7 +1029,23 @@ export class ProzenClient {
       this.openCommentCount > 0 ? `Comments (${this.openCommentCount})` : "Comments";
   }
 
+  private findRouteForFile(file: string): string | null {
+    const pages = this.manifest?.pages;
+    if (!pages || pages.length === 0) return null;
+    const direct = pages.find((p) => p.sourceFile === file);
+    if (direct) return direct.route;
+    const viaInclude = pages.find((p) => p.files.includes(file));
+    return viaInclude ? viaInclude.route : null;
+  }
+
   private jumpToFileLine(file: string, line: number): void {
+    if (!this.isFileOnActivePage(file)) {
+      const route = this.findRouteForFile(file);
+      if (route) {
+        this.navigateToRoute(route, { file, line });
+        return;
+      }
+    }
     const hosts = Array.from(this.hydrated.regionHosts.values()).filter(
       (h) => h.getAttribute(MARKERS.fileAttr) === file,
     );
@@ -1588,6 +1609,7 @@ export class ProzenClient {
     this.awareness.setLocalState({
       ...prev,
       user: this.userIdentity,
+      page: this.pageRoute ?? prev.page,
     });
   }
 
@@ -1604,7 +1626,8 @@ export class ProzenClient {
       name: string;
       email?: string;
       color: string;
-      editing?: { file: string; startLine: number };
+      page?: string;
+      editing?: { file: string; startLine: number; page?: string };
     }> = [];
 
     for (const [clientId, rawState] of this.awareness.getStates().entries()) {
@@ -1614,13 +1637,17 @@ export class ProzenClient {
       const name = st?.user?.name || "Collaborator";
       const email = st?.user?.email;
       const editing = st?.editing;
+      const peerPage = editing?.page ?? st?.page;
       remotePeers.push({
         name,
         email,
         color,
-        editing: editing ? { file: editing.file, startLine: editing.startLine } : undefined,
+        page: peerPage,
+        editing: editing
+          ? { file: editing.file, startLine: editing.startLine, page: editing.page ?? peerPage }
+          : undefined,
       });
-      if (!editing) continue;
+      if (!editing || !this.isFileOnActivePage(editing.file)) continue;
 
       // Find matching prose block element for that peer
       const candidates = Array.from(
@@ -1662,13 +1689,28 @@ export class ProzenClient {
         chip.className = "prozen-peer-avatar";
         chip.style.backgroundColor = p.color;
         chip.textContent = (p.name.trim()[0] || "?").toUpperCase();
+        const onOtherPage = Boolean(p.page && this.pageRoute && p.page !== this.pageRoute);
         chip.title = p.editing
-          ? `${p.name}${p.email ? ` (${p.email})` : ""} — editing ${p.editing.file}:${p.editing.startLine} (click to jump)`
-          : `${p.name}${p.email ? ` (${p.email})` : ""} — viewing`;
+          ? `${p.name}${p.email ? ` (${p.email})` : ""} — editing ${p.editing.file}:${p.editing.startLine}${onOtherPage ? ` on ${p.page}` : ""} (click to jump)`
+          : onOtherPage
+            ? `${p.name}${p.email ? ` (${p.email})` : ""} — viewing ${p.page} (click to jump)`
+            : `${p.name}${p.email ? ` (${p.email})` : ""} — viewing`;
         if (p.editing) {
           const targetEdit = p.editing;
           chip.addEventListener("click", () => {
-            this.jumpToFileLine(targetEdit.file, targetEdit.startLine);
+            if (targetEdit.page && this.pageRoute && targetEdit.page !== this.pageRoute) {
+              this.navigateToRoute(targetEdit.page, {
+                file: targetEdit.file,
+                line: targetEdit.startLine,
+              });
+            } else {
+              this.jumpToFileLine(targetEdit.file, targetEdit.startLine);
+            }
+          });
+        } else if (onOtherPage && p.page) {
+          const targetPage = p.page;
+          chip.addEventListener("click", () => {
+            this.navigateToRoute(targetPage);
           });
         }
         this.peersEl.appendChild(chip);
@@ -2098,6 +2140,9 @@ export class ProzenClient {
         this.syncConfigPopoverUI();
         this.historyPanel?.syncIdentityUI();
         this.commentsPanel?.syncIdentityUI();
+        this.commentsPanel?.setMultiPage(
+          Boolean(msg.manifest.pages && msg.manifest.pages.length > 1),
+        );
         this.publishBaseAwareness();
         if (this.branches.length > 0) {
           this.historyPanel?.updateBranches(this.branches, this.branchId);

@@ -35,6 +35,8 @@ export interface CommentsPanelOptions {
   onOpen?: () => void;
   onJumpToFileLine: (file: string, line: number) => void;
   onCountChange?: (openCount: number, totalCount: number) => void;
+  /** Optional provider returning the set of `.qmd` files rendered on the currently viewed page (for multi-page books/websites). */
+  getActivePageFiles?: () => Set<string> | null;
 }
 
 function escapeHtml(text: string): string {
@@ -197,6 +199,10 @@ export class ProzenCommentsPanel {
   private readonly onOpen?: () => void;
   private readonly onJumpToFileLine: (file: string, line: number) => void;
   private readonly onCountChange?: (openCount: number, totalCount: number) => void;
+  private readonly getActivePageFiles?: () => Set<string> | null;
+  private multiPage = false;
+  private pageScope: "page" | "all" = "page";
+  private pageScopeRowEl!: HTMLDivElement;
 
   public readonly drawerEl: HTMLDivElement;
   public readonly selectionBtnEl: HTMLButtonElement;
@@ -242,6 +248,7 @@ export class ProzenCommentsPanel {
     this.onOpen = options.onOpen;
     this.onJumpToFileLine = options.onJumpToFileLine;
     this.onCountChange = options.onCountChange;
+    this.getActivePageFiles = options.getActivePageFiles;
 
     this.drawerEl = this.createDrawer();
     this.selectionBtnEl = this.createSelectionButton();
@@ -334,6 +341,10 @@ export class ProzenCommentsPanel {
         <button type="button" class="prozen-tab-btn" data-filter="resolved">Resolved</button>
         <button type="button" class="prozen-tab-btn" data-filter="all">All</button>
       </div>
+      <div class="prozen-comments-scope-tabs" style="display:none">
+        <button type="button" class="prozen-scope-btn active" data-scope="page">This page</button>
+        <button type="button" class="prozen-scope-btn" data-scope="all">All pages</button>
+      </div>
       <form class="prozen-comment-composer" style="display:none">
         <div class="prozen-composer-quote"></div>
         <textarea class="prozen-composer-input" rows="3" placeholder="Add a comment on this passage…"></textarea>
@@ -349,6 +360,7 @@ export class ProzenCommentsPanel {
     `;
 
     this.identityRowEl = el.querySelector<HTMLDivElement>(".prozen-comments-identity-row")!;
+    this.pageScopeRowEl = el.querySelector<HTMLDivElement>(".prozen-comments-scope-tabs")!;
     this.composerEl = el.querySelector<HTMLFormElement>(".prozen-comment-composer")!;
     this.composerQuoteEl = el.querySelector<HTMLDivElement>(".prozen-composer-quote")!;
     this.composerTextareaEl = el.querySelector<HTMLTextAreaElement>(".prozen-composer-input")!;
@@ -363,6 +375,17 @@ export class ProzenCommentsPanel {
         const next = btn.dataset.filter as "open" | "resolved" | "all";
         this.filter = next;
         el.querySelectorAll(".prozen-tab-btn").forEach((b) =>
+          b.classList.toggle("active", b === btn),
+        );
+        this.renderComments();
+      });
+    });
+
+    el.querySelectorAll<HTMLButtonElement>(".prozen-scope-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.scope as "page" | "all";
+        this.pageScope = next;
+        el.querySelectorAll(".prozen-scope-btn").forEach((b) =>
           b.classList.toggle("active", b === btn),
         );
         this.renderComments();
@@ -836,12 +859,26 @@ export class ProzenCommentsPanel {
     this.selectionBtnEl.style.left = `${Math.max(8, Math.min(window.innerWidth - 110, rect.left))}px`;
   }
 
+  public setMultiPage(enabled: boolean): void {
+    this.multiPage = enabled;
+    if (this.pageScopeRowEl) {
+      this.pageScopeRowEl.style.display = enabled ? "" : "none";
+    }
+    this.renderComments();
+  }
+
   public renderComments(): void {
     const all = listAnchoredComments(this.doc);
+    const activeFiles = this.multiPage ? (this.getActivePageFiles?.() ?? null) : null;
+    const scoped =
+      this.multiPage && this.pageScope === "page" && activeFiles
+        ? all.filter((c) => activeFiles.has(c.file))
+        : all;
+
     const openCount = all.filter((c) => !c.resolved).length;
     this.onCountChange?.(openCount, all.length);
 
-    const visible = all.filter((c) => {
+    const visible = scoped.filter((c) => {
       if (this.filter === "open") return !c.resolved;
       if (this.filter === "resolved") return c.resolved;
       return true;
