@@ -9,7 +9,7 @@ import type {
 import { getBundledAssets, LUA_FILTER_SOURCE } from "./assets.ts";
 import { findModifiedQmdFilesSince } from "./cache.ts";
 import { canonicalPath, registerSession, unregisterSession } from "./lockfile.ts";
-import { extractManifest } from "./manifest.ts";
+import { extractManifest, extractProjectManifests } from "./manifest.ts";
 import {
   type CacheLocation,
   type QuartoProjectInfo,
@@ -2310,16 +2310,16 @@ async function runProjectPreview(
   const buildPagesRuntime = (
     pass1: Awaited<ReturnType<typeof runQuartoProjectPass1>>,
   ): Record<string, ProjectPageRuntime> => {
+    const manifests = extractProjectManifests(
+      pass1.projectShadow,
+      pass1.pagesHtml,
+      pass1.sidecars,
+    );
     const pages: Record<string, ProjectPageRuntime> = {};
     for (const route of pass1.projectShadow.pageOrder) {
       const entry = pass1.projectShadow.pages[route]!;
       const htmlContent = pass1.pagesHtml[route]!;
-      const sidecar = pass1.sidecars[route] ?? null;
-      const manifest = extractManifest(entry.shadow, htmlContent, sidecar);
-      manifest.docDir = pass1.projectShadow.project.projectDir;
-      manifest.projectType = pass1.projectShadow.project.projectType;
-      manifest.pageRoute = route;
-      manifest.pages = pass1.projectShadow.pageRoutes;
+      const manifest = manifests[route]!;
       pages[route] = {
         route,
         sourceFile: entry.sourceFile,

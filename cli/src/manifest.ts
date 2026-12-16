@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { posix } from "node:path";
 import * as cheerio from "cheerio";
 import {
   type AnchorInfo,
@@ -11,9 +12,14 @@ import {
   MANIFEST_VERSION,
   MARKERS,
   bibEntriesToCitations,
+  normalizePageRoute,
   parseBibtex,
 } from "@prozen/shared";
-import { type ShadowBuildResult, toPosixRel } from "./quarto.ts";
+import {
+  type ProjectShadowBuildResult,
+  type ShadowBuildResult,
+  toPosixRel,
+} from "./quarto.ts";
 
 const XREF_PREFIXES: Array<[string, XrefInfo["type"], string]> = [
   ["fig-", "fig", "Figure"],
@@ -376,4 +382,188 @@ export function extractManifest(
     anchors,
     citations,
   };
+}
+
+/**
+ * Compute a clean relative href from `fromRoute` to `targetRoute#anchorId`.
+ * Returns `#anchorId` when both routes are the same page.
+ */
+export function computeRelativeRouteHref(
+  fromRoute: string,
+  targetRoute: string,
+  anchorId: string,
+): string {
+  const fromNorm = normalizePageRoute(fromRoute);
+  const targetNorm = normalizePageRoute(targetRoute);
+  const cleanAnchor = anchorId.replace(/^#/, "");
+  if (fromNorm === targetNorm) {
+    return `#${cleanAnchor}`;
+  }
+  const fromDir = posix.dirname(fromNorm);
+  const relPath = posix.relative(fromDir === "." ? "" : fromDir, targetNorm);
+  return `${relPath}#${cleanAnchor}`;
+}
+
+/**
+ * Extract page manifests for an entire Quarto website/book project and merge
+ * cross-page `xrefs`, `anchors`, and `citations` so every page can autocomplete
+ * and link directly to figures, tables, sections, equations, and bibliography
+ * entries defined on any other page/chapter.
+ */
+export function extractProjectManifests(
+  projectShadow: ProjectShadowBuildResult,
+  pagesHtml: Record<string, string>,
+  sidecars: Record<string, LuaFilterSidecar | null> = {},
+): Record<string, PreviewManifest> {
+  const projectDir = projectShadow.project.projectDir;
+  const perPageRaw: Record<string, PreviewManifest> = {};
+  const pageDefinedIds = new Map<string, Set<string>>();
+  const pageDefinedRefs = new Map<string, Set<string>>();
+
+  // 1. Extract individual page manifests and detect which page actually defines each DOM id / #ref-*
+  for (const route of projectShadow.pageOrder) {
+    const entry = projectShadow.pages[route];
+    const html = pagesHtml[route];
+    if (!entry || html === undefined) continue;
+    perPageRaw[route] = extractManifest(entry.shadow, html, sidecars[route] ?? null);
+
+    const $ = cheerio.load(html);
+    const idSet = new Set<string>();
+    $("[id]").each((_, el) => {
+      const id = $(el).attr("id");
+      if (id) idSet.add(id);
+    });
+    pageDefinedIds.set(route, idSet);
+
+    const refSet = new Set<string>();
+    $("#refs .csl-entry[id^='ref-'], .references .csl-entry[id^='ref-']").each((_, el) => {
+      const id = $(el).attr("id");
+      if (id) refSet.add(id.replace(/^ref-/, ""));
+    });
+    pageDefinedRefs.set(route, refSet);
+  }
+
+  // 2. Merge project-wide xrefs, anchors, and citations along with their owning route
+  const mergedXrefs: Record<string, { info: XrefInfo; ownerRoute: string; definedOnOwner: boolean }> = {};
+  const mergedAnchors: Record<string, { info: AnchorInfo; ownerRoute: string }> = {};
+  const mergedCitations: Record<string, { info: CitationInfo; ownerRoute?: string }> = {};
+
+  // Start with project-level .bib files
+  for (const [key, cite] of Object.entries(loadBibCitations(projectShadow.watchedBibFiles))) {
+    mergedCitations[key] = { info: cite };
+  }
+
+  for (const route of projectShadow.pageOrder) {
+    const raw = perPageRaw[route];
+    if (!raw) continue;
+    const definedIds = pageDefinedIds.get(route) ?? new Set<string>();
+    const definedRefs = pageDefinedRefs.get(route) ?? new Set<string>();
+
+    for (const [id, xref] of Object.entries(raw.xrefs)) {
+      const isDefinedHere = definedIds.has(id);
+      const existing = mergedXrefs[id];
+      if (!existing) {
+        mergedXrefs[id] = { info: { ...xref }, ownerRoute: route, definedOnOwner: isDefinedHere };
+      } else {
+        // Prefer the page that actually defines the target element as ownerRoute
+        const ownerRoute = !existing.definedOnOwner && isDefinedHere ? route : existing.ownerRoute;
+        const definedOnOwner = existing.definedOnOwner || isDefinedHere;
+        mergedXrefs[id] = {
+          ownerRoute,
+          definedOnOwner,
+          info: {
+            ...existing.info,
+            ...xref,
+            number: existing.info.number ?? xref.number,
+            title: existing.info.title ?? xref.title,
+            file: isDefinedHere ? (xref.file ?? existing.info.file) : (existing.info.file ?? xref.file),
+            // Keep authoritative numbered label if either side has one
+            label:
+              /\d/.test(existing.info.label) && !/\d/.test(xref.label)
+                ? existing.info.label
+                : xref.label || existing.info.label,
+          },
+        };
+      }
+    }
+
+    for (const [id, anchor] of Object.entries(raw.anchors ?? {})) {
+      if (!mergedAnchors[id] || definedIds.has(id)) {
+        mergedAnchors[id] = { info: { ...anchor }, ownerRoute: route };
+      }
+    }
+
+    for (const [key, cite] of Object.entries(raw.citations)) {
+      const isRefDefinedHere = definedRefs.has(key);
+      const existing = mergedCitations[key];
+      if (!existing) {
+        mergedCitations[key] = {
+          info: { ...cite },
+          ownerRoute: isRefDefinedHere ? route : undefined,
+        };
+      } else {
+        const upgradeRich = existing.info.fromBibOnly && !cite.fromBibOnly;
+        mergedCitations[key] = {
+          ownerRoute: isRefDefinedHere ? route : existing.ownerRoute,
+          info: upgradeRich
+            ? { ...existing.info, ...cite }
+            : {
+                ...cite,
+                ...existing.info,
+                hoverHtml:
+                  !cite.fromBibOnly && existing.info.fromBibOnly
+                    ? cite.hoverHtml
+                    : existing.info.hoverHtml,
+              },
+        };
+      }
+    }
+  }
+
+  // 3. Emit page-specific manifests with page-relative cross-page hrefs
+  const allWatchedRel = projectShadow.watchedFiles.map((abs) => toPosixRel(projectDir, abs));
+  const result: Record<string, PreviewManifest> = {};
+
+  for (const route of projectShadow.pageOrder) {
+    const raw = perPageRaw[route];
+    if (!raw) continue;
+
+    const pageXrefs: Record<string, XrefInfo> = {};
+    for (const [id, { info, ownerRoute }] of Object.entries(mergedXrefs)) {
+      pageXrefs[id] = {
+        ...info,
+        href: computeRelativeRouteHref(route, ownerRoute, id),
+      };
+    }
+
+    const pageAnchors: Record<string, AnchorInfo> = {};
+    for (const [id, { info }] of Object.entries(mergedAnchors)) {
+      pageAnchors[id] = { ...info };
+    }
+
+    const pageCitations: Record<string, CitationInfo> = {};
+    for (const [key, { info, ownerRoute }] of Object.entries(mergedCitations)) {
+      pageCitations[key] = {
+        ...info,
+        href: ownerRoute
+          ? computeRelativeRouteHref(route, ownerRoute, `ref-${key}`)
+          : info.href,
+      };
+    }
+
+    result[route] = {
+      ...raw,
+      docDir: projectDir,
+      projectDir,
+      projectType: projectShadow.project.projectType,
+      pageRoute: route,
+      pages: projectShadow.pageRoutes,
+      watchedFiles: allWatchedRel,
+      xrefs: pageXrefs,
+      anchors: pageAnchors,
+      citations: pageCitations,
+    };
+  }
+
+  return result;
 }

@@ -366,6 +366,19 @@ export class ProzenServer {
             citations: this.manifest.citations,
           });
         },
+        onConfigChange: (absPath) => {
+          const rel = toPosixRel(this.keyBaseDir, absPath);
+          this.manifest.configDirty = true;
+          if (this.pages) {
+            for (const page of this.pages.values()) {
+              page.manifest.configDirty = true;
+            }
+          }
+          this.broadcastToBrowsers({
+            type: "project_config_changed",
+            file: rel,
+          });
+        },
       });
       this.watcher.setWatchedFiles(options.watchedFiles);
     }
@@ -1058,7 +1071,20 @@ export class ProzenServer {
     }
 
     if (pathname === "/api/resync" && req.method === "POST") {
-      void this.triggerResync();
+      let resyncReq: ResyncRequestOptions | undefined;
+      try {
+        const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+        if (ct.includes("application/json")) {
+          const body = (await req.json()) as { page?: string; fullProject?: boolean };
+          resyncReq = {
+            page: typeof body.page === "string" ? body.page : undefined,
+            fullProject: typeof body.fullProject === "boolean" ? body.fullProject : undefined,
+          };
+        }
+      } catch {
+        // Empty or non-JSON body defaults to full resync
+      }
+      void this.triggerResync(resyncReq);
       return Response.json({ ok: true, syncing: true });
     }
 
