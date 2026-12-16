@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import YAML from "yaml";
@@ -1389,15 +1389,20 @@ export function stageQuartoProject(
   },
 ): StagedQuartoProject {
   const stamp = `${process.pid}-${Date.now().toString(36)}`;
-  const stageDir = options.stageDir ? resolve(options.stageDir) : join(tmpdir(), `prozen-stage-${stamp}`);
-  const sidecarDir = options.sidecarDir ? resolve(options.sidecarDir) : join(tmpdir(), `prozen-sidecars-${stamp}`);
+  const rawStageDir = options.stageDir ? resolve(options.stageDir) : join(tmpdir(), `prozen-stage-${stamp}`);
+  const rawSidecarDir = options.sidecarDir ? resolve(options.sidecarDir) : join(tmpdir(), `prozen-sidecars-${stamp}`);
+
+  mkdirSync(rawStageDir, { recursive: true });
+  mkdirSync(rawSidecarDir, { recursive: true });
+
+  // Canonicalize paths (e.g. macOS `/var/folders` -> `/private/var/folders`) so Quarto's
+  // Deno KV project cache and Pandoc input-file prefix matching never traverse symlinks.
+  const stageDir = realpathSync(rawStageDir);
+  const sidecarDir = realpathSync(rawSidecarDir);
   const stageOutRel = "_prozen_out";
   const stageOutDir = join(stageDir, stageOutRel);
-  const filterPath = join(stageDir, ".prozen-filter.lua");
+  const filterPath = join(sidecarDir, "prozen-filter.lua");
   const profileName = "prozen";
-
-  mkdirSync(stageDir, { recursive: true });
-  mkdirSync(sidecarDir, { recursive: true });
 
   const projectDir = resolve(projectShadow.project.projectDir);
   const realOutDirAbs = resolve(projectDir, projectShadow.project.outputDirRel);
@@ -1421,6 +1426,7 @@ export function stageQuartoProject(
   const skipNames = new Set([
     ".git",
     ".jj",
+    ".quarto",
     stageOutRel,
     `_quarto-${profileName}.yml`,
     ".prozen-filter.lua",

@@ -92,11 +92,13 @@ describe("Phase 1.2: Staged Pass-1 project render, Lua per-page sidecars, and si
       mkdirSync(join(dir, "chapters"), { recursive: true });
       mkdirSync(join(dir, "_extensions", "my-ext"), { recursive: true });
       mkdirSync(join(dir, "images"), { recursive: true });
+      mkdirSync(join(dir, ".quarto", "project-cache"), { recursive: true });
 
       writeFileSync(
         join(dir, "_quarto.yml"),
         "project:\n  type: book\nbook:\n  chapters:\n    - index.qmd\n    - chapters/01-intro.qmd\n",
       );
+      writeFileSync(join(dir, ".quarto", "project-cache", "deno-kv-file"), "STALE_KV");
       writeFileSync(join(dir, "_extensions", "my-ext", "ext.yml"), "title: Ext\n");
       writeFileSync(join(dir, "images", "logo.png"), "PNGDATA");
       writeFileSync(join(dir, "index.qmd"), "# Preface\n\nHello.\n");
@@ -121,9 +123,10 @@ describe("Phase 1.2: Staged Pass-1 project render, Lua per-page sidecars, and si
         expect(stagedCh1).toContain(`${MARKERS.regionStartPrefix} file="chapters/01-intro.qmd"`);
         expect(stagedCh1).toContain(MARKERS.cellStartPrefix);
 
-        // Heavy non-page directories are symlinked
+        // Heavy non-page directories are symlinked, while .quarto cache is NEVER symlinked
         expect(lstatSync(join(staged.stageDir, "_extensions")).isSymbolicLink()).toBe(true);
         expect(lstatSync(join(staged.stageDir, "images")).isSymbolicLink()).toBe(true);
+        expect(existsSync(join(staged.stageDir, ".quarto"))).toBe(false);
 
         // Profile overlay configures _prozen_out, sidecar-dir, stage-root, and filter
         const profileText = readFileSync(join(staged.stageDir, "_quarto-prozen.yml"), "utf8");
