@@ -1,0 +1,22 @@
+# Summary {#sec-summary}
+
+```{julia}
+#| include: false
+briere(T; c = 0.0002, tmin = 15.0, tmax = 35.0) =
+    (T <= tmin || T >= tmax) ? 0.0 : c * T * (T - tmin) * sqrt(tmax - T)
+
+sample_temps = [18.0, 22.0, 26.0, 29.0, 32.0]
+```
+
+Building on the curve in @sec-simulation (@fig-sim), the table below summarizes `{julia} length(sample_temps)` representative temperatures:
+
+```{julia}
+#| echo: false
+#| label: tbl-summary
+#| tbl-cap: "Evaluated suitability across sample temperatures."
+rows = ["| $(t)°C | $(round(briere(t); digits = 4)) |" for t in sample_temps]
+md = "| Temperature | Suitability |\n|:-----------:|:-----------:|\n" * join(rows, "\n")
+display("text/markdown", md)
+```
+
+Editing this prose updates immediately, while modifying the `sample_temps` array and clicking **`Re-sync Page`** refreshes only this chapter.

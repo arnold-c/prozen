@@ -1,0 +1,19 @@
+project:
+  type: book
+  output-dir: _book
+
+execute:
+  freeze: auto
+
+book:
+  title: "Executable Freeze Book Demo"
+  subtitle: "Testing Quarto freeze: auto and executable Julia cells with Prozen"
+  chapters:
+    - index.qmd
+    - chapters/01-simulation.qmd
+    - chapters/02-summary.qmd
+
+format:
+  html:
+    theme: cosmo
+    toc: true
