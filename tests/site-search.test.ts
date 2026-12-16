@@ -16,6 +16,7 @@ describe("website docs search index", () => {
     const urls = new Set(index.map((e) => e.url));
     expect(urls.has("/#overview")).toBe(true);
     expect(urls.has("/#how-it-works")).toBe(true);
+    expect(urls.has("/#projects")).toBe(true);
     expect(urls.has("/demo/")).toBe(true);
     expect(urls.has("/install/")).toBe(true);
     expect(urls.has("/install/#shell-completion")).toBe(true);
@@ -101,6 +102,12 @@ describe("website docs search engine", () => {
 
     const errHits = searchDocs(index, "401 audience");
     expect(errHits[0]?.entry.url).toBe("/relay/cloudflare/#troubleshooting");
+
+    const projectHits = searchDocs(index, "quarto book website");
+    expect(projectHits.some((h) => h.entry.url === "/#projects")).toBe(true);
+
+    const reuseSiteHits = searchDocs(index, "--reuse-site");
+    expect(reuseSiteHits[0]?.entry.title).toContain("--reuse-site");
   });
 
   test("respects category filters and limit", () => {

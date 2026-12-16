@@ -332,8 +332,9 @@ prozen completion powershell | Out-String | Invoke-Expression`,
     category: "collab",
     summary:
       "Render locally and create a new air-gapped Prozen Relay session with Pass-1 HTML, allowlisted assets, `.qmd` prose, and collaborator access policy.",
-    usage: ["prozen publish <document.qmd> [options] [-- <quarto render args...>]"],
+    usage: ["prozen publish <document.qmd|project-dir> [options] [-- <quarto render args...>]"],
     notes: [
+      "Supports single `.qmd` documents as well as whole Quarto `website` and `book` project directories (deduplicating shared `site_libs/`, bundling `search.json`, and preserving `/b/<branch>/<route>` navigation).",
       "Creates a new remote session. To refresh Pass-1 HTML/computations on an existing session, use `prozen update` instead.",
       "If an active session already exists for `<document.qmd>`, pass `--new` (or an explicit `--session <id>`) to create a separate isolated session.",
       "Role defaults: `host` and `editor` get all branches, full history, and `moderate` comments; `commenter` gets `main` + `main`'s history and `own` comments; `viewer` gets `main` only, no history, and read-only comments.",
@@ -502,6 +503,9 @@ prozen publish paper.qmd \\
   --grant bob@uni.edu:all-branches,resolve \\
   --grant dave@uni.edu:viewer,history
 
+# Publish an entire Quarto book or website project:
+prozen publish my-book/ --editors alice@uni.edu --with-tokens
+
 # Create a second isolated session for the same paper:
 prozen publish paper.qmd --new --session paper-external --editors ext@lab.org`,
   },
@@ -512,7 +516,7 @@ prozen publish paper.qmd --new --session paper-external --editors ext@lab.org`,
     category: "collab",
     summary:
       "Refresh Pass-1 HTML, assets, and computations on an existing session while preserving collaborator prose, comments, and access permissions.",
-    usage: ["prozen update <document.qmd|sessionId> [options] [-- <quarto render args...>]"],
+    usage: ["prozen update <document.qmd|project-dir|sessionId> [options] [-- <quarto render args...>]"],
     notes: [
       "Performs a 3-way merge of non-conflicting host `.qmd` changes while preserving remote collaborator prose and reporting any merge conflicts.",
       "Passing `--overwrite` syncs local `.qmd` files onto the target branch (`main` by default, or `--branch <name>`). It is non-destructive: prior remote edits are auto-checkpointed into revision history first.",
@@ -607,7 +611,7 @@ prozen ls --local --json`,
     category: "collab",
     summary:
       "Download remote edits, locally verify the prose-only security invariant, and 3-way merge into your local `.qmd` files (or VCS branches).",
-    usage: ["prozen pull <document.qmd|sessionId> [options]"],
+    usage: ["prozen pull <document.qmd|project-dir|sessionId> [options]"],
     notes: [
       "Works even after `prozen revoke` because revision history remains preserved on the relay.",
       "Before writing any file, Prozen locally verifies that only allowlisted `.qmd` files changed and that no code cells, YAML frontmatter, or shortcodes were modified.",
