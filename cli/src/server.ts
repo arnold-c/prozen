@@ -830,6 +830,12 @@ export class ProzenServer {
         }
       } else {
         this.initialPatches.clear();
+        this.manifest.configDirty = false;
+        if (this.pages) {
+          for (const page of this.pages.values()) {
+            page.manifest.configDirty = false;
+          }
+        }
       }
       this.rebuildWatchedQmdMap(out.watchedQmdFiles);
       this.crdt.loadWatchedFiles(this.keyBaseDir, out.watchedQmdFiles, true);

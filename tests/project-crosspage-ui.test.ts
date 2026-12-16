@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window } from "happy-dom";
 import {
+  MANIFEST_VERSION,
+  type PreviewManifest,
   type ServerToClientMessage,
   Y,
   addAnchoredComment,
   getOrCreateFileText,
 } from "@prozen/shared";
 import { ProzenCommentsPanel } from "../client/src/comments-ui.ts";
+import { ProzenClient } from "../client/src/index.ts";
 import { extractProjectManifests } from "../cli/src/manifest.ts";
 import { buildProjectShadow, inspectQuartoProject } from "../cli/src/quarto.ts";
 import { ProzenServer, type BundledAssets, type ProjectPageRuntime } from "../cli/src/server.ts";
@@ -226,5 +229,100 @@ describe("Phase 2.2: Editor follow-navigation and cross-page comments UI", () =>
 
       panel.destroy();
     });
+  });
+
+  test("ProzenClient separates Re-sync Page and Re-sync Book/Site buttons in multi-page mode and highlights configDirty", () => {
+    withDom(
+      '<!doctype html><html><head><meta name="prozen-page" content="chapters/01-intro.html" /></head><body><main><p>Ch1</p></main></body></html>',
+      (win) => {
+        const sentPayloads: Array<{ url: string; body?: string }> = [];
+        const prevFetch = globalThis.fetch;
+        (globalThis as unknown as { fetch: unknown }).fetch = (
+          url: string,
+          init?: { body?: string },
+        ) => {
+          sentPayloads.push({ url, body: init?.body });
+          return Promise.resolve(new Response(JSON.stringify({ ok: true })));
+        };
+
+        try {
+          const client = new ProzenClient({ autoConnect: false });
+          const doc = win.document as unknown as Document;
+
+          const resyncBtn = doc.querySelector<HTMLButtonElement>(".prozen-resync-btn")!;
+          const resyncProjectBtn = doc.querySelector<HTMLButtonElement>(
+            ".prozen-resync-project-btn",
+          )!;
+          const renderBtn = doc.querySelector<HTMLButtonElement>(".prozen-render-btn")!;
+
+          // Before multi-page manifest arrives, single-doc controls apply
+          expect(resyncProjectBtn.style.display).toBe("none");
+          expect(resyncBtn.textContent).toBe("Re-sync");
+
+          const bookManifest: PreviewManifest = {
+            version: MANIFEST_VERSION,
+            rootFile: "chapters/01-intro.qmd",
+            projectDir: "/tmp/book",
+            docDir: "/tmp/book",
+            renderedAt: "2026-12-16T00:00:00.000Z",
+            projectType: "book",
+            pageRoute: "chapters/01-intro.html",
+            pages: [
+              { route: "index.html", sourceFile: "index.qmd", files: ["index.qmd"] },
+              {
+                route: "chapters/01-intro.html",
+                sourceFile: "chapters/01-intro.qmd",
+                files: ["chapters/01-intro.qmd"],
+              },
+            ],
+            watchedFiles: ["index.qmd", "chapters/01-intro.qmd"],
+            regions: {},
+            cells: {},
+            inlines: {},
+            xrefs: {},
+            citations: {},
+          };
+
+          client.handleMessage({
+            type: "connected",
+            manifest: bookManifest,
+            syncing: false,
+            rendering: false,
+            editors: [],
+            browserEdit: true,
+            crdt: false,
+          });
+          // Mark buttons enabled as if connected
+          resyncBtn.disabled = false;
+          resyncProjectBtn.disabled = false;
+
+          expect(resyncBtn.textContent).toBe("Re-sync Page");
+          expect(resyncProjectBtn.style.display).toBe("");
+          expect(resyncProjectBtn.textContent).toBe("Re-sync Book");
+          expect(renderBtn.textContent).toBe("Render Book");
+          expect(resyncProjectBtn.classList.contains("warn")).toBe(false);
+
+          // Clicking Re-sync Page sends page-scoped request (not fullProject)
+          resyncBtn.click();
+          expect(sentPayloads.length).toBe(1);
+          expect(JSON.parse(sentPayloads[0]!.body!)).toEqual({
+            page: "chapters/01-intro.html",
+          });
+
+          // Clicking Re-sync Book sends fullProject: true
+          resyncProjectBtn.click();
+          expect(sentPayloads.length).toBe(2);
+          expect(JSON.parse(sentPayloads[1]!.body!)).toEqual({
+            fullProject: true,
+          });
+
+          // Receiving project_config_changed highlights Re-sync Book with .warn
+          client.handleMessage({ type: "project_config_changed", file: "_quarto.yml" });
+          expect(resyncProjectBtn.classList.contains("warn")).toBe(true);
+        } finally {
+          (globalThis as unknown as { fetch: unknown }).fetch = prevFetch;
+        }
+      },
+    );
   });
 });

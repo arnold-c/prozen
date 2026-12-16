@@ -329,6 +329,7 @@ export class ProzenClient {
   private configBtn!: HTMLButtonElement;
   private configPopoverEl!: HTMLDivElement;
   private resyncBtn!: HTMLButtonElement;
+  private resyncProjectBtn!: HTMLButtonElement;
   private renderBtn!: HTMLButtonElement;
   private scrollBtn!: HTMLButtonElement;
   private popoverEl!: HTMLDivElement;
@@ -589,6 +590,7 @@ export class ProzenClient {
         <button type="button" class="prozen-btn prozen-comments-btn" title="Open anchored comments">Comments</button>
         <button type="button" class="prozen-btn prozen-config-btn" title="Configure in-browser editing &amp; layout">Edit: H-Split ⚙</button>
         <button type="button" class="prozen-btn prozen-resync-btn" title="Refresh Pass-1 preview &amp; cache (resolves new links, cross-refs, citations, and code outputs)">Re-sync</button>
+        <button type="button" class="prozen-btn prozen-resync-project-btn" style="display:none" title="Re-render the full Quarto project Pass-1 preview (rebuilds sidebar, cross-page xrefs, search index, and _quarto.yml changes)">Re-sync Project</button>
         <button type="button" class="prozen-btn prozen-render-btn" title="Run a real full Quarto render (writes final output HTML)">Full Render</button>
         <button type="button" class="prozen-btn prozen-scroll-btn active" title="Toggle cursor scroll sync">Scroll: On</button>
       </span>
@@ -604,6 +606,7 @@ export class ProzenClient {
     this.commentsBtn = pill.querySelector(".prozen-comments-btn")!;
     this.configBtn = pill.querySelector(".prozen-config-btn")!;
     this.resyncBtn = pill.querySelector(".prozen-resync-btn")!;
+    this.resyncProjectBtn = pill.querySelector(".prozen-resync-project-btn")!;
     this.renderBtn = pill.querySelector(".prozen-render-btn")!;
     this.scrollBtn = pill.querySelector(".prozen-scroll-btn")!;
     const toggleBtn = pill.querySelector<HTMLButtonElement>(".prozen-toggle-btn")!;
@@ -646,14 +649,23 @@ export class ProzenClient {
       }
     });
 
-    this.resyncBtn.addEventListener("click", (ev) => {
+    this.resyncBtn.addEventListener("click", () => {
       if (!this.capabilities.canResync) return;
-      const fullProject = ev.shiftKey || Boolean(this.manifest?.configDirty);
       this.sendCommand(
         {
           type: "resync_request",
           page: this.pageRoute ?? undefined,
-          fullProject: fullProject || undefined,
+        },
+        "/api/resync",
+      );
+    });
+
+    this.resyncProjectBtn.addEventListener("click", () => {
+      if (!this.capabilities.canResync) return;
+      this.sendCommand(
+        {
+          type: "resync_request",
+          fullProject: true,
         },
         "/api/resync",
       );
@@ -990,11 +1002,46 @@ export class ProzenClient {
     window.location.href = url.toString();
   }
 
+  private get isMultiPageProject(): boolean {
+    return Boolean(this.manifest?.pages && this.manifest.pages.length > 1);
+  }
+
+  private get projectKindLabel(): string {
+    if (this.manifest?.projectType === "book") return "Book";
+    if (this.manifest?.projectType === "website") return "Site";
+    return "Project";
+  }
+
   private syncCapabilitiesUI(): void {
     // Strictly hide Re-sync, Full Render, and local-editor Scroll Sync when not hosting locally
+    const multiPage = this.isMultiPageProject;
+    const kindLabel = this.projectKindLabel;
+
     this.resyncBtn.style.display = this.capabilities.canResync ? "" : "none";
+    this.resyncProjectBtn.style.display =
+      this.capabilities.canResync && multiPage ? "" : "none";
     this.renderBtn.style.display = this.capabilities.canFullRender ? "" : "none";
     this.scrollBtn.style.display = this.supportsLocalEditor() ? "" : "none";
+
+    if (multiPage) {
+      this.resyncBtn.textContent = "Re-sync Page";
+      this.resyncBtn.title =
+        "Re-render only the current page (fast incremental Pass-1 refresh)";
+      this.resyncProjectBtn.textContent = `Re-sync ${kindLabel}`;
+      this.resyncProjectBtn.title = this.manifest?.configDirty
+        ? `_quarto.yml changed — re-render the full ${kindLabel.toLowerCase()} to update navigation & config`
+        : `Re-render the full ${kindLabel.toLowerCase()} Pass-1 preview (rebuilds sidebar, cross-page xrefs, and search index)`;
+      this.resyncProjectBtn.classList.toggle("warn", Boolean(this.manifest?.configDirty));
+      this.renderBtn.textContent = `Render ${kindLabel}`;
+      this.renderBtn.title = `Run a real full Quarto render for the entire ${kindLabel.toLowerCase()} (writes final output)`;
+    } else {
+      this.resyncBtn.textContent = "Re-sync";
+      this.resyncBtn.title =
+        "Refresh Pass-1 preview & cache (resolves new links, cross-refs, citations, and code outputs)";
+      this.resyncProjectBtn.classList.remove("warn");
+      this.renderBtn.textContent = "Full Render";
+      this.renderBtn.title = "Run a real full Quarto render (writes final output HTML)";
+    }
 
     const canViewHistory = this.capabilities.canViewHistory !== false;
     // History button visible in relay mode once capabilities arrive (or if restored open on branch switch)
@@ -1185,27 +1232,32 @@ export class ProzenClient {
       this.dotEl.classList.add("disconnected");
       this.statusTextEl.textContent = "Disconnected";
       this.resyncBtn.disabled = true;
+      this.resyncProjectBtn.disabled = true;
       this.renderBtn.disabled = true;
     } else if (this.syncing) {
       this.dotEl.classList.add("syncing");
       this.statusTextEl.textContent = "Syncing preview…";
       this.resyncBtn.disabled = true;
+      this.resyncProjectBtn.disabled = true;
       this.renderBtn.disabled = this.rendering;
     } else if (this.rendering) {
       this.dotEl.classList.add("syncing");
       this.statusTextEl.textContent = "Full rendering…";
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = true;
     } else if (errorMsg) {
       this.dotEl.classList.add("disconnected");
       this.statusTextEl.textContent = "Render error";
       this.pillEl.title = errorMsg;
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = false;
     } else if (this.renderNotice) {
       this.pillEl.title = "";
       this.statusTextEl.textContent = this.renderNotice;
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = false;
     } else {
       this.pillEl.title =
@@ -1226,6 +1278,7 @@ export class ProzenClient {
         this.statusTextEl.textContent = `Watching files${peerSuffix}`;
       }
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = false;
     }
 
@@ -1814,7 +1867,16 @@ export class ProzenClient {
         body: JSON.stringify(msg),
       });
     } else {
-      void fetch(httpFallbackPath, { method: "POST" });
+      const hasBody = msg.type === "resync_request" && (msg.page || msg.fullProject);
+      void fetch(httpFallbackPath, {
+        method: "POST",
+        ...(hasBody
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ page: msg.page, fullProject: msg.fullProject }),
+            }
+          : {}),
+      });
     }
   }
 
@@ -2191,7 +2253,9 @@ export class ProzenClient {
         if (this.manifest) {
           this.manifest.configDirty = true;
         }
-        this.showToast(`${msg.file} changed — click Re-sync to rebuild site navigation`, "warn");
+        const label = this.isMultiPageProject ? `Re-sync ${this.projectKindLabel}` : "Re-sync";
+        this.showToast(`${msg.file} changed — click ${label} to rebuild navigation`, "warn");
+        this.syncCapabilitiesUI();
         this.updatePillUI();
         break;
       }

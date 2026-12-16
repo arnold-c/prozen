@@ -83,6 +83,12 @@
   border-color: rgba(34, 197, 94, 0.5);
 }
 
+.prozen-btn.warn {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.6);
+  color: #fde68a;
+}
+
 .prozen-btn:disabled {
   opacity: 0.5;
   cursor: wait;
