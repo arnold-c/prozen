@@ -414,6 +414,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let accessSpecified = false;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
+  let reuseSiteDir: string | undefined;
+  let projectMode: ProjectModeOption = "auto";
   let forceRender = false;
   let fullRender = false;
   let renderCmd: string | undefined;
@@ -562,6 +564,14 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
           ? null
           : parseExpiresSpec(rawExp);
       accessSpecified = true;
+    } else if (arg === "--reuse-site") {
+      reuseSiteDir = resolve(nextVal(arg));
+    } else if (arg === "--project") {
+      if (projectMode === "single") throw new Error("Cannot combine --project and --single");
+      projectMode = "project";
+    } else if (arg === "--single") {
+      if (projectMode === "project") throw new Error("Cannot combine --project and --single");
+      projectMode = "single";
     } else if (arg === "--reuse-html") {
       reuseHtmlFlag = true;
       const peek = argv[i + 1];
@@ -708,6 +718,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       },
       generateTokens,
       reuseHtmlPath,
+      reuseSiteDir,
+      projectMode,
       forceRender,
       fullRender,
       renderCmd,
@@ -777,6 +789,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       overwriteProse,
       overwriteAllBranches: overwriteProse && allBranchesExplicit,
       reuseHtmlPath,
+      reuseSiteDir,
+      projectMode,
       forceRender,
       fullRender,
       renderCmd,
