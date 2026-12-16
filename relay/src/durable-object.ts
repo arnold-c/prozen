@@ -1,4 +1,8 @@
-import { defaultBranchForCapabilities, isBranchAllowedForCapabilities } from "@prozen/shared";
+import {
+  defaultBranchForCapabilities,
+  isBranchAllowedForCapabilities,
+  normalizePageRoute,
+} from "@prozen/shared";
 import type { CfDurableObjectState, CfR2Bucket, CfWebSocket, CfWebSocketPair, ProzenWorkerEnv } from "./cf-types.ts";
 import { type AuthenticatedActor, type RelayAuthConfig, authenticateSessionRequest } from "./auth.ts";
 import {
@@ -92,6 +96,7 @@ export class CfR2AssetStore implements RelayAssetStore {
 interface WsAttachment {
   id: string;
   branchId: string;
+  pageRoute?: string;
   actor: AuthenticatedActor;
   crdt: boolean;
   presence?: RelayPeerPresenceState;
@@ -168,6 +173,13 @@ export class ProzenSessionDO {
     const peer: RelayWsPeer = {
       id: att.id,
       branchId: att.branchId,
+      get pageRoute() {
+        return att.pageRoute;
+      },
+      set pageRoute(val: string | undefined) {
+        att.pageRoute = val;
+        ws.serializeAttachment(att);
+      },
       actor: att.actor,
       get crdt() {
         return att.crdt;
@@ -232,9 +244,11 @@ export class ProzenSessionDO {
       const clientWs = pair[0];
       const serverWs = pair[1];
 
+      const pageParam = url.searchParams.get("page") ?? undefined;
       const att: WsAttachment = {
         id: crypto.randomUUID(),
         branchId,
+        pageRoute: pageParam ? normalizePageRoute(pageParam) : undefined,
         actor: authRes.actor,
         crdt: false,
       };

@@ -32,6 +32,7 @@ import {
   isBranchAllowedForCapabilities,
   listAnchoredComments,
   normalizeLineEndings,
+  normalizePageRoute,
   sha256,
   shortHash,
   syncProtocol,
@@ -46,6 +47,11 @@ export interface AssetReference {
   contentType: string;
 }
 
+export interface RelayPageRecord {
+  htmlKey: string;
+  manifest: PreviewManifest;
+}
+
 export interface PublishInitialInput {
   sessionId: string;
   rootFile: string;
@@ -53,6 +59,9 @@ export interface PublishInitialInput {
   htmlKey: string;
   assets: Record<string, AssetReference>;
   manifest: PreviewManifest;
+  /** Optional multi-page route table for Quarto websites & books (`route` -> `{ htmlKey, manifest }`) */
+  pages?: Record<string, RelayPageRecord>;
+  defaultRoute?: string;
   files: Record<string, string>;
   accessPolicy: SessionAccessPolicy;
   author?: string;
@@ -69,6 +78,9 @@ export interface PublishUpdateInput {
   htmlKey: string;
   assets: Record<string, AssetReference>;
   manifest: PreviewManifest;
+  /** Optional multi-page route table for Quarto websites & books */
+  pages?: Record<string, RelayPageRecord>;
+  defaultRoute?: string;
   files: Record<string, string>;
   title?: string;
   author?: string;
@@ -103,8 +115,60 @@ export interface Pass1VersionRecord {
   htmlKey: string;
   assets: Record<string, AssetReference>;
   manifest: PreviewManifest;
+  pages?: Record<string, RelayPageRecord>;
+  defaultRoute?: string;
   baseHashes: Record<string, string>;
   createdAt: string;
+}
+
+/**
+ * Resolve a requested route against a Pass-1 version (handling both single-doc
+ * and multi-page website/book bundles, plus clean directory URLs).
+ */
+export function resolvePass1Page(
+  pass1: Pass1VersionRecord,
+  rawRoute?: string,
+): { route: string; htmlKey: string; manifest: PreviewManifest; isMultiPage: boolean } | null {
+  const pages = pass1.pages;
+  if (!pages || Object.keys(pages).length === 0) {
+    if (!rawRoute || rawRoute === "/" || rawRoute === "index.html") {
+      return {
+        route: pass1.manifest.pageRoute ?? "index.html",
+        htmlKey: pass1.htmlKey,
+        manifest: pass1.manifest,
+        isMultiPage: false,
+      };
+    }
+    return null;
+  }
+
+  const defaultRoute = pass1.defaultRoute
+    ? normalizePageRoute(pass1.defaultRoute)
+    : "index.html" in pages
+      ? "index.html"
+      : Object.keys(pages)[0]!;
+
+  if (!rawRoute || rawRoute === "/") {
+    const def = pages[defaultRoute];
+    return def ? { route: defaultRoute, htmlKey: def.htmlKey, manifest: def.manifest, isMultiPage: true } : null;
+  }
+
+  const norm = normalizePageRoute(rawRoute);
+  if (norm in pages) {
+    const p = pages[norm]!;
+    return { route: norm, htmlKey: p.htmlKey, manifest: p.manifest, isMultiPage: true };
+  }
+  const dirIndex = `${norm}/index.html`;
+  if (dirIndex in pages) {
+    const p = pages[dirIndex]!;
+    return { route: dirIndex, htmlKey: p.htmlKey, manifest: p.manifest, isMultiPage: true };
+  }
+  const withHtml = `${norm}.html`;
+  if (!norm.includes(".") && withHtml in pages) {
+    const p = pages[withHtml]!;
+    return { route: withHtml, htmlKey: p.htmlKey, manifest: p.manifest, isMultiPage: true };
+  }
+  return null;
 }
 
 export interface PullExportResult {
@@ -414,9 +478,21 @@ export class RelaySessionStore {
         assets_json TEXT NOT NULL,
         manifest_json TEXT NOT NULL,
         base_hashes_json TEXT NOT NULL,
+        pages_json TEXT,
+        default_route TEXT,
         created_at TEXT NOT NULL
       );
     `);
+    try {
+      this.sql.exec("ALTER TABLE pass1_versions ADD COLUMN pages_json TEXT");
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.sql.exec("ALTER TABLE pass1_versions ADD COLUMN default_route TEXT");
+    } catch {
+      // Column already exists
+    }
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS revisions (
         id TEXT PRIMARY KEY,
@@ -739,13 +815,15 @@ export class RelaySessionStore {
     this.setBranchBaseHashes(branchId, fileHashes);
 
     this.sql.exec(
-      `INSERT INTO pass1_versions (id, html_key, assets_json, manifest_json, base_hashes_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO pass1_versions (id, html_key, assets_json, manifest_json, base_hashes_json, pages_json, default_route, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       pass1VersionId,
       input.htmlKey,
       JSON.stringify(input.assets),
       JSON.stringify(input.manifest),
       JSON.stringify(fileHashes),
+      input.pages ? JSON.stringify(input.pages) : null,
+      input.defaultRoute ?? null,
       now,
     );
 
@@ -855,13 +933,15 @@ export class RelaySessionStore {
     this.setMeta("baseFiles", JSON.stringify(nextBaseHashes));
 
     this.sql.exec(
-      `INSERT INTO pass1_versions (id, html_key, assets_json, manifest_json, base_hashes_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO pass1_versions (id, html_key, assets_json, manifest_json, base_hashes_json, pages_json, default_route, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       pass1VersionId,
       input.htmlKey,
       JSON.stringify(input.assets),
       JSON.stringify(input.manifest),
       JSON.stringify(nextBaseHashes),
+      input.pages ? JSON.stringify(input.pages) : null,
+      input.defaultRoute ?? null,
       now,
     );
 
@@ -1053,15 +1133,22 @@ export class RelaySessionStore {
       assets_json: string;
       manifest_json: string;
       base_hashes_json: string;
+      pages_json?: string | null;
+      default_route?: string | null;
       created_at: string;
     }>("SELECT * FROM pass1_versions WHERE id = ?", versionId);
     const row = rows[0];
     if (!row) return null;
+    const pages = row.pages_json
+      ? (JSON.parse(row.pages_json) as Record<string, RelayPageRecord>)
+      : undefined;
     return {
       id: row.id,
       htmlKey: row.html_key,
       assets: JSON.parse(row.assets_json) as Record<string, AssetReference>,
       manifest: JSON.parse(row.manifest_json) as PreviewManifest,
+      pages,
+      defaultRoute: row.default_route ?? undefined,
       baseHashes: JSON.parse(row.base_hashes_json) as Record<string, string>,
       createdAt: row.created_at,
     };

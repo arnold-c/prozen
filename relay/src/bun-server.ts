@@ -1,6 +1,10 @@
 import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { defaultBranchForCapabilities, isBranchAllowedForCapabilities } from "@prozen/shared";
+import {
+  defaultBranchForCapabilities,
+  isBranchAllowedForCapabilities,
+  normalizePageRoute,
+} from "@prozen/shared";
 import type { ServerWebSocket } from "bun";
 import {
   type AuthenticatedActor,
@@ -36,6 +40,7 @@ function isSafeSessionId(sessionId: string): boolean {
 interface BunRelayWsData {
   sessionId: string;
   branchId: string;
+  pageRoute?: string;
   actor: AuthenticatedActor;
   peer?: RelayWsPeer;
 }
@@ -103,6 +108,7 @@ export class BunRelayServer {
           const peer: RelayWsPeer = {
             id: crypto.randomUUID(),
             branchId: ws.data.branchId,
+            pageRoute: ws.data.pageRoute,
             actor: ws.data.actor,
             crdt: false,
             sendText: (t) => ws.send(t),
@@ -338,8 +344,14 @@ export class BunRelayServer {
         return new Response(`Unknown branch: ${branchId}`, { status: 404 });
       }
 
+      const pageParam = url.searchParams.get("page") ?? undefined;
       const upgraded = server.upgrade(req, {
-        data: { sessionId, branchId, actor: authRes.actor },
+        data: {
+          sessionId,
+          branchId,
+          pageRoute: pageParam ? normalizePageRoute(pageParam) : undefined,
+          actor: authRes.actor,
+        },
       });
       if (upgraded) return undefined;
       return new Response("WebSocket upgrade failed", { status: 400 });

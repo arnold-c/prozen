@@ -977,6 +977,14 @@ export class ProzenClient {
     } catch {
       // Ignore storage errors
     }
+    if (this.mode === "relay" && this.pageRoute) {
+      const prefix =
+        nextBranchId && nextBranchId !== "main"
+          ? `${this.basePath}/b/${encodeURIComponent(nextBranchId)}`
+          : this.basePath;
+      window.location.href = `${prefix}/${this.pageRoute}`;
+      return;
+    }
     const url = new URL(window.location.href);
     url.searchParams.set("branch", nextBranchId);
     window.location.href = url.toString();
