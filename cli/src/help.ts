@@ -197,7 +197,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       title: "prozen",
       summary: "Fast keystroke-level live prose previewer & air-gapped collaborator for Quarto",
       usage: [
-        "prozen <document.qmd> [preview options] [-- <quarto render args...>]",
+        "prozen <document.qmd|project-dir> [preview options] [-- <quarto render args...>]",
         "prozen <command> [options]",
       ],
       sections: [
@@ -215,6 +215,9 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
             { flags: "--cache-loc", arg: "<tmp|adjacent>", description: "Where to store Pass-1 _files/ cache (default: tmp)" },
             { flags: "--no-cache", description: "Disable persistent on-disk Pass-1 caching" },
             { flags: "--reuse-html", arg: "[path]", description: "Attach to an existing rendered HTML instead of Pass 1" },
+            { flags: "--reuse-site", arg: "<dir>", description: "Reuse an existing rendered Quarto website/book output dir (_site/_book)" },
+            { flags: "--project", description: "Force multi-page Quarto website/book project mode" },
+            { flags: "--single", description: "Force single-document mode even inside a website/book project" },
             { flags: "--no-edit, --read-only", description: "Disable in-browser prose editing (preview-only)" },
             { flags: "--quarto-bin", arg: "<path>", description: "Path to the quarto executable (default: quarto)" },
             { flags: "--quarto-args", arg: "<args>", description: "Extra space-separated args passed to quarto render" },

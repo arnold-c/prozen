@@ -5,6 +5,8 @@ import YAML from "yaml";
 import {
   type CellInfo,
   type LuaFilterSidecar,
+  type PageRouteInfo,
+  type QuartoProjectType,
   type RegionInfo,
   MARKERS,
   computeCellHash,
@@ -14,6 +16,7 @@ import {
   makeIncludeSlotId,
   makeRegionId,
   normalizeLineEndings,
+  normalizePageRoute,
   parseExecutableFenceLang,
   parseFenceOpen,
   parseIncludeDirective,
@@ -316,11 +319,337 @@ export function instrumentProseChunk(
   return outParts.join("\n");
 }
 
+export interface BuildShadowOptions {
+  /**
+   * Directory used as the base for relative POSIX keys (`rootRelFile`, `regions`, `cells`,
+   * and `prozen:region-start file="..."` comments). Defaults to `dirname(rootPath)` for
+   * single documents, and is set to `projectDir` for multi-page website/book projects.
+   */
+  keyRootDir?: string;
+}
+
+export interface QuartoProjectInfo {
+  projectDir: string;
+  configPath: string | null;
+  projectType: QuartoProjectType;
+  outputDir: string;
+  outputDirRel: string;
+  /** Ordered absolute paths to renderable `.qmd` page entrypoints */
+  inputFiles: string[];
+  title?: string;
+  bibFiles: string[];
+  cssFiles: string[];
+  targetFormat: string;
+  inspectedViaQuarto: boolean;
+}
+
+export interface PageShadowEntry {
+  route: string;
+  sourceFile: string;
+  absPath: string;
+  title?: string;
+  shadow: ShadowBuildResult;
+}
+
+export interface ProjectShadowBuildResult {
+  project: QuartoProjectInfo;
+  serveRoot: string;
+  /** Route (e.g. "index.html", "chapters/01-intro.html") -> page shadow entry */
+  pages: Record<string, PageShadowEntry>;
+  /** Ordered list of page routes */
+  pageOrder: string[];
+  /** Default landing route (prefers "index.html" if present) */
+  defaultRoute: string;
+  /** Ordered project-wide route index */
+  pageRoutes: PageRouteInfo[];
+  /** Project-relative `.qmd` file -> route(s) that render it */
+  fileToRoutes: Record<string, string[]>;
+  /** Deduplicated absolute paths across all pages */
+  watchedFiles: string[];
+  watchedQmdFiles: string[];
+  watchedBibFiles: string[];
+  watchedCssFiles: string[];
+}
+
+export function isMultiPageProjectType(type: QuartoProjectType): boolean {
+  return type === "website" || type === "book";
+}
+
+export function computePageRoute(projectDir: string, pageAbsPath: string): string {
+  const rel = toPosixRel(projectDir, pageAbsPath);
+  const ext = extname(rel);
+  const withoutExt = ext ? rel.slice(0, -ext.length) : rel;
+  return normalizePageRoute(`${withoutExt}.html`);
+}
+
+function normalizeProjectType(raw: unknown): QuartoProjectType {
+  if (typeof raw !== "string") return "default";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "website" || norm === "book" || norm === "manuscript") return norm;
+  return "default";
+}
+
+function extractBookEntryPaths(entries: unknown): string[] {
+  const out: string[] = [];
+  if (!Array.isArray(entries)) return out;
+  for (const item of entries) {
+    if (typeof item === "string" && item.trim()) {
+      out.push(item.trim());
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.part === "string" && rec.part.trim() && rec.part.trim().endsWith(".qmd")) {
+        out.push(rec.part.trim());
+      }
+      if (typeof rec.href === "string" && rec.href.trim() && rec.href.trim().endsWith(".qmd")) {
+        out.push(rec.href.trim());
+      }
+      if (Array.isArray(rec.chapters)) {
+        out.push(...extractBookEntryPaths(rec.chapters));
+      }
+    }
+  }
+  return out;
+}
+
+const IGNORED_PROJECT_DIRS = new Set([
+  ".git",
+  ".jj",
+  ".quarto",
+  "node_modules",
+  "_site",
+  "_book",
+  "_freeze",
+  "_extensions",
+  "site_libs",
+  ".venv",
+  "venv",
+  "renv",
+  "packrat",
+]);
+
+function discoverProjectQmdFiles(projectDir: string, outputDirRel: string): string[] {
+  const outDirAbs = resolve(projectDir, outputDirRel);
+  const results: string[] = [];
+
+  const walk = (dir: string) => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir).sort();
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (
+        name.startsWith(".") ||
+        name.startsWith("_") ||
+        name.startsWith("prozen-shadow-") ||
+        IGNORED_PROJECT_DIRS.has(name) ||
+        name.endsWith("_files")
+      ) {
+        continue;
+      }
+      const abs = join(dir, name);
+      if (abs === outDirAbs) continue;
+      let st;
+      try {
+        st = statSync(abs);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(abs);
+      } else if (st.isFile() && extname(name).toLowerCase() === ".qmd") {
+        results.push(abs);
+      }
+    }
+  };
+
+  walk(projectDir);
+  // Put index.qmd first if present
+  const indexAbs = resolve(projectDir, "index.qmd");
+  results.sort((a, b) => {
+    if (a === indexAbs) return -1;
+    if (b === indexAbs) return 1;
+    return a.localeCompare(b);
+  });
+  return results;
+}
+
+function findQuartoConfigDir(targetPath: string): { projectDir: string; configPath: string } | null {
+  const abs = resolve(targetPath);
+  let cur = abs;
+  try {
+    if (existsSync(abs) && statSync(abs).isFile()) {
+      cur = dirname(abs);
+    }
+  } catch {
+    cur = dirname(abs);
+  }
+
+  while (true) {
+    for (const cfgName of ["_quarto.yml", "_quarto.yaml"]) {
+      const cfgPath = join(cur, cfgName);
+      if (existsSync(cfgPath)) {
+        return { projectDir: cur, configPath: cfgPath };
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+/**
+ * Inspect a Quarto project (`_quarto.yml` / `_quarto.yaml`) via `quarto inspect` when
+ * available, with a complete static YAML + directory discovery fallback.
+ */
+export function inspectQuartoProject(
+  targetPath: string,
+  options?: { quartoBin?: string; skipQuartoCli?: boolean },
+): QuartoProjectInfo | null {
+  const found = findQuartoConfigDir(targetPath);
+  if (!found) return null;
+
+  const { projectDir, configPath } = found;
+  const rawYaml = readFileSync(configPath, "utf8");
+  let parsed: Record<string, unknown> = {};
+  try {
+    const doc = YAML.parse(rawYaml);
+    if (doc && typeof doc === "object") {
+      parsed = doc as Record<string, unknown>;
+    }
+  } catch {
+    parsed = {};
+  }
+
+  let inspectedViaQuarto = false;
+  let inspectedConfig: Record<string, unknown> | null = null;
+  let inspectedInputFiles: string[] | null = null;
+
+  if (!options?.skipQuartoCli) {
+    const quartoBin = options?.quartoBin ?? "quarto";
+    try {
+      const proc = Bun.spawnSync([quartoBin, "inspect", projectDir], {
+        cwd: projectDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (proc.exitCode === 0) {
+        const text = new TextDecoder().decode(proc.stdout);
+        const json = JSON.parse(text) as {
+          config?: Record<string, unknown>;
+          files?: { input?: unknown };
+        };
+        if (json && typeof json === "object") {
+          inspectedViaQuarto = true;
+          if (json.config && typeof json.config === "object") {
+            inspectedConfig = json.config;
+          }
+          if (Array.isArray(json.files?.input)) {
+            inspectedInputFiles = json.files.input
+              .filter((p): p is string => typeof p === "string" && p.toLowerCase().endsWith(".qmd"))
+              .map((p) => resolve(projectDir, p))
+              .filter((abs) => existsSync(abs));
+          }
+        }
+      }
+    } catch {
+      // Quarto CLI unavailable — fall back to static YAML inspection
+    }
+  }
+
+  const effectiveCfg = inspectedConfig ?? parsed;
+  const projectRec =
+    effectiveCfg.project && typeof effectiveCfg.project === "object"
+      ? (effectiveCfg.project as Record<string, unknown>)
+      : {};
+  const bookRec =
+    effectiveCfg.book && typeof effectiveCfg.book === "object"
+      ? (effectiveCfg.book as Record<string, unknown>)
+      : {};
+  const websiteRec =
+    effectiveCfg.website && typeof effectiveCfg.website === "object"
+      ? (effectiveCfg.website as Record<string, unknown>)
+      : {};
+
+  const projectType = normalizeProjectType(projectRec.type);
+  const defaultOutDir =
+    projectType === "book" ? "_book" : projectType === "website" ? "_site" : "_site";
+  const outputDirRel =
+    typeof projectRec["output-dir"] === "string" && projectRec["output-dir"].trim()
+      ? projectRec["output-dir"].trim().replace(/\\/g, "/").replace(/\/+$/, "")
+      : defaultOutDir;
+  const outputDir = resolve(projectDir, outputDirRel);
+
+  const title =
+    typeof bookRec.title === "string" && bookRec.title.trim()
+      ? bookRec.title.trim()
+      : typeof websiteRec.title === "string" && websiteRec.title.trim()
+        ? websiteRec.title.trim()
+        : typeof projectRec.title === "string" && projectRec.title.trim()
+          ? projectRec.title.trim()
+          : undefined;
+
+  const { bibs, css, htmlFormat } = extractYamlResourcePaths(rawYaml);
+  const bibFiles = bibs
+    .map((b) => resolve(projectDir, b))
+    .filter((abs) => existsSync(abs));
+  const cssFiles = css
+    .map((c) => resolve(projectDir, c))
+    .filter((abs) => existsSync(abs));
+
+  let inputFiles: string[];
+  if (inspectedInputFiles && inspectedInputFiles.length > 0) {
+    inputFiles = Array.from(new Set(inspectedInputFiles));
+  } else if (projectType === "book") {
+    const bookRelPaths = [
+      ...extractBookEntryPaths(bookRec.chapters),
+      ...extractBookEntryPaths(bookRec.appendices),
+    ];
+    const resolvedBookFiles = bookRelPaths
+      .map((p) => resolve(projectDir, p))
+      .filter((abs) => existsSync(abs) && extname(abs).toLowerCase() === ".qmd");
+    inputFiles =
+      resolvedBookFiles.length > 0
+        ? Array.from(new Set(resolvedBookFiles))
+        : discoverProjectQmdFiles(projectDir, outputDirRel);
+  } else {
+    // Check explicit project.render list if specified without globs
+    const renderTargets = asStringArray(projectRec.render);
+    const explicitFiles = renderTargets
+      .filter((t) => !t.startsWith("!") && !t.includes("*") && t.toLowerCase().endsWith(".qmd"))
+      .map((t) => resolve(projectDir, t))
+      .filter((abs) => existsSync(abs));
+    inputFiles =
+      explicitFiles.length > 0 && explicitFiles.length === renderTargets.length
+        ? Array.from(new Set(explicitFiles))
+        : discoverProjectQmdFiles(projectDir, outputDirRel);
+  }
+
+  return {
+    projectDir,
+    configPath,
+    projectType,
+    outputDir,
+    outputDirRel,
+    inputFiles,
+    title,
+    bibFiles,
+    cssFiles,
+    targetFormat: htmlFormat ?? "html",
+    inspectedViaQuarto,
+  };
+}
+
 /**
  * Recursively expand `{{< include >}}` directives starting from `rootPath` and
  * produce an instrumented shadow `.qmd` document plus watch/region/cell metadata.
  */
-export function buildShadowDocument(rootPath: string): ShadowBuildResult {
+export function buildShadowDocument(
+  rootPath: string,
+  options?: BuildShadowOptions,
+): ShadowBuildResult {
   const rootAbsPath = resolve(rootPath);
   if (!existsSync(rootAbsPath)) {
     throw new Error(`Quarto document not found: ${rootAbsPath}`);
@@ -328,8 +657,9 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
 
   const docDir = dirname(rootAbsPath);
   const projectDir = findProjectDir(docDir);
+  const keyRootDir = options?.keyRootDir ? resolve(options.keyRootDir) : docDir;
   const serveRoot = findServeRoot(docDir, projectDir);
-  const rootRelFile = toPosixRel(docDir, rootAbsPath);
+  const rootRelFile = toPosixRel(keyRootDir, rootAbsPath);
 
   const watchedQmdSet = new Set<string>();
   const watchedBibSet = new Set<string>();
@@ -473,7 +803,7 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     watchedQmdSet.add(canonical);
 
     const raw = readCachedQmd(canonical);
-    const relFile = toPosixRel(docDir, canonical);
+    const relFile = toPosixRel(keyRootDir, canonical);
     const { frontmatter, chunks } = splitByIncludes(raw, true);
 
     if (frontmatter) {
@@ -581,6 +911,113 @@ export function buildShadowDocument(rootPath: string): ShadowBuildResult {
     knitrInlineR,
     cells,
     inlineSources,
+  };
+}
+
+function extractTitleFromQmd(absPath: string): string | undefined {
+  try {
+    const raw = normalizeLineEndings(readFileSync(absPath, "utf8"));
+    const { frontmatter, chunks } = splitByIncludes(raw, true);
+    if (frontmatter) {
+      try {
+        const parsed = YAML.parse(frontmatter.yaml) as Record<string, unknown> | null;
+        if (parsed && typeof parsed.title === "string" && parsed.title.trim()) {
+          return parsed.title.trim();
+        }
+      } catch {
+        // Ignore malformed YAML
+      }
+    }
+    for (const chunk of chunks) {
+      if (chunk.type === "prose") {
+        const h1 = chunk.content.match(/^#\s+(.+?)(?:\s*\{[^}]*\})?\s*$/m);
+        if (h1?.[1]?.trim()) {
+          return h1[1].trim();
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable file
+  }
+  return undefined;
+}
+
+/**
+ * Build instrumented shadow documents for every `.qmd` page in a Quarto website or book project,
+ * normalizing all file/region/cell keys relative to `project.projectDir`.
+ */
+export function buildProjectShadow(project: QuartoProjectInfo): ProjectShadowBuildResult {
+  if (project.inputFiles.length === 0) {
+    throw new Error(`No renderable .qmd files found in Quarto project: ${project.projectDir}`);
+  }
+
+  const serveRoot = findServeRoot(project.projectDir, project.projectDir);
+  const pages: Record<string, PageShadowEntry> = {};
+  const pageOrder: string[] = [];
+  const pageRoutes: PageRouteInfo[] = [];
+  const fileToRoutes: Record<string, string[]> = {};
+
+  const watchedQmdSet = new Set<string>();
+  const watchedBibSet = new Set<string>(project.bibFiles);
+  const watchedCssSet = new Set<string>(project.cssFiles);
+  const watchedExtraSet = new Set<string>();
+  if (project.configPath && existsSync(project.configPath)) {
+    watchedExtraSet.add(project.configPath);
+  }
+
+  for (const pageAbs of project.inputFiles) {
+    const route = computePageRoute(project.projectDir, pageAbs);
+    const sourceFile = toPosixRel(project.projectDir, pageAbs);
+    const shadow = buildShadowDocument(pageAbs, { keyRootDir: project.projectDir });
+    const title = extractTitleFromQmd(pageAbs);
+
+    const pageFiles = shadow.watchedQmdFiles.map((abs) => toPosixRel(project.projectDir, abs));
+    pages[route] = {
+      route,
+      sourceFile,
+      absPath: pageAbs,
+      title,
+      shadow,
+    };
+    pageOrder.push(route);
+    pageRoutes.push({
+      route,
+      sourceFile,
+      title,
+      files: pageFiles,
+    });
+
+    for (const rel of pageFiles) {
+      const list = (fileToRoutes[rel] ??= []);
+      if (!list.includes(route)) {
+        list.push(route);
+      }
+    }
+    for (const f of shadow.watchedQmdFiles) watchedQmdSet.add(f);
+    for (const f of shadow.watchedBibFiles) watchedBibSet.add(f);
+    for (const f of shadow.watchedCssFiles) watchedCssSet.add(f);
+  }
+
+  const defaultRoute = "index.html" in pages ? "index.html" : pageOrder[0]!;
+  const watchedQmdFiles = Array.from(watchedQmdSet);
+  const watchedBibFiles = Array.from(watchedBibSet);
+  const watchedCssFiles = Array.from(watchedCssSet);
+  const watchedFiles = Array.from(
+    new Set([...watchedQmdFiles, ...watchedBibFiles, ...watchedCssFiles, ...watchedExtraSet]),
+  );
+
+  return {
+    project,
+    serveRoot,
+    pages,
+    pageOrder,
+    defaultRoute,
+    pageRoutes,
+    fileToRoutes,
+    watchedFiles,
+    watchedQmdFiles,
+    watchedBibFiles,
+    watchedCssFiles,
   };
 }
 

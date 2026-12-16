@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type {
   BranchAccessScope,
@@ -12,7 +12,11 @@ import { canonicalPath, registerSession, unregisterSession } from "./lockfile.ts
 import { extractManifest } from "./manifest.ts";
 import {
   type CacheLocation,
+  type QuartoProjectInfo,
   cleanupPathsList,
+  computePageRoute,
+  inspectQuartoProject,
+  isMultiPageProjectType,
   pruneStaleShadowFiles,
   runFullQuartoRender,
   runQuartoPass1,
@@ -76,8 +80,11 @@ import rootPackage from "../../package.json" with { type: "json" };
 const VERSION = rootPackage.version;
 const DEFAULT_PORT = 4343;
 
-interface CliArgs {
+export type ProjectModeOption = "auto" | "project" | "single";
+
+export interface CliArgs {
   docPath: string;
+  projectMode: ProjectModeOption;
   port: number;
   portExplicit: boolean;
   host: string;
@@ -88,9 +95,70 @@ interface CliArgs {
   fullRender: boolean;
   renderCmd?: string;
   reuseHtmlPath?: string;
+  reuseSiteDir?: string;
   browserEdit: boolean;
   quartoBin: string;
   extraQuartoArgs: string[];
+}
+
+export type ResolvedCliTarget =
+  | { kind: "single"; docPath: string }
+  | { kind: "project"; project: QuartoProjectInfo; initialRoute?: string };
+
+export function resolveCliTargetMode(
+  args: Pick<CliArgs, "docPath" | "projectMode" | "quartoBin">,
+  options?: { skipQuartoCli?: boolean },
+): ResolvedCliTarget {
+  const targetAbs = resolve(args.docPath);
+  const exists = existsSync(targetAbs);
+  const isDir = exists && statSync(targetAbs).isDirectory();
+  const base = basename(targetAbs).toLowerCase();
+  const isQuartoConfig = base === "_quarto.yml" || base === "_quarto.yaml";
+
+  if (isDir || isQuartoConfig) {
+    if (args.projectMode === "single") {
+      throw new Error(`--single cannot be used with a directory or _quarto.yml target: ${args.docPath}`);
+    }
+    const project = inspectQuartoProject(targetAbs, {
+      quartoBin: args.quartoBin,
+      skipQuartoCli: options?.skipQuartoCli,
+    });
+    if (!project) {
+      throw new Error(`No _quarto.yml or _quarto.yaml found in or above: ${targetAbs}`);
+    }
+    return { kind: "project", project };
+  }
+
+  if (args.projectMode === "single") {
+    return { kind: "single", docPath: targetAbs };
+  }
+
+  const project = inspectQuartoProject(targetAbs, {
+    quartoBin: args.quartoBin,
+    skipQuartoCli: options?.skipQuartoCli,
+  });
+
+  if (args.projectMode === "project") {
+    if (!project) {
+      throw new Error(`--project requested, but no _quarto.yml or _quarto.yaml found above: ${targetAbs}`);
+    }
+    const initialRoute =
+      extname(targetAbs).toLowerCase() === ".qmd"
+        ? computePageRoute(project.projectDir, targetAbs)
+        : undefined;
+    return { kind: "project", project, initialRoute };
+  }
+
+  // Auto mode: switch to project mode automatically for website/book projects
+  if (project && isMultiPageProjectType(project.projectType)) {
+    const initialRoute =
+      extname(targetAbs).toLowerCase() === ".qmd"
+        ? computePageRoute(project.projectDir, targetAbs)
+        : undefined;
+    return { kind: "project", project, initialRoute };
+  }
+
+  return { kind: "single", docPath: targetAbs };
 }
 
 function printHelp(commandPath: string[] = []): void {
@@ -99,6 +167,7 @@ function printHelp(commandPath: string[] = []): void {
 
 export function parseCliArgs(argv: string[]): CliArgs {
   let docPath: string | null = null;
+  let projectMode: ProjectModeOption = "auto";
   let port = DEFAULT_PORT;
   let portExplicit = false;
   let host = "127.0.0.1";
@@ -110,6 +179,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let renderCmd: string | undefined;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
+  let reuseSiteDir: string | undefined;
   let browserEdit = true;
   let quartoBin = "quarto";
   const extraQuartoArgs: string[] = [];
@@ -177,6 +247,26 @@ export function parseCliArgs(argv: string[]): CliArgs {
       useCache = false;
       continue;
     }
+    if (arg === "--project") {
+      if (projectMode === "single") {
+        throw new Error("Cannot combine --project and --single");
+      }
+      projectMode = "project";
+      continue;
+    }
+    if (arg === "--single") {
+      if (projectMode === "project") {
+        throw new Error("Cannot combine --project and --single");
+      }
+      projectMode = "single";
+      continue;
+    }
+    if (arg === "--reuse-site") {
+      const next = argv[++i];
+      if (!next) throw new Error("Missing value for --reuse-site");
+      reuseSiteDir = resolve(next);
+      continue;
+    }
     if (arg === "--reuse-html") {
       reuseHtmlFlag = true;
       const peek = argv[i + 1];
@@ -229,6 +319,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
   return {
     docPath: resolvedDoc,
+    projectMode,
     port,
     portExplicit,
     host,
@@ -239,6 +330,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     fullRender,
     renderCmd,
     reuseHtmlPath,
+    reuseSiteDir,
     browserEdit,
     quartoBin,
     extraQuartoArgs,
