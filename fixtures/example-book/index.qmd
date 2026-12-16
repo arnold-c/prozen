@@ -1,0 +1,10 @@
+# Preface {.unnumbered}
+
+Welcome to the **Thermal Response Field Guide**, a sample Quarto book for trying out Prozen's multi-page live preview and collaborative editing.
+
+## What to try
+
+* Click any paragraph on this page or in @sec-intro and @sec-methods to edit prose live in the browser without re-running Quarto.
+* Open two browser tabs—one on [Chapter 1](chapters/01-introduction.qmd) and one on [Chapter 2](chapters/02-methods.qmd)—and edit the shared note (`_includes/shared-note.qmd`) to watch live CRDT updates sync across both chapters.
+* Type `@` inside the editor to test cross-chapter autocomplete for figures (`@fig-curve`), tables (`@tbl-params`), equations (`@eq-briere`), sections (`@sec-methods`), and book-wide citations (`@mordecai2013`, `@smith2020`, `@muller2024`).
+* Leave an anchored comment in one chapter, then open the **Comments** drawer on another chapter and switch between **This page** and **All pages** to jump across chapters.

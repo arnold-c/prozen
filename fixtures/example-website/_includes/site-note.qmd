@@ -1,0 +1,5 @@
+::: {.callout-tip}
+## Shared Website Notice (`_includes/site-note.qmd`)
+
+Edit this text from either **Home** or **About** — both pages share this file inside Prozen's single project CRDT.
+:::

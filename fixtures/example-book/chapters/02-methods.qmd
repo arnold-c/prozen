@@ -1,0 +1,17 @@
+# Methods {#sec-methods}
+
+Building on the thermal curve introduced in @sec-intro (see @fig-curve and @eq-briere), we parameterize each trait using hierarchical Bayesian inference [@muller2024; @smith2020].
+
+| Parameter | Symbol | Typical Range | Description |
+|:----------|:------:|:--------------|:------------|
+| Scaling constant | $c$ | $10^{-4} - 10^{-3}$ | Rate scaling factor |
+| Lower threshold | $T_{\min}$ | $12^\circ\text{C} - 18^\circ\text{C}$ | Minimum temperature for trait activity |
+| Upper threshold | $T_{\max}$ | $33^\circ\text{C} - 40^\circ\text{C}$ | Critical thermal maximum |
+
+: Baseline priors for the Briere thermal response model. {#tbl-params}
+
+## Cross-chapter workflow notes
+
+Try editing this paragraph locally in your editor (Neovim / VS Code / Positron) while the browser is viewing Chapter 1 to see Prozen follow your active chapter automatically.
+
+{{< include /_includes/shared-note.qmd >}}

@@ -1,0 +1,5 @@
+::: {.callout-note}
+## Shared Working Note (`_includes/shared-note.qmd`)
+
+This note is included in both **Chapter 1** and **Chapter 2**. Any prose edit you make here updates both chapters simultaneously via Prozen's shared project CRDT!
+:::

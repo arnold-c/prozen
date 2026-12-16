@@ -1,0 +1,9 @@
+# Model Derivations {#sec-appendix}
+
+Differentiating @eq-briere with respect to $T$ yields the thermal optimum $T_{\text{opt}}$ referenced in @sec-intro and parameterized in @tbl-params:
+
+$$
+T_{\text{opt}} = \frac{4 T_{\max} + 3 T_{\min} + \sqrt{16 T_{\max}^2 + 9 T_{\min}^2 - 16 T_{\min} T_{\max}}}{10}
+$$ {#eq-topt}
+
+Notice that $T_{\text{opt}}$ is independent of the vertical scale parameter $c$ [@mordecai2013].

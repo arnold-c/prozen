@@ -1,0 +1,16 @@
+---
+title: "Live Editing Nested Website Pages"
+date: "2026-12-16"
+---
+
+## Nested Routes & Math {#sec-nested}
+
+This post lives at `posts/live-editing/index.qmd`, so Quarto renders it to `posts/live-editing/index.html` and links `../../site_libs/...` back to the site root.
+
+Prozen preserves site-relative navigation links (such as [Home](../../index.qmd) and [About](../../about.qmd)) while enabling instant KaTeX math rendering:
+
+$$
+R_0(T) = \sqrt{\frac{a(T)^2 \, b c(T) \, e^{-\mu(T)/\text{PDR}(T)} \, \text{EFD}(T) \, p_{\text{EA}}(T) \, \text{MDR}(T)}{N r \mu(T)^3}}
+$$ {#eq-r0}
+
+Click this paragraph to edit prose live and watch Idiomorph patch the DOM in place.
