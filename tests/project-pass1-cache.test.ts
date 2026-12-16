@@ -91,6 +91,7 @@ describe("Phase 1.2: Staged Pass-1 project render, Lua per-page sidecars, and si
     try {
       mkdirSync(join(dir, "chapters"), { recursive: true });
       mkdirSync(join(dir, "_extensions", "my-ext"), { recursive: true });
+      mkdirSync(join(dir, "_freeze", "chapters", "01-intro"), { recursive: true });
       mkdirSync(join(dir, "images"), { recursive: true });
       mkdirSync(join(dir, ".quarto", "project-cache"), { recursive: true });
 
@@ -99,6 +100,10 @@ describe("Phase 1.2: Staged Pass-1 project render, Lua per-page sidecars, and si
         "project:\n  type: book\nbook:\n  chapters:\n    - index.qmd\n    - chapters/01-intro.qmd\n",
       );
       writeFileSync(join(dir, ".quarto", "project-cache", "deno-kv-file"), "STALE_KV");
+      writeFileSync(
+        join(dir, "_freeze", "chapters", "01-intro", "execute-results.json"),
+        '{"orig":true}',
+      );
       writeFileSync(join(dir, "_extensions", "my-ext", "ext.yml"), "title: Ext\n");
       writeFileSync(join(dir, "images", "logo.png"), "PNGDATA");
       writeFileSync(join(dir, "index.qmd"), "# Preface\n\nHello.\n");
@@ -124,9 +129,19 @@ describe("Phase 1.2: Staged Pass-1 project render, Lua per-page sidecars, and si
         expect(stagedCh1).toContain(MARKERS.cellStartPrefix);
 
         // Heavy non-page directories are symlinked, while .quarto cache is NEVER symlinked
+        // and _freeze is copied (never symlinked) so Quarto freeze writes stay isolated
         expect(lstatSync(join(staged.stageDir, "_extensions")).isSymbolicLink()).toBe(true);
         expect(lstatSync(join(staged.stageDir, "images")).isSymbolicLink()).toBe(true);
         expect(existsSync(join(staged.stageDir, ".quarto"))).toBe(false);
+        expect(lstatSync(join(staged.stageDir, "_freeze")).isSymbolicLink()).toBe(false);
+        expect(lstatSync(join(staged.stageDir, "_freeze")).isDirectory()).toBe(true);
+        writeFileSync(
+          join(staged.stageDir, "_freeze", "chapters", "01-intro", "execute-results.json"),
+          '{"polluted":true}',
+        );
+        expect(
+          readFileSync(join(dir, "_freeze", "chapters", "01-intro", "execute-results.json"), "utf8"),
+        ).toBe('{"orig":true}');
 
         // Profile overlay configures _prozen_out, sidecar-dir, stage-root, and filter
         const profileText = readFileSync(join(staged.stageDir, "_quarto-prozen.yml"), "utf8");
@@ -276,6 +291,64 @@ describe("Phase 1.2: Staged Pass-1 project render, Lua per-page sidecars, and si
       if (prevCacheEnv === undefined) delete process.env.PROZEN_CACHE_DIR;
       else process.env.PROZEN_CACHE_DIR = prevCacheEnv;
       rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("multi-chapter book with executable Python/R cells and inline expressions preserves per-chapter cell IDs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "prozen-exec-book-"));
+    try {
+      mkdirSync(join(dir, "chapters"), { recursive: true });
+      writeFileSync(
+        join(dir, "_quarto.yml"),
+        "project:\n  type: book\nbook:\n  chapters:\n    - index.qmd\n    - chapters/01-py.qmd\n    - chapters/02-r.qmd\n",
+      );
+      writeFileSync(join(dir, "index.qmd"), "# Preface\n\nOverview.\n");
+      writeFileSync(
+        join(dir, "chapters", "01-py.qmd"),
+        [
+          "# Python Chapter",
+          "",
+          "Value is `{python} 2 + 2`.",
+          "",
+          "```{python}",
+          "#| label: fig-py",
+          "print('plot')",
+          "```",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(dir, "chapters", "02-r.qmd"),
+        [
+          "# R Chapter",
+          "",
+          "Count is `r nrow(mtcars)`.",
+          "",
+          "```{r}",
+          "#| label: fig-r",
+          "plot(mtcars)",
+          "```",
+        ].join("\n"),
+      );
+
+      const info = inspectQuartoProject(dir, { skipQuartoCli: true })!;
+      const shadow = buildProjectShadow(info);
+
+      const pyShadow = shadow.pages["chapters/01-py.html"]!.shadow;
+      const rShadow = shadow.pages["chapters/02-r.html"]!.shadow;
+
+      expect(Object.values(pyShadow.cells)).toHaveLength(1);
+      expect(Object.values(pyShadow.cells)[0]!.file).toBe("chapters/01-py.qmd");
+      expect(Object.values(pyShadow.cells)[0]!.lang).toBe("python");
+      expect(Object.values(pyShadow.inlineSources)).toEqual(["2 + 2"]);
+      expect(pyShadow.knitrInlineR).toBe(false);
+
+      expect(Object.values(rShadow.cells)).toHaveLength(1);
+      expect(Object.values(rShadow.cells)[0]!.file).toBe("chapters/02-r.qmd");
+      expect(Object.values(rShadow.cells)[0]!.lang).toBe("r");
+      expect(Object.values(rShadow.inlineSources)).toEqual(["nrow(mtcars)"]);
+      expect(rShadow.knitrInlineR).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -1467,6 +1467,10 @@ export function stageQuartoProject(
       if (st.isDirectory()) {
         if (materializedDirs.has(childRel)) {
           populateDir(childRel);
+        } else if (relDir === "" && name === "_freeze") {
+          // Copy `_freeze/` instead of symlinking so Quarto can read existing freeze caches
+          // without ever writing instrumented `prozen:region-*` markers back into the user's repo.
+          cpSync(srcAbs, dstAbs, { recursive: true });
         } else {
           symlinkOrCopy(srcAbs, dstAbs, true);
         }
