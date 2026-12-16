@@ -34,7 +34,11 @@ svg = """
   <text x="300" y="246" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#0f172a">Temperature (°C)</text>
 </svg>
 """
-display("image/svg+xml", svg)
+struct RawSVG
+    data::String
+end
+Base.show(io::IO, ::MIME"image/svg+xml", s::RawSVG) = write(io, s.data)
+RawSVG(svg)
 ```
 
-Try editing this paragraph live in the browser — `@fig-sim` and the inline Julia outputs above remain intact without re-running Julia. See @sec-summary and @tbl-summary in Chapter 2 for the summary table.
+Try editing this paragraph live in the browser this is an edit in the browser — `@fig-sim` and the inline Julia outputs above remain intact without re-running Julia. See @sec-summary and @tbl-summary in Chapter 2 for the summary table.

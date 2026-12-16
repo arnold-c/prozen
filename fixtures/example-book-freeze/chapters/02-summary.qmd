@@ -14,9 +14,10 @@ Building on the curve in @sec-simulation (@fig-sim), the table below summarizes 
 #| echo: false
 #| label: tbl-summary
 #| tbl-cap: "Evaluated suitability across sample temperatures."
+using Markdown
 rows = ["| $(t)°C | $(round(briere(t); digits = 4)) |" for t in sample_temps]
 md = "| Temperature | Suitability |\n|:-----------:|:-----------:|\n" * join(rows, "\n")
-display("text/markdown", md)
+Markdown.parse(md)
 ```
 
 Editing this prose updates immediately, while modifying the `sample_temps` array and clicking **`Re-sync Page`** refreshes only this chapter.
