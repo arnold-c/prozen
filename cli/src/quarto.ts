@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import YAML from "yaml";
@@ -23,7 +23,13 @@ import {
   scanInlineExecutions,
   splitByIncludes,
 } from "@prozen/shared";
-import { loadPass1Cache, savePass1Cache } from "./cache.ts";
+import {
+  loadPass1Cache,
+  loadProjectPass1Cache,
+  savePass1Cache,
+  saveProjectPass1Cache,
+  updateProjectPageInCache,
+} from "./cache.ts";
 
 export interface ShadowBuildResult {
   shadowContent: string;
@@ -1346,4 +1352,542 @@ export async function runQuartoPass1(options: RunPass1Options): Promise<QuartoPa
     cleanupPaths: [shadowHtmlPath, shadowFilesDir],
     durationMs: Math.round(performance.now() - started),
   };
+}
+
+export function sidecarFilenameForSource(sourceFile: string): string {
+  return `${sourceFile.replace(/\\/g, "/").replace(/^\/+/, "").replace(/[/:\\]/g, "__")}.json`;
+}
+
+export interface StagedQuartoProject {
+  stageDir: string;
+  stageOutDir: string;
+  sidecarDir: string;
+  filterPath: string;
+  profileName: string;
+  cleanup: () => void;
+}
+
+function symlinkOrCopy(src: string, dest: string, isDir: boolean): void {
+  try {
+    symlinkSync(src, dest, isDir ? "junction" : "file");
+  } catch {
+    cpSync(src, dest, { recursive: isDir });
+  }
+}
+
+/**
+ * Create an isolated staging copy of a Quarto website/book project where non-page assets
+ * (`_extensions`, `_freeze`, data, CSS, images) are symlinked and every renderable `.qmd`
+ * page is written with Prozen's pre-execution region/cell/inline instrumentation.
+ */
+export function stageQuartoProject(
+  projectShadow: ProjectShadowBuildResult,
+  options: {
+    luaFilterContent: string;
+    stageDir?: string;
+    sidecarDir?: string;
+  },
+): StagedQuartoProject {
+  const stamp = `${process.pid}-${Date.now().toString(36)}`;
+  const stageDir = options.stageDir ? resolve(options.stageDir) : join(tmpdir(), `prozen-stage-${stamp}`);
+  const sidecarDir = options.sidecarDir ? resolve(options.sidecarDir) : join(tmpdir(), `prozen-sidecars-${stamp}`);
+  const stageOutRel = "_prozen_out";
+  const stageOutDir = join(stageDir, stageOutRel);
+  const filterPath = join(stageDir, ".prozen-filter.lua");
+  const profileName = "prozen";
+
+  mkdirSync(stageDir, { recursive: true });
+  mkdirSync(sidecarDir, { recursive: true });
+
+  const projectDir = resolve(projectShadow.project.projectDir);
+  const realOutDirAbs = resolve(projectDir, projectShadow.project.outputDirRel);
+
+  // Map every page's relative POSIX path -> instrumented shadow content
+  const instrumentedByRel = new Map<string, string>();
+  // Track every directory (relative to projectDir, "" for root) that contains a staged .qmd page
+  const materializedDirs = new Set<string>([""]);
+
+  for (const entry of Object.values(projectShadow.pages)) {
+    const rel = entry.sourceFile.replace(/\\/g, "/").replace(/^\/+/, "");
+    instrumentedByRel.set(rel, entry.shadow.shadowContent);
+    const parts = rel.split("/");
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i]!;
+      materializedDirs.add(cur);
+    }
+  }
+
+  const skipNames = new Set([
+    ".git",
+    ".jj",
+    stageOutRel,
+    `_quarto-${profileName}.yml`,
+    ".prozen-filter.lua",
+  ]);
+
+  const populateDir = (relDir: string) => {
+    const srcDir = relDir ? join(projectDir, relDir) : projectDir;
+    const dstDir = relDir ? join(stageDir, relDir) : stageDir;
+    mkdirSync(dstDir, { recursive: true });
+
+    let entries: string[];
+    try {
+      entries = readdirSync(srcDir);
+    } catch {
+      return;
+    }
+
+    for (const name of entries) {
+      if (skipNames.has(name) || name.startsWith("prozen-shadow-")) continue;
+      const srcAbs = join(srcDir, name);
+      if (resolve(srcAbs) === realOutDirAbs) continue;
+
+      const childRel = relDir ? `${relDir}/${name}` : name;
+      const dstAbs = join(dstDir, name);
+
+      if (instrumentedByRel.has(childRel)) {
+        writeFileSync(dstAbs, instrumentedByRel.get(childRel)!, "utf8");
+        continue;
+      }
+
+      let st;
+      try {
+        st = statSync(srcAbs);
+      } catch {
+        continue;
+      }
+
+      if (st.isDirectory()) {
+        if (materializedDirs.has(childRel)) {
+          populateDir(childRel);
+        } else {
+          symlinkOrCopy(srcAbs, dstAbs, true);
+        }
+      } else {
+        symlinkOrCopy(srcAbs, dstAbs, false);
+      }
+    }
+  };
+
+  populateDir("");
+
+  // Write bundled Lua filter and Quarto profile overlay
+  writeFileSync(filterPath, options.luaFilterContent, "utf8");
+  const targetFormat = projectShadow.project.targetFormat || "html";
+  const profileObj: Record<string, unknown> = {
+    project: {
+      "output-dir": stageOutRel,
+    },
+    "embed-resources": false,
+    "self-contained": false,
+    "prozen-sidecar-dir": sidecarDir,
+    "prozen-stage-root": stageDir,
+    filters: [filterPath],
+    format: {
+      [targetFormat]: {
+        "embed-resources": false,
+        "self-contained": false,
+      },
+    },
+  };
+  writeFileSync(join(stageDir, `_quarto-${profileName}.yml`), YAML.stringify(profileObj), "utf8");
+
+  return {
+    stageDir,
+    stageOutDir,
+    sidecarDir,
+    filterPath,
+    profileName,
+    cleanup: () => {
+      cleanupPathsList([stageDir, sidecarDir]);
+    },
+  };
+}
+
+export interface RunProjectPass1Options {
+  project: QuartoProjectInfo;
+  luaFilterContent: string;
+  extraQuartoArgs?: string[];
+  quartoBin?: string;
+  useCache?: boolean;
+  forceRender?: boolean;
+  /** Reuse an already-rendered `_site` / `_book` directory without invoking Quarto */
+  reuseSiteDir?: string;
+  onLog?: (line: string) => void;
+}
+
+export interface QuartoProjectPass1Result {
+  projectShadow: ProjectShadowBuildResult;
+  /** Directory containing the rendered output site (`index.html`, `site_libs/`, `*_files/`, etc.) */
+  siteDir: string;
+  /** Route -> rendered Pass-1 HTML content */
+  pagesHtml: Record<string, string>;
+  /** Route -> parsed Lua filter sidecar (null when reused without sidecars) */
+  sidecars: Record<string, LuaFilterSidecar | null>;
+  fromCache: boolean;
+  renderedAtMs: number;
+  pageRenderedAtMs: Record<string, number>;
+  cleanupPaths: string[];
+  durationMs: number;
+}
+
+function readSidecarSafe(sidecarPath: string): LuaFilterSidecar | null {
+  if (!existsSync(sidecarPath)) return null;
+  try {
+    return JSON.parse(readFileSync(sidecarPath, "utf8")) as LuaFilterSidecar;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Execute Pass 1 for a whole Quarto website/book project.
+ * Supports `--reuse-site`, persistent site-level Pass-1 caching, or fresh staged `quarto render`.
+ */
+export async function runQuartoProjectPass1(
+  options: RunProjectPass1Options,
+): Promise<QuartoProjectPass1Result> {
+  const started = performance.now();
+  const projectShadow = buildProjectShadow(options.project);
+  const usePersistentCache = options.useCache !== false;
+
+  if (options.reuseSiteDir) {
+    const resolvedSite = resolve(options.reuseSiteDir);
+    if (!existsSync(resolvedSite)) {
+      throw new Error(`--reuse-site directory not found: ${resolvedSite}`);
+    }
+    const pagesHtml: Record<string, string> = {};
+    const sidecars: Record<string, LuaFilterSidecar | null> = {};
+    const pageRenderedAtMs: Record<string, number> = {};
+    let maxMtime = 0;
+
+    for (const route of projectShadow.pageOrder) {
+      const htmlPath = join(resolvedSite, route);
+      if (!existsSync(htmlPath)) {
+        throw new Error(
+          `Expected rendered page "${route}" not found in --reuse-site directory: ${resolvedSite}`,
+        );
+      }
+      pagesHtml[route] = readFileSync(htmlPath, "utf8");
+      sidecars[route] = null;
+      let mtime = Date.now();
+      try {
+        mtime = statSync(htmlPath).mtimeMs;
+      } catch {
+        // Fallback to now
+      }
+      pageRenderedAtMs[route] = mtime;
+      if (mtime > maxMtime) maxMtime = mtime;
+    }
+
+    return {
+      projectShadow,
+      siteDir: resolvedSite,
+      pagesHtml,
+      sidecars,
+      fromCache: false,
+      renderedAtMs: maxMtime || Date.now(),
+      pageRenderedAtMs,
+      cleanupPaths: [],
+      durationMs: Math.round(performance.now() - started),
+    };
+  }
+
+  if (usePersistentCache && !options.forceRender) {
+    const cached = loadProjectPass1Cache(options.project.projectDir, projectShadow.pageOrder);
+    if (cached) {
+      return {
+        projectShadow,
+        siteDir: cached.siteDir,
+        pagesHtml: cached.pagesHtml,
+        sidecars: cached.sidecars,
+        fromCache: true,
+        renderedAtMs: cached.renderedAtMs,
+        pageRenderedAtMs: cached.pageRenderedAtMs,
+        cleanupPaths: [],
+        durationMs: Math.round(performance.now() - started),
+      };
+    }
+  }
+
+  const staged = stageQuartoProject(projectShadow, {
+    luaFilterContent: options.luaFilterContent,
+  });
+
+  const quartoBin = options.quartoBin ?? "quarto";
+  const args = [
+    quartoBin,
+    "render",
+    staged.stageDir,
+    "--profile",
+    staged.profileName,
+    ...(options.extraQuartoArgs ?? []),
+  ];
+
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(args, {
+      cwd: staged.stageDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    staged.cleanup();
+    throw new Error(
+      `Failed to spawn '${quartoBin}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const [stdoutText, stderrText, exitCode] = await Promise.all([
+    typeof proc.stdout === "object" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+    typeof proc.stderr === "object" && proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+    proc.exited,
+  ]);
+
+  if (options.onLog && stderrText.trim()) {
+    options.onLog(stderrText.trim());
+  }
+
+  if (exitCode !== 0) {
+    staged.cleanup();
+    const detail = (stderrText || stdoutText || `exit code ${exitCode}`).trim();
+    throw new Error(`quarto render project failed (exit ${exitCode}):\n${detail}`);
+  }
+
+  const pagesHtml: Record<string, string> = {};
+  const sidecars: Record<string, LuaFilterSidecar | null> = {};
+
+  for (const route of projectShadow.pageOrder) {
+    const entry = projectShadow.pages[route]!;
+    const htmlPath = join(staged.stageOutDir, route);
+    if (!existsSync(htmlPath)) {
+      staged.cleanup();
+      throw new Error(
+        `quarto project render succeeded but expected page "${route}" was not found in ${staged.stageOutDir}`,
+      );
+    }
+    pagesHtml[route] = readFileSync(htmlPath, "utf8");
+    sidecars[route] = readSidecarSafe(
+      join(staged.sidecarDir, sidecarFilenameForSource(entry.sourceFile)),
+    );
+  }
+
+  if (usePersistentCache) {
+    const saved = saveProjectPass1Cache(options.project.projectDir, {
+      projectType: options.project.projectType,
+      outputDirRel: options.project.outputDirRel,
+      siteSrcDir: staged.stageOutDir,
+      pageOrder: projectShadow.pageOrder,
+      sidecars,
+      moveSiteDir: true,
+    });
+    staged.cleanup();
+    const pageRenderedAtMs: Record<string, number> = {};
+    for (const r of projectShadow.pageOrder) pageRenderedAtMs[r] = saved.renderedAtMs;
+    return {
+      projectShadow,
+      siteDir: saved.siteDir,
+      pagesHtml,
+      sidecars,
+      fromCache: false,
+      renderedAtMs: saved.renderedAtMs,
+      pageRenderedAtMs,
+      cleanupPaths: [],
+      durationMs: Math.round(performance.now() - started),
+    };
+  }
+
+  const tempSiteDir = join(tmpdir(), `prozen-site-${process.pid}-${Date.now().toString(36)}`);
+  moveDirSafe(staged.stageOutDir, tempSiteDir);
+  staged.cleanup();
+  const now = Date.now();
+  const pageRenderedAtMs: Record<string, number> = {};
+  for (const r of projectShadow.pageOrder) pageRenderedAtMs[r] = now;
+
+  return {
+    projectShadow,
+    siteDir: tempSiteDir,
+    pagesHtml,
+    sidecars,
+    fromCache: false,
+    renderedAtMs: now,
+    pageRenderedAtMs,
+    cleanupPaths: [tempSiteDir],
+    durationMs: Math.round(performance.now() - started),
+  };
+}
+
+export interface RunProjectPageResyncResult {
+  route: string;
+  pageEntry: PageShadowEntry;
+  htmlContent: string;
+  sidecar: LuaFilterSidecar | null;
+  renderedAtMs: number;
+  durationMs: number;
+}
+
+/**
+ * Incrementally re-render a single page inside a Quarto website/book project without
+ * re-executing unrelated chapters/pages.
+ */
+export async function runQuartoProjectPageResync(
+  project: QuartoProjectInfo,
+  route: string,
+  options: {
+    luaFilterContent: string;
+    siteDir: string;
+    useCache?: boolean;
+    quartoBin?: string;
+    extraQuartoArgs?: string[];
+    onLog?: (line: string) => void;
+  },
+): Promise<RunProjectPageResyncResult> {
+  const started = performance.now();
+  const projectShadow = buildProjectShadow(project);
+  const pageEntry = projectShadow.pages[route];
+  if (!pageEntry) {
+    throw new Error(`Cannot resync unknown project route "${route}"`);
+  }
+
+  const staged = stageQuartoProject(projectShadow, {
+    luaFilterContent: options.luaFilterContent,
+  });
+
+  const quartoBin = options.quartoBin ?? "quarto";
+  const targetStagedQmd = join(staged.stageDir, pageEntry.sourceFile);
+  const args = [
+    quartoBin,
+    "render",
+    targetStagedQmd,
+    "--profile",
+    staged.profileName,
+    ...(options.extraQuartoArgs ?? []),
+  ];
+
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(args, {
+      cwd: staged.stageDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    staged.cleanup();
+    throw new Error(
+      `Failed to spawn '${quartoBin}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const [stdoutText, stderrText, exitCode] = await Promise.all([
+    typeof proc.stdout === "object" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+    typeof proc.stderr === "object" && proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+    proc.exited,
+  ]);
+
+  if (options.onLog && stderrText.trim()) {
+    options.onLog(stderrText.trim());
+  }
+
+  if (exitCode !== 0) {
+    staged.cleanup();
+    const detail = (stderrText || stdoutText || `exit code ${exitCode}`).trim();
+    throw new Error(`quarto page resync failed for "${route}" (exit ${exitCode}):\n${detail}`);
+  }
+
+  const htmlOutPath = join(staged.stageOutDir, route);
+  if (!existsSync(htmlOutPath)) {
+    staged.cleanup();
+    throw new Error(`quarto page resync succeeded but "${route}" was not found in ${staged.stageOutDir}`);
+  }
+
+  const htmlContent = readFileSync(htmlOutPath, "utf8");
+  const sidecar = readSidecarSafe(
+    join(staged.sidecarDir, sidecarFilenameForSource(pageEntry.sourceFile)),
+  );
+
+  // Sync rendered per-page `_files/` assets (e.g. `chapters/01-intro_files/`) into active siteDir / cache
+  const routeWithoutExt = route.replace(/\.html$/i, "");
+  const pageFilesRel = `${routeWithoutExt}_files`;
+  const pageFilesSrc = join(staged.stageOutDir, pageFilesRel);
+  const hasPageFiles = existsSync(pageFilesSrc);
+
+  let renderedAtMs = Date.now();
+  if (options.useCache !== false) {
+    const updated = updateProjectPageInCache(project.projectDir, {
+      route,
+      htmlContent,
+      sidecar,
+      extraAssetSrcDir: hasPageFiles ? pageFilesSrc : null,
+      extraAssetRelDir: hasPageFiles ? pageFilesRel : null,
+    });
+    if (updated) renderedAtMs = updated.renderedAtMs;
+  } else {
+    const destHtml = join(options.siteDir, route);
+    mkdirSync(dirname(destHtml), { recursive: true });
+    writeFileSync(destHtml, htmlContent, "utf8");
+    if (hasPageFiles) {
+      const destFiles = join(options.siteDir, pageFilesRel);
+      rmSync(destFiles, { recursive: true, force: true });
+      mkdirSync(dirname(destFiles), { recursive: true });
+      cpSync(pageFilesSrc, destFiles, { recursive: true });
+    }
+  }
+
+  staged.cleanup();
+  return {
+    route,
+    pageEntry,
+    htmlContent,
+    sidecar,
+    renderedAtMs,
+    durationMs: Math.round(performance.now() - started),
+  };
+}
+
+/**
+ * Run a real full Quarto project render (`quarto render <projectDir>` or custom `--render-cmd`).
+ */
+export async function runFullQuartoProjectRender(options: {
+  projectDir: string;
+  renderCmd?: string;
+  quartoBin?: string;
+  extraQuartoArgs?: string[];
+  onLog?: (line: string) => void;
+}): Promise<{ durationMs: number }> {
+  const started = performance.now();
+  const projectAbs = resolve(options.projectDir);
+  let cmd: string[];
+  if (options.renderCmd && options.renderCmd.trim()) {
+    cmd =
+      process.platform === "win32"
+        ? ["cmd", "/c", options.renderCmd]
+        : ["sh", "-c", options.renderCmd];
+  } else {
+    const quartoBin = options.quartoBin ?? "quarto";
+    cmd = [quartoBin, "render", projectAbs, ...(options.extraQuartoArgs ?? [])];
+  }
+
+  const proc = Bun.spawn(cmd, {
+    cwd: projectAbs,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdoutText, stderrText, exitCode] = await Promise.all([
+    typeof proc.stdout === "object" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+    typeof proc.stderr === "object" && proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+    proc.exited,
+  ]);
+
+  if (options.onLog && stderrText.trim()) {
+    options.onLog(stderrText.trim());
+  }
+
+  if (exitCode !== 0) {
+    const detail = (stderrText || stdoutText || `exit code ${exitCode}`).trim();
+    throw new Error(`Full project render failed (exit ${exitCode}):\n${detail}`);
+  }
+
+  return { durationMs: Math.round(performance.now() - started) };
 }
