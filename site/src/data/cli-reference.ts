@@ -76,6 +76,20 @@ export const SHARED_PASS1_OPTIONS: CliOption[] = [
       "Attach to or upload an existing rendered HTML file instead of running Pass 1. If `[path]` is omitted, looks for `<document>.html` beside `<document.qmd>`.",
   },
   {
+    flags: "--reuse-site",
+    arg: "<dir>",
+    description:
+      "Reuse an already-rendered Quarto website or book output directory (e.g. `_site` or `_book`) instead of running Pass 1.",
+  },
+  {
+    flags: "--project",
+    description: "Force multi-page Quarto website/book project mode.",
+  },
+  {
+    flags: "--single",
+    description: "Force single-document mode even when targeting a `.qmd` inside a Quarto website or book project.",
+  },
+  {
     flags: "--no-cache",
     description: "Disable persistent on-disk Pass-1 caching for this invocation.",
   },
@@ -169,16 +183,18 @@ export const CLI_COMMANDS: CliCommandDoc[] = [
   // =========================================================================
   {
     id: "preview",
-    name: "prozen <document.qmd>",
-    shortLabel: "prozen <doc>",
+    name: "prozen <document.qmd|project-dir>",
+    shortLabel: "prozen <doc|dir>",
     category: "preview",
     summary:
-      "Start the local Pass-1 + live Yjs CRDT prose preview server for a Quarto HTML document.",
-    usage: ["prozen <document.qmd> [options] [-- <quarto render args...>]"],
+      "Start the local Pass-1 + live Yjs CRDT prose preview server for a Quarto HTML document, website, or book.",
+    usage: ["prozen <document.qmd|project-dir> [options] [-- <quarto render args...>]"],
     notes: [
+      "Pass a single `.qmd`, a Quarto website/book project directory, or `_quarto.yml`. Opening a chapter `.qmd` inside a `website` or `book` automatically enables project mode and opens at that chapter's route (use `--single` to override).",
       "Reuses the persistent Pass-1 cache when available and automatically queues any `.qmd` edits saved since the cached render.",
+      "In multi-page projects, the status pill provides separate **Re-sync Page** (fast incremental single-page render) and **Re-sync Book/Site** (full project rebuild) buttons, watches `_quarto.yml`, and isolates `_freeze/` and `.quarto/` in an ephemeral staging copy.",
       "Edits made in the browser CodeMirror 6 editor write back to disk and merge live with external editors (Neovim, Positron/VS Code, Zed).",
-      "Built-in browser autocomplete suggests `@` citations & cross-references (`sec-`, `fig-`, `tbl-`, `eq-`), `](#` custom HTML `id=*` anchors & fragment targets, `[^` footnotes across `{{< include >}}` files, and `\\` KaTeX equation commands/symbols inside `$...$` / `$$...$$`.",
+      "Built-in browser autocomplete suggests `@` citations & cross-references (`sec-`, `fig-`, `tbl-`, `eq-`) across includes and book chapters, `](#` custom HTML `id=*` anchors & fragment targets, `[^` footnotes, and `\\` KaTeX equation commands/symbols inside `$...$` / `$$...$$`.",
       "If default port 4343 is busy and `--port` was not passed explicitly, Prozen automatically binds a free port.",
     ],
     optionGroups: [
@@ -223,6 +239,9 @@ export const CLI_COMMANDS: CliCommandDoc[] = [
     ],
     sharedGroups: ["pass1"],
     examples: `prozen paper.qmd -o
+prozen my-book/ -o
+prozen my-book/chapters/02-methods.qmd -o
+prozen my-site/ --reuse-site my-site/_site
 prozen paper.qmd --port 4500 --no-edit
 prozen paper.qmd --render --cache-loc adjacent
 prozen paper.qmd --full-render --render-cmd "quarto render paper.qmd"
