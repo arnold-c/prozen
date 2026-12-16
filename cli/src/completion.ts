@@ -133,7 +133,7 @@ const FILE_FLAGS = new Set([
   "--age-recipient",
 ]);
 
-const DIR_FLAGS = new Set(["--data-dir", "--out-dir"]);
+const DIR_FLAGS = new Set(["--data-dir", "--out-dir", "--reuse-site"]);
 
 const RELAY_SECRETS_ACTIONS: CompletionCandidate[] = [
   { value: "status", description: "Show current relay secrets configuration" },

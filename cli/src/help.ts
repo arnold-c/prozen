@@ -248,6 +248,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       ],
       examples: [
         "prozen paper.qmd -o                           # local live prose preview",
+        "prozen my-book/ -o                            # preview whole Quarto book or website",
         "prozen publish paper.qmd --editors a@uni.edu  # share via Zero Trust Access",
         "prozen update paper.qmd --render              # refresh plots/tables, keep prose",
         "prozen pull paper.qmd --all-branches          # pull all branches to jj/git",
@@ -258,7 +259,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
     publish: {
       title: "prozen publish",
       summary: "Render locally and create a new Prozen Relay session (Pass-1 HTML, assets, prose, and access policy)",
-      usage: ["prozen publish <document.qmd> [options] [-- <quarto render args...>]"],
+      usage: ["prozen publish <document.qmd|project-dir> [options] [-- <quarto render args...>]"],
       notes: [
         "Creates a new session. To refresh an already-published session, run 'prozen update <document.qmd|sessionId>'.",
         "If an active session already exists for the document, pass --new to create a separate isolated session.",
@@ -314,7 +315,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
     update: {
       title: "prozen update",
       summary: "Refresh Pass-1 HTML, assets, and computations on an existing session while preserving collaborator prose",
-      usage: ["prozen update <document.qmd|sessionId> [options] [-- <quarto render args...>]"],
+      usage: ["prozen update <document.qmd|project-dir|sessionId> [options] [-- <quarto render args...>]"],
       notes: [
         "Preserves collaborator prose edits, comments, and access permissions by default (3-way merges non-conflicting host .qmd changes).",
         "Pass --overwrite to sync local .qmd files onto the target branch (non-destructive: auto-checkpoints prior remote state first).",
@@ -380,7 +381,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
     pull: {
       title: "prozen pull",
       summary: "Download, locally verify prose-only invariant, and 3-way merge remote edits",
-      usage: ["prozen pull <document.qmd|sessionId> [options]"],
+      usage: ["prozen pull <document.qmd|project-dir|sessionId> [options]"],
       notes: ["Works even after 'prozen revoke'. If multiple sessions exist for a file, pass the session ID from 'prozen ls'."],
       sections: [
         {

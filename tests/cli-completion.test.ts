@@ -66,8 +66,16 @@ describe("CLI shell autocomplete", () => {
     expect(previewFlags).toContain("--port");
     expect(previewFlags).toContain("--render");
     expect(previewFlags).toContain("--cache-loc");
+    expect(previewFlags).toContain("--project");
+    expect(previewFlags).toContain("--single");
+    expect(previewFlags).toContain("--reuse-site");
     expect(previewFlags).not.toContain("--editors");
     expect(previewFlags).not.toContain("--skip-bucket");
+
+    // --reuse-site completes directories on preview, publish, and update
+    expect(completeCommandLine(["my-book", "--reuse-site", ""]).directive).toBe("dir");
+    expect(completeCommandLine(["publish", "my-book", "--reuse-site", ""]).directive).toBe("dir");
+    expect(completeCommandLine(["update", "my-book", "--reuse-site", ""]).directive).toBe("dir");
 
     // Non-repeatable flag already used should not repeat
     const afterRender = completeCommandLine(["paper.qmd", "--render", "--"]).candidates.map((c) => c.value);
