@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
-import { basename, extname, resolve, sep } from "node:path";
+import { basename, dirname, extname, posix, resolve, sep } from "node:path";
 import type { ServerWebSocket } from "bun";
 import {
   type ClientToServerMessage,
   type PreviewManifest,
   type ServerToClientMessage,
+  normalizePageRoute,
 } from "@prozen/shared";
 import { CrdtDocumentStore } from "./crdt-store.ts";
 import { canonicalPath } from "./lockfile.ts";
@@ -19,6 +20,18 @@ export interface BundledAssets {
   getKatexFont: (fontFile: string) => Uint8Array<ArrayBuffer> | null;
 }
 
+export interface ProjectPageRuntime {
+  route: string;
+  sourceFile: string;
+  htmlContent: string;
+  manifest: PreviewManifest;
+}
+
+export interface ResyncRequestOptions {
+  page?: string;
+  fullProject?: boolean;
+}
+
 export interface ResyncOutput {
   htmlContent: string;
   manifest: PreviewManifest;
@@ -26,7 +39,13 @@ export interface ResyncOutput {
   watchedQmdFiles: string[];
   watchedBibFiles: string[];
   cacheDir?: string | null;
+  siteDir?: string | null;
   serveRoot?: string;
+  /** Optional multi-page project state after a full or partial resync */
+  pages?: Record<string, ProjectPageRuntime>;
+  defaultRoute?: string;
+  /** When set, indicates only this single page was incrementally re-rendered */
+  resyncedPage?: string;
 }
 
 export interface DevServerOptions {
@@ -38,12 +57,18 @@ export interface DevServerOptions {
   watchedQmdFiles: string[];
   watchedBibFiles: string[];
   cacheDir?: string | null;
+  /** Rendered output directory (`_site` / `_book` / cache `site/`) for multi-page Quarto projects */
+  siteDir?: string | null;
+  /** Multi-page route table keyed by normalized route (e.g. "index.html", "chapters/01.html") */
+  pages?: Record<string, ProjectPageRuntime>;
+  /** Default landing route for multi-page projects (defaults to "index.html") */
+  defaultRoute?: string;
   /** Outermost safe root (e.g. git repo root) for serving `../../` relative assets */
   serveRoot?: string;
   /** Optional `.qmd` patches for files modified on disk since a cached Pass-1 render */
   initialPatches?: Array<{ file: string; content: string }>;
   assets: BundledAssets;
-  onResync: () => Promise<ResyncOutput>;
+  onResync: (req?: ResyncRequestOptions) => Promise<ResyncOutput>;
   /** Optional real full Quarto render (writes real output HTML / runs --render-cmd) */
   onFullRender?: () => Promise<{ durationMs: number }>;
   enableWatcher?: boolean;
@@ -59,10 +84,12 @@ interface WsData {
   role: "browser" | "editor" | "unknown";
   editorName?: string;
   crdt: boolean;
+  pageRoute?: string;
 }
 
 interface SsePeer {
   id: number;
+  pageRoute?: string;
   sendEvent: (event: string, data: string) => void;
   close: () => void;
 }
@@ -99,18 +126,40 @@ function mimeFor(filePath: string): string {
   return MIME_TYPES[extname(filePath).toLowerCase()] ?? "application/octet-stream";
 }
 
+export interface InjectClientOptions {
+  /** Normalized site route for multi-page projects (e.g. "chapters/01-intro.html") */
+  pageRoute?: string;
+  /** Project root directory for multi-page sites so in-site `../` links stay site-relative */
+  projectDir?: string;
+}
+
+function escapeAttr(val: string): string {
+  return val
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 /**
  * Rewrite `../` parent-relative `src`/`href` URLs (e.g. `../../pipelines/plot.png`,
  * `../paper/paper.css`) into `/__prozen/repo/<path-from-serveRoot>` so Chrome does not
  * clamp `../` away when viewing the document at `/`.
+ *
+ * In multi-page project mode (`pageRoute` + `projectDir`), `../` links that stay inside
+ * `projectDir` (such as `../site_libs/quarto.js` or `../index.html` from `chapters/01.html`)
+ * are preserved intact so the browser resolves them natively against the site root.
  */
 export function rewriteParentRelativeUrls(
   html: string,
   docDir: string,
   serveRoot: string,
+  options?: InjectClientOptions,
 ): string {
   const rootAbs = resolve(serveRoot);
-  const isInsideRoot = (p: string) => p === rootAbs || p.startsWith(rootAbs + sep);
+  const projectAbs = options?.projectDir ? resolve(options.projectDir) : null;
+  const routeDir = options?.pageRoute ? posix.dirname(options.pageRoute) : null;
+  const isInside = (base: string, p: string) => p === base || p.startsWith(base + sep);
 
   return html.replace(
     /(\b(?:src|href|poster|data-src)\s*=\s*)(["'])(\.\.\/[^"']*)\2/gi,
@@ -126,8 +175,19 @@ export function rewriteParentRelativeUrls(
         decoded = pathPart;
       }
 
+      // If in a nested project page, check whether the relative URL stays within the site root
+      if (projectAbs && routeDir && routeDir !== ".") {
+        const siteResolved = posix.normalize(posix.join(routeDir, decoded));
+        if (!siteResolved.startsWith("../") && siteResolved !== "..") {
+          return full;
+        }
+      }
+
       const abs = resolve(docDir, decoded);
-      if (!isInsideRoot(abs)) {
+      if (!isInside(rootAbs, abs)) {
+        return full;
+      }
+      if (projectAbs && isInside(projectAbs, abs)) {
         return full;
       }
       const rel = toPosixRel(rootAbs, abs);
@@ -138,14 +198,16 @@ export function rewriteParentRelativeUrls(
 
 /**
  * Inject Prozen client script + CSS (and KaTeX stylesheet if not already present)
- * right before `</body>`.
+ * right before `</body>`, plus optional `<meta name="prozen-page">` for multi-page projects.
  */
 export function injectClientRuntime(
   html: string,
   docDir?: string,
   serveRoot?: string,
+  options?: InjectClientOptions,
 ): string {
-  const rewritten = docDir && serveRoot ? rewriteParentRelativeUrls(html, docDir, serveRoot) : html;
+  const rewritten =
+    docDir && serveRoot ? rewriteParentRelativeUrls(html, docDir, serveRoot, options) : html;
   const needsKatexCss = !/katex(?:\.min)?\.css/i.test(rewritten);
   const tags = [
     needsKatexCss ? `<link rel="stylesheet" href="/__prozen/katex/katex.min.css" />` : "",
@@ -155,11 +217,22 @@ export function injectClientRuntime(
     .filter(Boolean)
     .join("\n");
 
-  const closeBodyIdx = rewritten.lastIndexOf("</body>");
-  if (closeBodyIdx !== -1) {
-    return rewritten.slice(0, closeBodyIdx) + "\n" + tags + "\n" + rewritten.slice(closeBodyIdx);
+  let out = rewritten;
+  if (options?.pageRoute) {
+    const pageMeta = `<meta name="prozen-page" content="${escapeAttr(options.pageRoute)}" />`;
+    const headIdx = out.indexOf("</head>");
+    if (headIdx !== -1) {
+      out = out.slice(0, headIdx) + "\n" + pageMeta + "\n" + out.slice(headIdx);
+    } else {
+      out = pageMeta + "\n" + out;
+    }
   }
-  return rewritten + "\n" + tags + "\n";
+
+  const closeBodyIdx = out.lastIndexOf("</body>");
+  if (closeBodyIdx !== -1) {
+    return out.slice(0, closeBodyIdx) + "\n" + tags + "\n" + out.slice(closeBodyIdx);
+  }
+  return out + "\n" + tags + "\n";
 }
 
 export class ProzenServer {
@@ -173,24 +246,28 @@ export class ProzenServer {
 
   private htmlContent: string;
   private manifest: PreviewManifest;
+  private pages: Map<string, ProjectPageRuntime> | null = null;
+  private defaultRoute = "index.html";
   private cacheDir: string | null;
+  private siteDir: string | null;
   private serveRoot: string;
   private initialPatches = new Map<string, string>();
   private watchedQmdCanonical = new Map<string, string>(); // canonicalAbs -> relPosix
   private watchedBibFiles: string[];
   private assets: BundledAssets;
-  private onResync: () => Promise<ResyncOutput>;
+  private onResync: (req?: ResyncRequestOptions) => Promise<ResyncOutput>;
   private onFullRender?: () => Promise<{ durationMs: number }>;
   private onLog: (msg: string) => void;
 
   private syncing = false;
-  private pendingResync = false;
+  private pendingResync: ResyncRequestOptions | null = null;
   private rendering = false;
 
   constructor(options: DevServerOptions) {
     this.htmlContent = options.htmlContent;
     this.manifest = options.manifest;
     this.cacheDir = options.cacheDir ?? null;
+    this.siteDir = options.siteDir ?? null;
     this.serveRoot = resolve(options.serveRoot ?? options.manifest.projectDir);
     this.watchedBibFiles = options.watchedBibFiles;
     this.assets = options.assets;
@@ -199,6 +276,19 @@ export class ProzenServer {
     this.onLog = options.onLog ?? (() => {});
     this.browserEdit = options.browserEdit !== false;
 
+    if (options.pages && Object.keys(options.pages).length > 0) {
+      this.pages = new Map();
+      for (const [rawRoute, entry] of Object.entries(options.pages)) {
+        const route = normalizePageRoute(rawRoute);
+        this.pages.set(route, { ...entry, route });
+      }
+      this.defaultRoute = options.defaultRoute
+        ? normalizePageRoute(options.defaultRoute)
+        : this.pages.has("index.html")
+          ? "index.html"
+          : Array.from(this.pages.keys())[0]!;
+    }
+
     for (const p of options.initialPatches ?? []) {
       this.initialPatches.set(p.file, p.content);
     }
@@ -206,7 +296,7 @@ export class ProzenServer {
     this.rebuildWatchedQmdMap(options.watchedQmdFiles);
 
     this.crdt = new CrdtDocumentStore({
-      docDir: this.manifest.docDir,
+      docDir: this.keyBaseDir,
       allowBrowserWrite: this.browserEdit,
       diskWriteDebounceMs: options.diskWriteDebounceMs,
       onBeforeDiskWrite: (absPath, _relFile, content) => {
@@ -231,7 +321,7 @@ export class ProzenServer {
       },
       onLog: this.onLog,
     });
-    this.crdt.loadWatchedFiles(this.manifest.docDir, options.watchedQmdFiles, false);
+    this.crdt.loadWatchedFiles(this.keyBaseDir, options.watchedQmdFiles, false);
 
     if (options.enableWatcher !== false) {
       this.watcher = new ProjectWatcher({
@@ -257,11 +347,18 @@ export class ProzenServer {
         },
         onBibChange: () => {
           const bibCites = loadBibCitations(this.watchedBibFiles);
-          // Merge without clobbering richer Pass-1 CSL hoverHtml
-          for (const [k, v] of Object.entries(bibCites)) {
-            const existing = this.manifest.citations[k];
-            if (!existing || existing.fromBibOnly) {
-              this.manifest.citations[k] = v;
+          const mergeCites = (target: PreviewManifest) => {
+            for (const [k, v] of Object.entries(bibCites)) {
+              const existing = target.citations[k];
+              if (!existing || existing.fromBibOnly) {
+                target.citations[k] = v;
+              }
+            }
+          };
+          mergeCites(this.manifest);
+          if (this.pages) {
+            for (const page of this.pages.values()) {
+              mergeCites(page.manifest);
             }
           }
           this.broadcastToBrowsers({
@@ -322,30 +419,74 @@ export class ProzenServer {
     this.crdt.flushPendingWrites();
   }
 
+  public get isMultiPageProject(): boolean {
+    return this.pages !== null && this.pages.size > 0;
+  }
+
+  private get keyBaseDir(): string {
+    return this.isMultiPageProject ? this.manifest.projectDir : this.manifest.docDir;
+  }
+
+  private resolvePageEntry(rawRoute?: string): ProjectPageRuntime | null {
+    if (!this.pages || this.pages.size === 0) return null;
+    if (!rawRoute) {
+      return this.pages.get(this.defaultRoute) ?? Array.from(this.pages.values())[0] ?? null;
+    }
+    const norm = normalizePageRoute(rawRoute);
+    const direct = this.pages.get(norm);
+    if (direct) return direct;
+    // Handle clean URL without trailing slash (e.g. "/posts/first" -> "posts/first/index.html")
+    const dirIndex = this.pages.get(`${norm}/index.html`);
+    if (dirIndex) return dirIndex;
+    // Handle extensionless path (e.g. "/about" -> "about.html")
+    if (!extname(norm)) {
+      const withHtml = this.pages.get(`${norm}.html`);
+      if (withHtml) return withHtml;
+    }
+    return null;
+  }
+
+  private manifestForPage(rawRoute?: string): PreviewManifest {
+    const page = this.resolvePageEntry(rawRoute);
+    return page ? page.manifest : this.manifest;
+  }
+
   private rebuildWatchedQmdMap(watchedQmdFiles: string[]): void {
     this.watchedQmdCanonical.clear();
+    const baseDir = this.keyBaseDir;
     for (const abs of watchedQmdFiles) {
-      const rel = toPosixRel(this.manifest.docDir, abs);
+      const rel = toPosixRel(baseDir, abs);
       this.watchedQmdCanonical.set(canonicalPath(abs), rel);
       this.watchedQmdCanonical.set(resolve(abs), rel);
     }
   }
 
   private resolveToRelFile(inputPath: string): string | null {
-    // Direct relative match against manifest regions
+    // Direct relative match against manifest regions or known pages
     const normInput = inputPath.replace(/\\/g, "/");
     if (normInput in this.manifest.regions) {
       return normInput;
     }
+    if (this.pages) {
+      for (const page of this.pages.values()) {
+        if (normInput in page.manifest.regions) return normInput;
+      }
+    }
 
+    const baseDir = this.keyBaseDir;
     // Try canonical/resolved path lookup
-    const abs = resolve(this.manifest.docDir, inputPath);
+    const abs = resolve(baseDir, inputPath);
     const hit = this.watchedQmdCanonical.get(abs) ?? this.watchedQmdCanonical.get(canonicalPath(abs));
     if (hit) return hit;
 
-    // Fallback relative to docDir
-    const rel = toPosixRel(this.manifest.docDir, abs);
+    // Fallback relative to keyBaseDir
+    const rel = toPosixRel(baseDir, abs);
     if (rel in this.manifest.regions) return rel;
+    if (this.pages) {
+      for (const page of this.pages.values()) {
+        if (rel in page.manifest.regions) return rel;
+      }
+    }
     return null;
   }
 
@@ -451,10 +592,14 @@ export class ProzenServer {
         ws.data.role = msg.role;
         ws.data.editorName = msg.editor;
         ws.data.crdt = msg.role === "browser" && Boolean(msg.crdt);
+        if (msg.page) {
+          ws.data.pageRoute = normalizePageRoute(msg.page);
+        }
         if (msg.role === "browser") {
+          const pageManifest = this.manifestForPage(ws.data.pageRoute);
           this.sendJson(ws, {
             type: "connected",
-            manifest: this.manifest,
+            manifest: pageManifest,
             syncing: this.syncing,
             rendering: this.rendering,
             editors: this.getConnectedEditors(),
@@ -494,7 +639,10 @@ export class ProzenServer {
         break;
       }
       case "resync_request": {
-        void this.triggerResync();
+        void this.triggerResync({
+          page: msg.page ?? ws.data.pageRoute,
+          fullProject: msg.fullProject,
+        });
         break;
       }
       case "render_request": {
@@ -508,7 +656,7 @@ export class ProzenServer {
     const rel = this.resolveToRelFile(file);
     if (!rel) return false;
 
-    const abs = resolve(this.manifest.docDir, rel);
+    const abs = resolve(this.keyBaseDir, rel);
     this.watcher?.recordExternalContent(abs, content);
     this.initialPatches.set(rel, content);
     this.crdt.applyExternalContent(rel, content, "editor");
@@ -571,29 +719,70 @@ export class ProzenServer {
   /**
    * Single-flight coalesced Pass-1 resync. Never blocks live typing.
    */
-  public async triggerResync(): Promise<void> {
+  public async triggerResync(req?: ResyncRequestOptions): Promise<void> {
     if (this.syncing) {
-      this.pendingResync = true;
+      if (!this.pendingResync || req?.fullProject) {
+        this.pendingResync = req ?? {};
+      }
       return;
     }
 
     this.crdt.flushPendingWrites();
     this.syncing = true;
-    this.pendingResync = false;
+    this.pendingResync = null;
     this.broadcastToBrowsers({ type: "sync_started" });
 
     try {
-      const out = await this.onResync();
+      const out = await this.onResync(req);
       this.htmlContent = out.htmlContent;
       this.manifest = out.manifest;
-      this.cacheDir = out.cacheDir ?? null;
+      this.cacheDir = out.cacheDir ?? this.cacheDir;
+      if (out.siteDir !== undefined) this.siteDir = out.siteDir;
       if (out.serveRoot) this.serveRoot = resolve(out.serveRoot);
+      if (out.pages && Object.keys(out.pages).length > 0) {
+        this.pages = new Map();
+        for (const [rawRoute, entry] of Object.entries(out.pages)) {
+          const route = normalizePageRoute(rawRoute);
+          this.pages.set(route, { ...entry, route });
+        }
+        if (out.defaultRoute) {
+          this.defaultRoute = normalizePageRoute(out.defaultRoute);
+        }
+      }
       this.watchedBibFiles = out.watchedBibFiles;
-      this.initialPatches.clear();
+      if (out.resyncedPage) {
+        const resyncedEntry = this.pages?.get(normalizePageRoute(out.resyncedPage));
+        if (resyncedEntry) {
+          for (const rel of Object.keys(resyncedEntry.manifest.regions)) {
+            this.initialPatches.delete(rel);
+          }
+        }
+      } else {
+        this.initialPatches.clear();
+      }
       this.rebuildWatchedQmdMap(out.watchedQmdFiles);
-      this.crdt.loadWatchedFiles(this.manifest.docDir, out.watchedQmdFiles, true);
+      this.crdt.loadWatchedFiles(this.keyBaseDir, out.watchedQmdFiles, true);
       this.watcher?.setWatchedFiles(out.watchedFiles);
-      this.broadcastToBrowsers({ type: "sync_complete", manifest: this.manifest });
+
+      // Deliver page-specific sync_complete manifest to each connected browser
+      for (const ws of this.clients) {
+        if (ws.data.role !== "browser") continue;
+        this.sendJson(ws, {
+          type: "sync_complete",
+          manifest: this.manifestForPage(ws.data.pageRoute),
+          page: out.resyncedPage,
+        });
+      }
+      for (const peer of this.ssePeers.values()) {
+        peer.sendEvent(
+          "json",
+          JSON.stringify({
+            type: "sync_complete",
+            manifest: this.manifestForPage(peer.pageRoute),
+            page: out.resyncedPage,
+          } satisfies ServerToClientMessage),
+        );
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.onLog(`Resync error: ${message}`);
@@ -601,8 +790,9 @@ export class ProzenServer {
     } finally {
       this.syncing = false;
       if (this.pendingResync) {
-        this.pendingResync = false;
-        void this.triggerResync();
+        const nextReq = this.pendingResync;
+        this.pendingResync = null;
+        void this.triggerResync(nextReq);
       }
     }
   }
@@ -616,8 +806,14 @@ export class ProzenServer {
 
     // WebSocket upgrade
     if (pathname === "/__prozen/ws") {
+      const pageParam = url.searchParams.get("page") ?? undefined;
       const upgraded = server.upgrade(req, {
-        data: { id: this.nextClientId++, role: "unknown", crdt: false },
+        data: {
+          id: this.nextClientId++,
+          role: "unknown",
+          crdt: false,
+          pageRoute: pageParam ? normalizePageRoute(pageParam) : undefined,
+        },
       });
       if (upgraded) return undefined;
       this.onLog(
@@ -630,6 +826,8 @@ export class ProzenServer {
     if (pathname === "/__prozen/events" && req.method === "GET") {
       server.timeout(req, 0);
       const peerId = this.nextClientId++;
+      const pageParam = url.searchParams.get("page") ?? undefined;
+      const ssePageRoute = pageParam ? normalizePageRoute(pageParam) : undefined;
       const textEncoder = new TextEncoder();
       let closed = false;
       let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -666,6 +864,7 @@ export class ProzenServer {
 
           const peer: SsePeer = {
             id: peerId,
+            pageRoute: ssePageRoute,
             sendEvent: (event, data) => {
               sendRaw(`event: ${event}\ndata: ${data}\n\n`);
             },
@@ -686,7 +885,7 @@ export class ProzenServer {
           // 2. Deliver initial `connected` payload (matching WS hello handshake)
           const connectedMsg: ServerToClientMessage = {
             type: "connected",
-            manifest: this.manifest,
+            manifest: this.manifestForPage(ssePageRoute),
             syncing: this.syncing,
             rendering: this.rendering,
             editors: this.getConnectedEditors(),
@@ -729,7 +928,10 @@ export class ProzenServer {
         try {
           const msg = (await req.json()) as ClientToServerMessage;
           if (msg.type === "resync_request") {
-            void this.triggerResync();
+            void this.triggerResync({
+              page: msg.page ?? peer.pageRoute,
+              fullProject: msg.fullProject,
+            });
           } else if (msg.type === "render_request") {
             void this.triggerFullRender();
           }
@@ -749,7 +951,8 @@ export class ProzenServer {
 
     // Internal Prozen assets & manifest
     if (pathname === "/__prozen/manifest.json") {
-      return Response.json(this.manifest, {
+      const pageParam = url.searchParams.get("page") ?? undefined;
+      return Response.json(this.manifestForPage(pageParam), {
         headers: { "Cache-Control": "no-store" },
       });
     }
@@ -864,23 +1067,46 @@ export class ProzenServer {
       return Response.json({ ok: true, rendering: true });
     }
 
-    // Root HTML document with injected live runtime and rewritten `../` asset URLs.
-    // Also intercept `/<rootBase>.html` (e.g. `/paper.html`) so visiting the rendered
-    // HTML filename directly still loads the live Prozen session instead of a raw static file.
-    const rootHtmlPath = `/${basename(this.manifest.rootFile, extname(this.manifest.rootFile))}.html`;
-    if (pathname === "/" || pathname === "/index.html" || pathname === rootHtmlPath) {
-      return new Response(
-        injectClientRuntime(this.htmlContent, this.manifest.docDir, this.serveRoot),
-        {
-          headers: {
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "no-store",
+    // Multi-page project HTML routes: inject runtime + <meta name="prozen-page"> per route
+    if (this.isMultiPageProject) {
+      const matchedPage =
+        pathname === "/"
+          ? this.resolvePageEntry(this.defaultRoute)
+          : this.resolvePageEntry(pathname);
+      if (matchedPage) {
+        const pageDocDir = dirname(resolve(this.manifest.projectDir, matchedPage.sourceFile));
+        return new Response(
+          injectClientRuntime(matchedPage.htmlContent, pageDocDir, this.serveRoot, {
+            pageRoute: matchedPage.route,
+            projectDir: this.manifest.projectDir,
+          }),
+          {
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
           },
-        },
-      );
+        );
+      }
+    } else {
+      // Root HTML document with injected live runtime and rewritten `../` asset URLs.
+      // Also intercept `/<rootBase>.html` (e.g. `/paper.html`) so visiting the rendered
+      // HTML filename directly still loads the live Prozen session instead of a raw static file.
+      const rootHtmlPath = `/${basename(this.manifest.rootFile, extname(this.manifest.rootFile))}.html`;
+      if (pathname === "/" || pathname === "/index.html" || pathname === rootHtmlPath) {
+        return new Response(
+          injectClientRuntime(this.htmlContent, this.manifest.docDir, this.serveRoot),
+          {
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          },
+        );
+      }
     }
 
-    // Static assets: check relocated Pass-1 cacheDir first (for `--cache-loc tmp`),
+    // Static assets: check siteDir (multi-page output), then relocated Pass-1 cacheDir,
     // then docDir, then projectDir, then serveRoot (e.g. git repo root), strictly bounded.
     const relPath = pathname.replace(/^\/+/, "");
     const projectRoot = resolve(this.manifest.projectDir);
@@ -892,7 +1118,14 @@ export class ProzenServer {
     }
 
     let resolvedAsset: string | null = null;
-    if (this.cacheDir) {
+    if (this.siteDir) {
+      const siteRoot = resolve(this.siteDir);
+      const siteCandidate = resolve(siteRoot, relPath);
+      if (isInside(siteRoot, siteCandidate) && existsSync(siteCandidate)) {
+        resolvedAsset = siteCandidate;
+      }
+    }
+    if (!resolvedAsset && this.cacheDir) {
       const cacheRoot = resolve(this.cacheDir);
       const cacheCandidate = resolve(cacheRoot, relPath);
       if (isInside(cacheRoot, cacheCandidate) && existsSync(cacheCandidate)) {
