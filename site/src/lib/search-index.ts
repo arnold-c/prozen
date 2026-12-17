@@ -42,7 +42,7 @@ const STATIC_PAGES: StaticPageConfig[] = [
     file: "index.astro",
     url: "/",
     page: "Walkthrough",
-    keywords: ["home", "overview", "quarto", "live preview", "two-pass", "crdt"],
+    keywords: ["home", "overview", "quarto", "live preview", "two-pass", "crdt", "website", "book", "projects"],
   },
   {
     file: "demo.astro",

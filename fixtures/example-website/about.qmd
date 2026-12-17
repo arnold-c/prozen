@@ -1,0 +1,15 @@
+---
+title: "About This Demo"
+---
+
+## Architecture Overview {#sec-about}
+
+This sample site exercises:
+
+1. Multi-route HTML injection with `<meta name="prozen-page">`
+2. Shared `site_libs/` serving and Quarto client-side `search.json`
+3. Shared `{{< include >}}` partials synchronized across pages via Yjs
+
+Return to [Home](index.qmd) or jump to [Field Notes](posts/live-editing/index.qmd).
+
+{{< include /_includes/site-note.qmd >}}

@@ -1,0 +1,44 @@
+# Simulation {#sec-simulation}
+
+```{julia}
+#| include: false
+briere(T; c = 0.0002, tmin = 15.0, tmax = 35.0) =
+    (T <= tmin || T >= tmax) ? 0.0 : c * T * (T - tmin) * sqrt(tmax - T)
+
+temps = collect(15.0:0.5:35.0)
+vals = [briere(t) for t in temps]
+peak_val, peak_idx = findmax(vals)
+peak_temp = temps[peak_idx]
+```
+
+Using a simple Briere curve evaluated across `{julia} length(temps)` temperatures, the simulated peak occurs at **`{julia} peak_temp`°C** with suitability **`{julia} round(peak_val; digits = 3)`**.
+
+```{julia}
+#| echo: false
+#| label: fig-sim
+#| fig-cap: "Simulated Briere curve rendered directly from Base Julia."
+xs = [60 + (t - 15.0) / 20.0 * 480 for t in temps]
+ys = [220 - (v / peak_val) * 160 for v in vals]
+pts = join(["$(round(x; digits=1)),$(round(y; digits=1))" for (x, y) in zip(xs, ys)], " ")
+px = round(xs[peak_idx]; digits = 1)
+py = round(ys[peak_idx]; digits = 1)
+
+svg = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 260" width="580" height="260">
+  <rect width="580" height="260" fill="#f8fafc" rx="8" />
+  <line x1="60" y1="220" x2="540" y2="220" stroke="#334155" stroke-width="2" />
+  <line x1="60" y1="40" x2="60" y2="220" stroke="#334155" stroke-width="2" />
+  <polyline fill="none" stroke="#2563eb" stroke-width="3" points="$pts" />
+  <circle cx="$px" cy="$py" r="5" fill="#dc2626" />
+  <text x="$px" y="$(py - 12)" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#991b1b">Peak: $(peak_temp)°C</text>
+  <text x="300" y="246" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#0f172a">Temperature (°C)</text>
+</svg>
+"""
+struct RawSVG
+    data::String
+end
+Base.show(io::IO, ::MIME"image/svg+xml", s::RawSVG) = write(io, s.data)
+RawSVG(svg)
+```
+
+Try editing this paragraph live in the browser this is an edit in the browser — `@fig-sim` and the inline Julia outputs above remain intact without re-running Julia. See @sec-summary and @tbl-summary in Chapter 2 for the summary table.

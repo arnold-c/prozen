@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type {
   BranchAccessScope,
@@ -9,16 +9,23 @@ import type {
 import { getBundledAssets, LUA_FILTER_SOURCE } from "./assets.ts";
 import { findModifiedQmdFilesSince } from "./cache.ts";
 import { canonicalPath, registerSession, unregisterSession } from "./lockfile.ts";
-import { extractManifest } from "./manifest.ts";
+import { extractManifest, extractProjectManifests } from "./manifest.ts";
 import {
   type CacheLocation,
+  type QuartoProjectInfo,
   cleanupPathsList,
+  computePageRoute,
+  inspectQuartoProject,
+  isMultiPageProjectType,
   pruneStaleShadowFiles,
+  runFullQuartoProjectRender,
   runFullQuartoRender,
   runQuartoPass1,
+  runQuartoProjectPageResync,
+  runQuartoProjectPass1,
   toPosixRel,
 } from "./quarto.ts";
-import { ProzenServer } from "./server.ts";
+import { ProzenServer, type ProjectPageRuntime } from "./server.ts";
 import { BunRelayServer } from "../../relay/src/bun-server.ts";
 import { S3AssetStore } from "../../relay/src/s3-asset-store.ts";
 import type { RelayAuthConfig } from "../../relay/src/auth.ts";
@@ -76,8 +83,11 @@ import rootPackage from "../../package.json" with { type: "json" };
 const VERSION = rootPackage.version;
 const DEFAULT_PORT = 4343;
 
-interface CliArgs {
+export type ProjectModeOption = "auto" | "project" | "single";
+
+export interface CliArgs {
   docPath: string;
+  projectMode: ProjectModeOption;
   port: number;
   portExplicit: boolean;
   host: string;
@@ -88,9 +98,70 @@ interface CliArgs {
   fullRender: boolean;
   renderCmd?: string;
   reuseHtmlPath?: string;
+  reuseSiteDir?: string;
   browserEdit: boolean;
   quartoBin: string;
   extraQuartoArgs: string[];
+}
+
+export type ResolvedCliTarget =
+  | { kind: "single"; docPath: string }
+  | { kind: "project"; project: QuartoProjectInfo; initialRoute?: string };
+
+export function resolveCliTargetMode(
+  args: Pick<CliArgs, "docPath" | "projectMode" | "quartoBin">,
+  options?: { skipQuartoCli?: boolean },
+): ResolvedCliTarget {
+  const targetAbs = resolve(args.docPath);
+  const exists = existsSync(targetAbs);
+  const isDir = exists && statSync(targetAbs).isDirectory();
+  const base = basename(targetAbs).toLowerCase();
+  const isQuartoConfig = base === "_quarto.yml" || base === "_quarto.yaml";
+
+  if (isDir || isQuartoConfig) {
+    if (args.projectMode === "single") {
+      throw new Error(`--single cannot be used with a directory or _quarto.yml target: ${args.docPath}`);
+    }
+    const project = inspectQuartoProject(targetAbs, {
+      quartoBin: args.quartoBin,
+      skipQuartoCli: options?.skipQuartoCli,
+    });
+    if (!project) {
+      throw new Error(`No _quarto.yml or _quarto.yaml found in or above: ${targetAbs}`);
+    }
+    return { kind: "project", project };
+  }
+
+  if (args.projectMode === "single") {
+    return { kind: "single", docPath: targetAbs };
+  }
+
+  const project = inspectQuartoProject(targetAbs, {
+    quartoBin: args.quartoBin,
+    skipQuartoCli: options?.skipQuartoCli,
+  });
+
+  if (args.projectMode === "project") {
+    if (!project) {
+      throw new Error(`--project requested, but no _quarto.yml or _quarto.yaml found above: ${targetAbs}`);
+    }
+    const initialRoute =
+      extname(targetAbs).toLowerCase() === ".qmd"
+        ? computePageRoute(project.projectDir, targetAbs)
+        : undefined;
+    return { kind: "project", project, initialRoute };
+  }
+
+  // Auto mode: switch to project mode automatically for website/book projects
+  if (project && isMultiPageProjectType(project.projectType)) {
+    const initialRoute =
+      extname(targetAbs).toLowerCase() === ".qmd"
+        ? computePageRoute(project.projectDir, targetAbs)
+        : undefined;
+    return { kind: "project", project, initialRoute };
+  }
+
+  return { kind: "single", docPath: targetAbs };
 }
 
 function printHelp(commandPath: string[] = []): void {
@@ -99,6 +170,7 @@ function printHelp(commandPath: string[] = []): void {
 
 export function parseCliArgs(argv: string[]): CliArgs {
   let docPath: string | null = null;
+  let projectMode: ProjectModeOption = "auto";
   let port = DEFAULT_PORT;
   let portExplicit = false;
   let host = "127.0.0.1";
@@ -110,6 +182,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let renderCmd: string | undefined;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
+  let reuseSiteDir: string | undefined;
   let browserEdit = true;
   let quartoBin = "quarto";
   const extraQuartoArgs: string[] = [];
@@ -177,6 +250,26 @@ export function parseCliArgs(argv: string[]): CliArgs {
       useCache = false;
       continue;
     }
+    if (arg === "--project") {
+      if (projectMode === "single") {
+        throw new Error("Cannot combine --project and --single");
+      }
+      projectMode = "project";
+      continue;
+    }
+    if (arg === "--single") {
+      if (projectMode === "project") {
+        throw new Error("Cannot combine --project and --single");
+      }
+      projectMode = "single";
+      continue;
+    }
+    if (arg === "--reuse-site") {
+      const next = argv[++i];
+      if (!next) throw new Error("Missing value for --reuse-site");
+      reuseSiteDir = resolve(next);
+      continue;
+    }
     if (arg === "--reuse-html") {
       reuseHtmlFlag = true;
       const peek = argv[i + 1];
@@ -229,6 +322,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
   return {
     docPath: resolvedDoc,
+    projectMode,
     port,
     portExplicit,
     host,
@@ -239,6 +333,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     fullRender,
     renderCmd,
     reuseHtmlPath,
+    reuseSiteDir,
     browserEdit,
     quartoBin,
     extraQuartoArgs,
@@ -319,6 +414,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let accessSpecified = false;
   let reuseHtmlFlag = false;
   let reuseHtmlExplicit: string | undefined;
+  let reuseSiteDir: string | undefined;
+  let projectMode: ProjectModeOption = "auto";
   let forceRender = false;
   let fullRender = false;
   let renderCmd: string | undefined;
@@ -467,6 +564,14 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
           ? null
           : parseExpiresSpec(rawExp);
       accessSpecified = true;
+    } else if (arg === "--reuse-site") {
+      reuseSiteDir = resolve(nextVal(arg));
+    } else if (arg === "--project") {
+      if (projectMode === "single") throw new Error("Cannot combine --project and --single");
+      projectMode = "project";
+    } else if (arg === "--single") {
+      if (projectMode === "project") throw new Error("Cannot combine --project and --single");
+      projectMode = "single";
     } else if (arg === "--reuse-html") {
       reuseHtmlFlag = true;
       const peek = argv[i + 1];
@@ -613,6 +718,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       },
       generateTokens,
       reuseHtmlPath,
+      reuseSiteDir,
+      projectMode,
       forceRender,
       fullRender,
       renderCmd,
@@ -682,6 +789,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       overwriteProse,
       overwriteAllBranches: overwriteProse && allBranchesExplicit,
       reuseHtmlPath,
+      reuseSiteDir,
+      projectMode,
       forceRender,
       fullRender,
       renderCmd,
@@ -1994,6 +2103,12 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  const resolvedTarget = resolveCliTargetMode(args);
+  if (resolvedTarget.kind === "project") {
+    await runProjectPreview(args, resolvedTarget.project, resolvedTarget.initialRoute);
+    return;
+  }
+
   const docDir = dirname(args.docPath);
   pruneStaleShadowFiles(docDir);
 
@@ -2165,6 +2280,261 @@ async function main(): Promise<void> {
     console.log(`\n[prozen] Shutting down (${signal})...`);
     server.close();
     unregisterSession(args.docPath);
+    cleanupPathsList(activeCleanupPaths);
+    process.exit(0);
+  };
+
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+}
+
+async function runProjectPreview(
+  args: CliArgs,
+  initialProject: QuartoProjectInfo,
+  initialRoute?: string,
+): Promise<void> {
+  let project = initialProject;
+  const sessionKeyPath = project.configPath ?? project.projectDir;
+
+  if (args.fullRender) {
+    console.log(
+      args.renderCmd
+        ? `[prozen] Running full render command: ${args.renderCmd}`
+        : `[prozen] Running full Quarto project render on ${project.projectDir}...`,
+    );
+    const fullRes = await runFullQuartoProjectRender({
+      projectDir: project.projectDir,
+      renderCmd: args.renderCmd,
+      quartoBin: args.quartoBin,
+      extraQuartoArgs: args.extraQuartoArgs,
+      onLog: (line) => console.error(`[quarto] ${line}`),
+    });
+    console.log(`[prozen] Full project render complete in ${fullRes.durationMs} ms`);
+  }
+
+  console.log(
+    args.reuseSiteDir
+      ? `[prozen] Reusing rendered Quarto ${project.projectType} site: ${args.reuseSiteDir}`
+      : args.forceRender
+        ? `[prozen] Running fresh Pass-1 Quarto ${project.projectType} render on ${project.projectDir}...`
+        : `[prozen] Preparing Pass-1 ${project.projectType} preview for ${project.projectDir}...`,
+  );
+
+  let activeCleanupPaths: string[] = [];
+  const buildPagesRuntime = (
+    pass1: Awaited<ReturnType<typeof runQuartoProjectPass1>>,
+  ): Record<string, ProjectPageRuntime> => {
+    const manifests = extractProjectManifests(
+      pass1.projectShadow,
+      pass1.pagesHtml,
+      pass1.sidecars,
+    );
+    const pages: Record<string, ProjectPageRuntime> = {};
+    for (const route of pass1.projectShadow.pageOrder) {
+      const entry = pass1.projectShadow.pages[route]!;
+      const htmlContent = pass1.pagesHtml[route]!;
+      const manifest = manifests[route]!;
+      pages[route] = {
+        route,
+        sourceFile: entry.sourceFile,
+        htmlContent,
+        manifest,
+      };
+    }
+    return pages;
+  };
+
+  let currentPass1 = await runQuartoProjectPass1({
+    project,
+    luaFilterContent: LUA_FILTER_SOURCE,
+    extraQuartoArgs: args.extraQuartoArgs,
+    quartoBin: args.quartoBin,
+    useCache: args.useCache,
+    forceRender: args.forceRender,
+    reuseSiteDir: args.reuseSiteDir,
+    onLog: (line) => console.error(`[quarto] ${line}`),
+  });
+  activeCleanupPaths = currentPass1.cleanupPaths;
+
+  let pagesRuntime = buildPagesRuntime(currentPass1);
+  const defaultRoute = currentPass1.projectShadow.defaultRoute;
+  const landingRoute =
+    initialRoute && initialRoute in pagesRuntime ? initialRoute : defaultRoute;
+  const defaultPage = pagesRuntime[defaultRoute]!;
+
+  const initialPatches =
+    currentPass1.fromCache || Boolean(args.reuseSiteDir)
+      ? findModifiedQmdFilesSince(
+          currentPass1.projectShadow.watchedQmdFiles,
+          currentPass1.renderedAtMs,
+        ).map((m) => ({
+          file: toPosixRel(project.projectDir, m.absPath),
+          content: m.content,
+        }))
+      : [];
+
+  console.log(
+    (currentPass1.fromCache
+      ? `[prozen] Loaded cached ${project.projectType} Pass 1 in ${currentPass1.durationMs} ms (use --render to force a fresh Pass 1)`
+      : `[prozen] ${project.projectType} Pass 1 complete in ${currentPass1.durationMs} ms`) +
+      ` (${currentPass1.projectShadow.pageOrder.length} page(s), ${currentPass1.projectShadow.watchedQmdFiles.length} .qmd file(s))` +
+      (initialPatches.length > 0 ? ` — queuing ${initialPatches.length} modified file(s)` : ""),
+  );
+
+  const createServer = (bindPort: number) =>
+    new ProzenServer({
+      port: bindPort,
+      host: args.host,
+      htmlContent: defaultPage.htmlContent,
+      manifest: defaultPage.manifest,
+      pages: pagesRuntime,
+      defaultRoute,
+      siteDir: currentPass1.siteDir,
+      serveRoot: currentPass1.projectShadow.serveRoot,
+      initialPatches,
+      watchedFiles: currentPass1.projectShadow.watchedFiles,
+      watchedQmdFiles: currentPass1.projectShadow.watchedQmdFiles,
+      watchedBibFiles: currentPass1.projectShadow.watchedBibFiles,
+      browserEdit: args.browserEdit,
+      assets: getBundledAssets(),
+      onLog: (msg) => console.error(`[prozen] ${msg}`),
+      onFullRender: async () => {
+        console.log(
+          args.renderCmd
+            ? `[prozen] Background full project render started: ${args.renderCmd}`
+            : `[prozen] Background full Quarto project render started on ${project.projectDir}...`,
+        );
+        const res = await runFullQuartoProjectRender({
+          projectDir: project.projectDir,
+          renderCmd: args.renderCmd,
+          quartoBin: args.quartoBin,
+          extraQuartoArgs: args.extraQuartoArgs,
+          onLog: (line) => console.error(`[quarto] ${line}`),
+        });
+        console.log(`[prozen] Full project render complete in ${res.durationMs} ms`);
+        return res;
+      },
+      onResync: async (req) => {
+        const refreshedProject =
+          inspectQuartoProject(project.projectDir, { quartoBin: args.quartoBin }) ?? project;
+        project = refreshedProject;
+
+        // Incremental single-page resync when requested for a known page and fullProject is not forced
+        if (req?.page && !req.fullProject && req.page in pagesRuntime) {
+          console.log(`[prozen] Incremental Pass-1 re-sync started for ${req.page}...`);
+          const pageRes = await runQuartoProjectPageResync(project, req.page, {
+            luaFilterContent: LUA_FILTER_SOURCE,
+            siteDir: currentPass1.siteDir,
+            useCache: args.useCache,
+            quartoBin: args.quartoBin,
+            extraQuartoArgs: args.extraQuartoArgs,
+            onLog: (line) => console.error(`[quarto] ${line}`),
+          });
+          currentPass1.pagesHtml[req.page] = pageRes.htmlContent;
+          currentPass1.sidecars[req.page] = pageRes.sidecar;
+          currentPass1.projectShadow.pages[req.page] = pageRes.pageEntry;
+          pagesRuntime = buildPagesRuntime(currentPass1);
+          const defPage = pagesRuntime[currentPass1.projectShadow.defaultRoute]!;
+          console.log(`[prozen] Incremental re-sync of ${req.page} complete in ${pageRes.durationMs} ms`);
+          return {
+            htmlContent: defPage.htmlContent,
+            manifest: defPage.manifest,
+            pages: pagesRuntime,
+            defaultRoute: currentPass1.projectShadow.defaultRoute,
+            siteDir: currentPass1.siteDir,
+            serveRoot: currentPass1.projectShadow.serveRoot,
+            watchedFiles: currentPass1.projectShadow.watchedFiles,
+            watchedQmdFiles: currentPass1.projectShadow.watchedQmdFiles,
+            watchedBibFiles: currentPass1.projectShadow.watchedBibFiles,
+            resyncedPage: req.page,
+          };
+        }
+
+        console.log(`[prozen] Full project Pass-1 re-sync started...`);
+        const next = await runQuartoProjectPass1({
+          project,
+          luaFilterContent: LUA_FILTER_SOURCE,
+          extraQuartoArgs: args.extraQuartoArgs,
+          quartoBin: args.quartoBin,
+          useCache: args.useCache,
+          forceRender: true,
+          onLog: (line) => console.error(`[quarto] ${line}`),
+        });
+        const prevCleanup = activeCleanupPaths;
+        activeCleanupPaths = next.cleanupPaths;
+        cleanupPathsList(prevCleanup);
+
+        currentPass1 = next;
+        pagesRuntime = buildPagesRuntime(next);
+        const defPage = pagesRuntime[next.projectShadow.defaultRoute]!;
+        registerSession({
+          port: server.port,
+          pid: process.pid,
+          rootFile: sessionKeyPath,
+          docDir: project.projectDir,
+          projectDir: project.projectDir,
+          watchedFiles: next.projectShadow.watchedFiles,
+          startedAt: new Date().toISOString(),
+        });
+        console.log(`[prozen] Project re-sync complete in ${next.durationMs} ms`);
+        return {
+          htmlContent: defPage.htmlContent,
+          manifest: defPage.manifest,
+          pages: pagesRuntime,
+          defaultRoute: next.projectShadow.defaultRoute,
+          siteDir: next.siteDir,
+          serveRoot: next.projectShadow.serveRoot,
+          watchedFiles: next.projectShadow.watchedFiles,
+          watchedQmdFiles: next.projectShadow.watchedQmdFiles,
+          watchedBibFiles: next.projectShadow.watchedBibFiles,
+        };
+      },
+    });
+
+  let server: ProzenServer;
+  try {
+    server = createServer(args.port);
+  } catch (err) {
+    if (!args.portExplicit) {
+      console.log(`[prozen] Default port ${args.port} is in use; selecting a free port...`);
+      server = createServer(0);
+    } else {
+      throw err;
+    }
+  }
+
+  registerSession({
+    port: server.port,
+    pid: process.pid,
+    rootFile: sessionKeyPath,
+    docDir: project.projectDir,
+    projectDir: project.projectDir,
+    watchedFiles: currentPass1.projectShadow.watchedFiles,
+    startedAt: new Date().toISOString(),
+  });
+
+  const openUrl = landingRoute === "index.html" ? server.url : `${server.url}/${landingRoute}`;
+  console.log(
+    `[prozen] Live ${project.projectType} preview ready at ${openUrl}` +
+      (args.browserEdit
+        ? " (in-browser CRDT editing enabled; use --no-edit for preview-only)"
+        : " (preview-only mode)"),
+  );
+  console.log(
+    `[prozen] Serving ${currentPass1.projectShadow.pageOrder.length} page(s), watching ${currentPass1.projectShadow.watchedFiles.length} file(s). Press Ctrl+C to stop.`,
+  );
+
+  if (args.openBrowser) {
+    openUrlInBrowser(openUrl);
+  }
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n[prozen] Shutting down (${signal})...`);
+    server.close();
+    unregisterSession(sessionKeyPath);
     cleanupPathsList(activeCleanupPaths);
     process.exit(0);
   };

@@ -12,6 +12,7 @@ const toc: TocItem[] = [
   { id: "overview", label: "Overview" },
   { id: "how-it-works", label: "Two-pass loop" },
   { id: "local", label: "Local editing" },
+  { id: "projects", label: "Websites & books" },
   { id: "collab", label: "Remote collaboration" },
   { id: "details", label: "Technical notes" },
 ];
@@ -21,7 +22,7 @@ const toc: TocItem[] = [
   <article>
     <header id="overview" class="article-header">
       <div class="meta-line">
-        <span>Quarto HTML</span>
+        <span>Quarto HTML · Websites &amp; Books</span>
         <span class="meta-sep">/</span>
         <span>10–30 ms prose morphing</span>
         <span class="meta-sep">/</span>
@@ -30,10 +31,10 @@ const toc: TocItem[] = [
 
       <h1>Live prose preview for Quarto HTML without re-running code.</h1>
       <p class="lede">
-        Editing prose in a Quarto document with heavy Julia, R, Python, or Observable cells usually
-        means waiting through a full render or using Quarto's freeze cache on every save. Prozen
-        splits the workflow in two: run <code>quarto render</code> once, keep the rendered outputs
-        mounted in the browser DOM, and re-render only the prose as you type.
+        Editing prose in a Quarto document, website, or book with heavy Julia, R, Python, or
+        Observable cells usually means waiting through a full render or using Quarto's freeze cache
+        on every save. Prozen splits the workflow in two: run <code>quarto render</code> once, keep
+        the rendered outputs mounted in the browser DOM, and re-render only the prose as you type.
       </p>
 
       <div class="cmd-block">
@@ -207,8 +208,77 @@ const toc: TocItem[] = [
       </div>
     </section>
 
+    <section id="projects" class="article-section">
+      <span class="section-index">03 / Websites &amp; Books</span>
+      <h2>Full Quarto website and book projects</h2>
+      <p>
+        Point <code>prozen</code> at a Quarto <code>website</code> or <code>book</code> directory,
+        its <code>_quarto.yml</code>, or any chapter <code>.qmd</code> inside the project. Prozen
+        auto-detects the project via <code>quarto inspect</code>, renders Pass 1 inside an isolated
+        staging copy, and serves every route with one shared project-wide CRDT.
+      </p>
+
+      <ul class="detail-list">
+        <li>
+          <strong>Cross-chapter CRDT, xrefs &amp; search</strong>
+          <span>
+            Every page and shared <code>{`{{< include >}}`}</code> partial lives in one shared Yjs
+            document—editing a shared include updates all chapters that reference it. Prozen merges{" "}
+            <code>@fig-</code>, <code>@tbl-</code>, <code>@sec-</code>, <code>@eq-</code>, and
+            book-wide CSL bibliography entries across pages with page-relative links, while
+            preserving Quarto's sidebar navigation, clean directory URLs, and client-side{" "}
+            <code>search.json</code>.
+          </span>
+        </li>
+        <li>
+          <strong>Separated Page vs. Book/Site Re-sync</strong>
+          <span>
+            The browser status pill separates <em>Re-sync Page</em> (fast incremental single-page
+            Pass-1 render) from <em>Re-sync Book</em> / <em>Re-sync Site</em> (full project rebuild
+            for sidebar, cross-chapter numbering, or search changes). Editing{" "}
+            <code>_quarto.yml</code> highlights the project re-sync button automatically.
+          </span>
+        </li>
+        <li>
+          <strong>Safe <code>_freeze/</code> &amp; <code>.quarto/</code> isolation</strong>
+          <span>
+            Pass-1 staging excludes <code>.quarto/</code> and copies <code>_freeze/</code> rather
+            than symlinking it, so Prozen's internal region/cell markers never pollute your
+            repository's real <code>_freeze/</code> cache or dirty <code>git</code>/<code>jj</code>.
+          </span>
+        </li>
+        <li>
+          <strong>Cross-page comments &amp; editor follow</strong>
+          <span>
+            Filter the Comments drawer between <em>This page</em> and <em>All pages</em> to jump
+            directly to comments or remote collaborators on other chapters. Switching buffers in
+            Neovim or Positron / VS Code automatically navigates the preview to the active chapter.
+          </span>
+        </li>
+      </ul>
+
+      <CopyCommand
+        id="cmd-projects"
+        label="Quarto website & book commands"
+        code={`# Preview a whole Quarto book or website (auto-detected from _quarto.yml)
+prozen path/to/my-book/ --open
+prozen path/to/my-site/ --open
+
+# Start directly on a specific chapter in project mode (use --single for standalone)
+prozen path/to/my-book/chapters/02-methods.qmd --open
+
+# Reuse an existing _site or _book build without re-running Pass 1
+prozen path/to/my-site/ --reuse-site path/to/my-site/_site
+
+# Publish, update, and pull a whole book/website over the remote relay
+prozen publish path/to/my-book/ --editors alice@uni.edu --expires 7d
+prozen update path/to/my-book/ --render -m "Refreshed chapter figures"
+prozen pull path/to/my-book/ --jj`}
+      />
+    </section>
+
     <section id="collab" class="article-section">
-      <span class="section-index">03 / Remote Collaboration</span>
+      <span class="section-index">04 / Remote Collaboration</span>
       <h2>Air-gapped co-authoring over HTTPS</h2>
       <p>
         Co-authors often want to edit text and leave comments without installing Quarto, R, Python,
@@ -269,16 +339,17 @@ const toc: TocItem[] = [
     </section>
 
     <section id="details" class="article-section">
-      <span class="section-index">04 / Technical Notes</span>
+      <span class="section-index">05 / Technical Notes</span>
       <h2>What is supported and how it is packaged</h2>
       <ul class="detail-list">
         <li>
           <strong>Quarto features</strong>
           <span>
-            Preserves Quarto HTML themes, BibTeX <code>@citations</code>,{" "}
-            <code>@fig-</code>/<code>@tbl-</code> cross-references, footnotes,{" "}
-            <code>{`{{< include >}}`}</code> trees, KaTeX math, TOC sidebar state, and live
-            knitr/OJS inline expressions.
+            Preserves Quarto HTML themes, multi-page <code>website</code> and <code>book</code>{" "}
+            projects, BibTeX <code>@citations</code>, <code>@fig-</code>/<code>@tbl-</code>{" "}
+            cross-references (including cross-chapter), footnotes,{" "}
+            <code>{`{{< include >}}`}</code> trees, KaTeX math, TOC sidebar state,{" "}
+            <code>search.json</code>, and live knitr/OJS inline expressions.
           </span>
         </li>
         <li>

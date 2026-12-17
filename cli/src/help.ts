@@ -180,6 +180,9 @@ const PASS1_RENDER_OPTIONS: HelpOptionItem[] = [
   { flags: "--full-render", description: "Run a full quarto render before Pass-1 upload" },
   { flags: "--render-cmd", arg: "<cmd>", description: "Custom shell command for --full-render" },
   { flags: "--reuse-html", arg: "[path]", description: "Reuse an existing rendered HTML instead of running Pass 1" },
+  { flags: "--reuse-site", arg: "<dir>", description: "Reuse an existing rendered Quarto website/book output dir (_site/_book)" },
+  { flags: "--project", description: "Force multi-page Quarto website/book project mode" },
+  { flags: "--single", description: "Force single-document mode even inside a website/book project" },
   { flags: "--no-cache", description: "Disable persistent Pass-1 disk cache" },
   { flags: "--cache-loc", arg: "<tmp|adjacent>", description: "Where to keep Pass-1 _files/ cache (default: tmp)" },
   { flags: "--quarto-bin", arg: "<path>", description: "Path to the quarto executable (default: quarto)" },
@@ -197,7 +200,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       title: "prozen",
       summary: "Fast keystroke-level live prose previewer & air-gapped collaborator for Quarto",
       usage: [
-        "prozen <document.qmd> [preview options] [-- <quarto render args...>]",
+        "prozen <document.qmd|project-dir> [preview options] [-- <quarto render args...>]",
         "prozen <command> [options]",
       ],
       sections: [
@@ -215,6 +218,9 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
             { flags: "--cache-loc", arg: "<tmp|adjacent>", description: "Where to store Pass-1 _files/ cache (default: tmp)" },
             { flags: "--no-cache", description: "Disable persistent on-disk Pass-1 caching" },
             { flags: "--reuse-html", arg: "[path]", description: "Attach to an existing rendered HTML instead of Pass 1" },
+            { flags: "--reuse-site", arg: "<dir>", description: "Reuse an existing rendered Quarto website/book output dir (_site/_book)" },
+            { flags: "--project", description: "Force multi-page Quarto website/book project mode" },
+            { flags: "--single", description: "Force single-document mode even inside a website/book project" },
             { flags: "--no-edit, --read-only", description: "Disable in-browser prose editing (preview-only)" },
             { flags: "--quarto-bin", arg: "<path>", description: "Path to the quarto executable (default: quarto)" },
             { flags: "--quarto-args", arg: "<args>", description: "Extra space-separated args passed to quarto render" },
@@ -242,6 +248,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       ],
       examples: [
         "prozen paper.qmd -o                           # local live prose preview",
+        "prozen my-book/ -o                            # preview whole Quarto book or website",
         "prozen publish paper.qmd --editors a@uni.edu  # share via Zero Trust Access",
         "prozen update paper.qmd --render              # refresh plots/tables, keep prose",
         "prozen pull paper.qmd --all-branches          # pull all branches to jj/git",
@@ -252,7 +259,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
     publish: {
       title: "prozen publish",
       summary: "Render locally and create a new Prozen Relay session (Pass-1 HTML, assets, prose, and access policy)",
-      usage: ["prozen publish <document.qmd> [options] [-- <quarto render args...>]"],
+      usage: ["prozen publish <document.qmd|project-dir> [options] [-- <quarto render args...>]"],
       notes: [
         "Creates a new session. To refresh an already-published session, run 'prozen update <document.qmd|sessionId>'.",
         "If an active session already exists for the document, pass --new to create a separate isolated session.",
@@ -308,7 +315,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
     update: {
       title: "prozen update",
       summary: "Refresh Pass-1 HTML, assets, and computations on an existing session while preserving collaborator prose",
-      usage: ["prozen update <document.qmd|sessionId> [options] [-- <quarto render args...>]"],
+      usage: ["prozen update <document.qmd|project-dir|sessionId> [options] [-- <quarto render args...>]"],
       notes: [
         "Preserves collaborator prose edits, comments, and access permissions by default (3-way merges non-conflicting host .qmd changes).",
         "Pass --overwrite to sync local .qmd files onto the target branch (non-destructive: auto-checkpoints prior remote state first).",
@@ -374,7 +381,7 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
     pull: {
       title: "prozen pull",
       summary: "Download, locally verify prose-only invariant, and 3-way merge remote edits",
-      usage: ["prozen pull <document.qmd|sessionId> [options]"],
+      usage: ["prozen pull <document.qmd|project-dir|sessionId> [options]"],
       notes: ["Works even after 'prozen revoke'. If multiple sessions exist for a file, pass the session ID from 'prozen ls'."],
       sections: [
         {

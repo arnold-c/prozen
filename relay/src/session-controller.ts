@@ -9,6 +9,7 @@ import {
   defaultBranchForCapabilities,
   encodeSyncUpdateFrame,
   isBranchAllowedForCapabilities,
+  normalizePageRoute,
   shortHash,
 } from "@prozen/shared";
 import {
@@ -25,7 +26,9 @@ import {
   type AssetReference,
   type PublishInitialInput,
   type PublishUpdateInput,
+  type RelayPageRecord,
   RelaySessionStore,
+  resolvePass1Page,
 } from "./session-store.ts";
 import type { RelayAssetStore } from "./storage.ts";
 
@@ -39,16 +42,19 @@ export interface RelayClientAssets {
 export interface RelayPeerPresenceState {
   displayName?: string;
   color?: string;
+  page?: string;
   editing?: {
     file: string;
     startLine: number;
     endLine: number;
+    page?: string;
   } | null;
 }
 
 export interface RelayWsPeer {
   id: string;
   branchId: string;
+  pageRoute?: string;
   actor: AuthenticatedActor;
   crdt: boolean;
   /** Optional persisted presence snapshot (survives Cloudflare Durable Object hibernation) */
@@ -61,6 +67,7 @@ export interface RelayWsPeer {
 interface RelaySsePeer {
   id: number;
   branchId: string;
+  pageRoute?: string;
   actor: AuthenticatedActor;
   sendEvent: (event: string, data: string) => void;
   close: () => void;
@@ -361,7 +368,11 @@ export class RelaySessionController {
     }
   }
 
-  private buildConnectedMessage(branchId: string, actor: AuthenticatedActor): ServerToClientMessage {
+  private buildConnectedMessage(
+    branchId: string,
+    actor: AuthenticatedActor,
+    pageRoute?: string,
+  ): ServerToClientMessage {
     const branch = this.store.getBranch(branchId) ?? this.store.getBranch("main");
     if (!branch) {
       throw new Error("Session has no active branch");
@@ -370,12 +381,14 @@ export class RelaySessionController {
     if (!pass1) {
       throw new Error(`Missing Pass-1 version: ${branch.pass1VersionId}`);
     }
+    const resolvedPage = resolvePass1Page(pass1, pageRoute);
+    const effectiveManifest = resolvedPage ? resolvedPage.manifest : pass1.manifest;
     const visibleBranches = this.store
       .listBranches()
       .filter((b) => isBranchAllowedForCapabilities(b.id, actor.capabilities));
     return {
       type: "connected",
-      manifest: pass1.manifest,
+      manifest: effectiveManifest,
       syncing: false,
       rendering: false,
       editors: [],
@@ -437,12 +450,14 @@ export class RelaySessionController {
           peer.presence = {
             displayName: awDisplayName,
             color: aw.user?.color || undefined,
+            page: aw.editing?.page ?? aw.page ?? peer.pageRoute,
             editing:
               aw.editing && typeof aw.editing.file === "string"
                 ? {
                     file: aw.editing.file,
                     startLine: aw.editing.startLine,
                     endLine: aw.editing.endLine,
+                    page: aw.editing.page ?? peer.pageRoute,
                   }
                 : null,
           };
@@ -473,7 +488,10 @@ export class RelaySessionController {
 
     if (msg.type === "hello") {
       peer.crdt = Boolean(msg.crdt);
-      const connected = this.buildConnectedMessage(peer.branchId, peer.actor);
+      if (msg.page) {
+        peer.pageRoute = normalizePageRoute(msg.page);
+      }
+      const connected = this.buildConnectedMessage(peer.branchId, peer.actor, peer.pageRoute);
       peer.sendText(JSON.stringify(connected));
       if (peer.crdt) {
         this.store.handleClientConnect(peer.branchId, peer, (frame) => peer.sendBinary(frame));
@@ -530,9 +548,11 @@ export class RelaySessionController {
     }
     const actor = authRes.actor;
 
-    // If `?token=...` was supplied in the URL on a GET HTML load, set HttpOnly cookie & redirect to clean URL
+    // If `?token=...` was supplied in the URL on a GET HTML/page load, set HttpOnly cookie & redirect to clean URL
     const queryToken = url.searchParams.get("token");
-    if (req.method === "GET" && (subPath === "/" || subPath === "") && queryToken) {
+    const isInternalSubPath =
+      subPath.startsWith("/__prozen/") || subPath.startsWith("/assets/");
+    if (req.method === "GET" && !isInternalSubPath && queryToken) {
       const cleanUrl = new URL(url.toString());
       cleanUrl.searchParams.delete("token");
       const cookie = buildSessionTokenCookie(queryToken, basePath, url.protocol === "https:");
@@ -602,7 +622,13 @@ export class RelaySessionController {
       }
       const branch = this.store.getBranch(requestedBranch);
       if (!branch) return jsonResponse({ error: `Unknown branch: ${requestedBranch}` }, 404);
-      return this.handleSseConnect(req, branch.id, actor);
+      const pageParam = url.searchParams.get("page") ?? undefined;
+      return this.handleSseConnect(
+        req,
+        branch.id,
+        actor,
+        pageParam ? normalizePageRoute(pageParam) : undefined,
+      );
     }
 
     // SSE companion POST (`POST /s/:id/__prozen/sync?branch=...&clientId=...`)
@@ -854,10 +880,13 @@ export class RelaySessionController {
       }
     }
 
-    // Allowlisted Pass-1 static assets (`GET /s/:id/assets/*`)
-    if (subPath.startsWith("/assets/") && req.method === "GET") {
-      const assetRel = subPath.slice("/assets/".length);
+    // Helper to serve an allowlisted static asset with ETag caching
+    const serveAllowlistedAsset = async (
+      assetRel: string,
+      branchHint?: string,
+    ): Promise<Response> => {
       const requestedBranch =
+        branchHint ||
         url.searchParams.get("branch") ||
         defaultBranchForCapabilities(
           actor.capabilities,
@@ -924,11 +953,26 @@ export class RelaySessionController {
           ...cacheHeaders,
         },
       });
+    };
+
+    // Allowlisted Pass-1 static assets (`GET /s/:id/assets/*`)
+    if (subPath.startsWith("/assets/") && req.method === "GET") {
+      return serveAllowlistedAsset(subPath.slice("/assets/".length));
     }
 
-    // Main session HTML document (`GET /s/:id` or `/s/:id/`)
-    if ((subPath === "/" || subPath === "") && req.method === "GET") {
+    // Session HTML document & multi-page site routes:
+    // Supports `GET /s/:id`, `GET /s/:id/<route>`, `GET /s/:id/b/:branch`, and `GET /s/:id/b/:branch/<route>`
+    if (req.method === "GET") {
+      let branchFromPath: string | undefined;
+      let pageSubPath = subPath;
+      const branchPathMatch = subPath.match(/^\/b\/([^/]+)(\/.*)?$/);
+      if (branchPathMatch) {
+        branchFromPath = branchPathMatch[1]!;
+        pageSubPath = branchPathMatch[2] || "/";
+      }
+
       const requestedBranch =
+        branchFromPath ||
         url.searchParams.get("branch") ||
         defaultBranchForCapabilities(
           actor.capabilities,
@@ -948,31 +992,51 @@ export class RelaySessionController {
       if (!pass1) {
         return jsonResponse({ error: "Pass-1 HTML version missing" }, 500);
       }
-      const storedHtml = await this.assets.get(pass1.htmlKey);
-      if (!storedHtml) {
-        return jsonResponse({ error: "Pass-1 HTML blob missing" }, 500);
-      }
-      const rawHtml = new TextDecoder().decode(storedHtml.body);
-      const injected = injectRelayClientRuntime(rawHtml, {
-        basePath,
-        sessionId,
-        branchId: branch.id,
-        allowedAssets: pass1.assets,
-        assetVersion: this.clientAssetVersion,
-      });
 
-      return new Response(injected, {
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      });
+      const resolvedPage = resolvePass1Page(
+        pass1,
+        pageSubPath === "/" || pageSubPath === "" ? undefined : pageSubPath,
+      );
+      if (resolvedPage) {
+        const storedHtml = await this.assets.get(resolvedPage.htmlKey);
+        if (!storedHtml) {
+          return jsonResponse({ error: "Pass-1 HTML blob missing" }, 500);
+        }
+        const rawHtml = new TextDecoder().decode(storedHtml.body);
+        const injected = injectRelayClientRuntime(rawHtml, {
+          basePath,
+          sessionId,
+          branchId: branch.id,
+          allowedAssets: pass1.assets,
+          pageRoute: resolvedPage.isMultiPage ? resolvedPage.route : undefined,
+          knownRoutes: pass1.pages ? Object.keys(pass1.pages) : undefined,
+          assetVersion: this.clientAssetVersion,
+        });
+
+        return new Response(injected, {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      // Allow site-relative fetches for allowlisted assets (e.g. Quarto client-side `search.json`)
+      const relAssetKey = pageSubPath.replace(/^\/+/, "");
+      if (relAssetKey && relAssetKey in pass1.assets) {
+        return serveAllowlistedAsset(relAssetKey, branch.id);
+      }
     }
 
     return jsonResponse({ error: "Not found" }, 404);
   }
 
-  private handleSseConnect(req: Request, branchId: string, actor: AuthenticatedActor): Response {
+  private handleSseConnect(
+    req: Request,
+    branchId: string,
+    actor: AuthenticatedActor,
+    pageRoute?: string,
+  ): Response {
     const peerId = this.nextSseId++;
     const textEncoder = new TextEncoder();
     let closed = false;
@@ -1007,6 +1071,7 @@ export class RelaySessionController {
         const peer: RelaySsePeer = {
           id: peerId,
           branchId,
+          pageRoute,
           actor,
           sendEvent: (event, data) => sendRaw(`event: ${event}\ndata: ${data}\n\n`),
           close: cleanup,
@@ -1017,7 +1082,7 @@ export class RelaySessionController {
         req.signal?.addEventListener("abort", cleanup, { once: true });
 
         peer.sendEvent("session", JSON.stringify({ clientId: peerId }));
-        peer.sendEvent("json", JSON.stringify(this.buildConnectedMessage(branchId, actor)));
+        peer.sendEvent("json", JSON.stringify(this.buildConnectedMessage(branchId, actor, pageRoute)));
         this.store.handleClientConnect(branchId, peer, (frame) => {
           peer.sendEvent("bin", bytesToBase64(frame));
         });
@@ -1058,6 +1123,11 @@ export class RelaySessionController {
         title?: string;
         html?: string;
         htmlSha256?: string;
+        pages?: Record<
+          string,
+          { html?: string; htmlSha256?: string; manifest: PreviewManifest }
+        >;
+        defaultRoute?: string;
         assets?: Record<string, AssetReference>;
         manifest: PreviewManifest;
         files: Record<string, string>;
@@ -1089,6 +1159,29 @@ export class RelaySessionController {
         );
       }
 
+      let pagesMap: Record<string, RelayPageRecord> | undefined;
+      if (body.pages && Object.keys(body.pages).length > 0) {
+        pagesMap = {};
+        for (const [rawRoute, pageSpec] of Object.entries(body.pages)) {
+          const route = normalizePageRoute(rawRoute);
+          let pageHtmlKey: string;
+          if (typeof pageSpec.html === "string") {
+            const pageBytes = new TextEncoder().encode(pageSpec.html);
+            const digest = await sha256BytesHex(pageBytes);
+            pageHtmlKey = `blob/${digest}`;
+            await this.assets.put(pageHtmlKey, pageBytes, "text/html; charset=utf-8");
+          } else if (pageSpec.htmlSha256) {
+            pageHtmlKey = `blob/${pageSpec.htmlSha256}`;
+          } else {
+            return jsonResponse({ error: `Missing html or htmlSha256 for page "${route}"` }, 400);
+          }
+          pagesMap[route] = {
+            htmlKey: pageHtmlKey,
+            manifest: pageSpec.manifest,
+          };
+        }
+      }
+
       let htmlKey: string;
       if (typeof body.html === "string") {
         const htmlBytes = new TextEncoder().encode(body.html);
@@ -1097,6 +1190,13 @@ export class RelaySessionController {
         await this.assets.put(htmlKey, htmlBytes, "text/html; charset=utf-8");
       } else if (body.htmlSha256) {
         htmlKey = `blob/${body.htmlSha256}`;
+      } else if (pagesMap) {
+        const defRoute = body.defaultRoute
+          ? normalizePageRoute(body.defaultRoute)
+          : "index.html" in pagesMap
+            ? "index.html"
+            : Object.keys(pagesMap)[0]!;
+        htmlKey = pagesMap[defRoute]!.htmlKey;
       } else {
         return jsonResponse({ error: "Missing html or htmlSha256" }, 400);
       }
@@ -1111,6 +1211,8 @@ export class RelaySessionController {
           htmlKey,
           assets,
           manifest: body.manifest,
+          pages: pagesMap,
+          defaultRoute: body.defaultRoute,
           files: body.files,
           accessPolicy: body.accessPolicy ?? {
             hostEmail: actor.email,
@@ -1137,6 +1239,8 @@ export class RelaySessionController {
         htmlKey,
         assets,
         manifest: body.manifest,
+        pages: pagesMap,
+        defaultRoute: body.defaultRoute,
         files: body.files,
         title: body.title,
         author: actor.email ?? actor.name,
@@ -1149,11 +1253,35 @@ export class RelaySessionController {
       const res = this.store.publishUpdate(updInput);
       // Broadcast sync_complete so every connected collaborator browser reloads fresh Pass-1 HTML
       // while automatically re-applying their live Yjs prose edits on top!
+      const nextPass1 = this.store.getPass1Version(res.pass1VersionId);
       for (const bId of res.updatedBranches) {
-        this.broadcastJson(
-          { type: "sync_complete", manifest: body.manifest, pass1VersionId: res.pass1VersionId },
-          bId,
-        );
+        for (const peer of this.wsPeers) {
+          if (peer.branchId !== bId) continue;
+          const pManifest = nextPass1
+            ? (resolvePass1Page(nextPass1, peer.pageRoute)?.manifest ?? body.manifest)
+            : body.manifest;
+          peer.sendText(
+            JSON.stringify({
+              type: "sync_complete",
+              manifest: pManifest,
+              pass1VersionId: res.pass1VersionId,
+            } satisfies ServerToClientMessage),
+          );
+        }
+        for (const peer of this.ssePeers.values()) {
+          if (peer.branchId !== bId) continue;
+          const pManifest = nextPass1
+            ? (resolvePass1Page(nextPass1, peer.pageRoute)?.manifest ?? body.manifest)
+            : body.manifest;
+          peer.sendEvent(
+            "json",
+            JSON.stringify({
+              type: "sync_complete",
+              manifest: pManifest,
+              pass1VersionId: res.pass1VersionId,
+            } satisfies ServerToClientMessage),
+          );
+        }
       }
       this.broadcastHistoryUpdated(res.revision);
       return jsonResponse({

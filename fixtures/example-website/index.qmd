@@ -1,0 +1,13 @@
+---
+title: "Home"
+---
+
+Welcome to the **Prozen Demo Site** — a minimal multi-page Quarto website for trying out Prozen's site preview and relay publishing.
+
+## Quick links
+
+* Read the nested post in [Field Notes](posts/live-editing/index.qmd) to test clean directory routes (`/posts/live-editing/`) and relative `../` asset loading.
+* Visit [About](about.qmd) to try navigating across navbar tabs while keeping one shared CRDT session open.
+* Edit the shared callout below (`_includes/site-note.qmd`) and watch it update on both Home and About.
+
+{{< include /_includes/site-note.qmd >}}

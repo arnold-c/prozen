@@ -1,0 +1,25 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Thermal Response Field Guide"
+  subtitle: "A Multi-Chapter Quarto Book Example for Prozen"
+  author: "Prozen Example"
+  chapters:
+    - index.qmd
+    - part: "Foundations"
+      chapters:
+        - chapters/01-introduction.qmd
+        - chapters/02-methods.qmd
+    - references.qmd
+  appendices:
+    - appendix.qmd
+
+bibliography: references.bib
+
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    toc: true

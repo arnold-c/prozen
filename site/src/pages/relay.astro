@@ -27,8 +27,8 @@ const toc: TocItem[] = [
       <h1>Remote collaboration relay</h1>
       <p class="lede">
         Prozen's remote relay hosts Pass-1 HTML, allowlisted assets, and a Yjs CRDT session over
-        HTTPS. You deploy the relay once on your own account or server, then publish individual
-        documents as needed.
+        HTTPS—for single Quarto documents as well as full multi-page websites and books. You deploy
+        the relay once on your own account or server, then publish documents or projects as needed.
       </p>
       <nav class="subpage-nav" aria-label="Relay guides">
         <a class="subpage-link" href="/relay/" aria-current="page">Relay overview</a>
@@ -97,18 +97,22 @@ const toc: TocItem[] = [
     </section>
 
     <section id="commands" class="article-section">
-      <span class="section-index">02 / Per-Document Commands</span>
+      <span class="section-index">02 / Per-Document &amp; Project Commands</span>
       <h2>Publishing, refreshing figures, and pulling edits</h2>
       <p>
         Once the relay is configured in <code>~/.config/prozen/relay.json</code>, run these commands
-        from any manuscript directory.
+        on any single <code>.qmd</code> manuscript or whole Quarto <code>website</code> /{" "}
+        <code>book</code> project directory. Multi-page projects deduplicate shared{" "}
+        <code>site_libs/</code> via SHA-256, serve <code>search.json</code>, and preserve branch
+        URLs (<code>/s/&lt;id&gt;/b/&lt;branch&gt;/&lt;route&gt;</code>) as collaborators navigate
+        between chapters.
       </p>
 
       <CopyCommand
         id="daily-collab"
-        label="Manuscript collaboration loop"
-        code={`# 1. Publish Pass-1 HTML, allowlisted assets, and prose
-prozen publish paper.qmd \\
+        label="Manuscript or book collaboration loop"
+        code={`# 1. Publish Pass-1 HTML, allowlisted assets, and prose (single doc or book/website dir)
+prozen publish paper.qmd \\      # or: prozen publish path/to/my-book/
   --editors alice@uni.edu,bob@uni.edu \\
   --commenters reviewer@uni.edu \\
   --viewers reader@uni.edu \\

@@ -29,7 +29,7 @@ import {
 } from "@prozen/shared";
 import { LUA_FILTER_SOURCE } from "./assets.ts";
 import { canonicalPath } from "./lockfile.ts";
-import { extractManifest } from "./manifest.ts";
+import { extractManifest, extractProjectManifests } from "./manifest.ts";
 import {
   type ResolvedRelayConnection,
   getProzenConfigDir,
@@ -39,8 +39,12 @@ import {
 import {
   type CacheLocation,
   cleanupPathsList,
+  inspectQuartoProject,
+  isMultiPageProjectType,
+  runFullQuartoProjectRender,
   runFullQuartoRender,
   runQuartoPass1,
+  runQuartoProjectPass1,
   toPosixRel,
 } from "./quarto.ts";
 
@@ -320,6 +324,10 @@ export function parseCollaboratorGrantSpec(raw: string): ParsedCollaboratorGrant
 
 export interface Pass1RenderOptions {
   reuseHtmlPath?: string;
+  /** Reuse an already rendered Quarto website/book output directory (`_site` / `_book`) */
+  reuseSiteDir?: string;
+  /** Control multi-page Quarto project mode ("auto" | "project" | "single") */
+  projectMode?: "auto" | "project" | "single";
   forceRender?: boolean;
   fullRender?: boolean;
   renderCmd?: string;
@@ -662,11 +670,25 @@ export function findPublishedSessionsForTarget(
   const byId = reg.sessions[sessionIdOrDocPath] ?? entries.find((e) => e.sessionId === sessionIdOrDocPath);
   if (byId) return [byId];
 
-  // 2. Canonical file path match (may return multiple instances if file was published multiple times)
+  // 2. Canonical file/project path match (may return multiple instances if published multiple times)
   const resolved = resolve(sessionIdOrDocPath);
   const canon = canonicalPath(resolved);
+  const isDir = existsSync(resolved) && statSync(resolved).isDirectory();
+  const dirConfigCandidates = isDir
+    ? [
+        canonicalPath(join(resolved, "_quarto.yml")),
+        canonicalPath(join(resolved, "_quarto.yaml")),
+      ]
+    : [];
   return entries
-    .filter((e) => e.rootFile && (e.rootFile === canon || e.rootFile === resolved))
+    .filter(
+      (e) =>
+        (e.rootFile &&
+          (e.rootFile === canon ||
+            e.rootFile === resolved ||
+            dirConfigCandidates.includes(e.rootFile))) ||
+        (isDir && e.docDir && (canonicalPath(e.docDir) === canon || resolve(e.docDir) === resolved)),
+    )
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
@@ -1104,13 +1126,86 @@ export async function checkRelayStatus(
   }
 }
 
+export interface CollectProjectAssetsResult {
+  pagesHtml: Record<string, string>;
+  assets: Record<string, CollectedAsset>;
+}
+
+/**
+ * Collect and deduplicate all referenced static assets across every rendered HTML page
+ * of a Quarto website/book project, plus optional `search.json` for Quarto's built-in search.
+ */
+export async function collectProjectPass1Assets(
+  pagesHtml: Record<string, string>,
+  roots: { siteDir: string; projectDir: string; serveRoot: string },
+): Promise<CollectProjectAssetsResult> {
+  const mergedAssets: Record<string, CollectedAsset> = {};
+  const rewrittenPages: Record<string, string> = {};
+
+  for (const [route, html] of Object.entries(pagesHtml)) {
+    const pageRouteDir = posix.dirname(route);
+    const pageSiteDir =
+      pageRouteDir && pageRouteDir !== "." ? resolve(roots.siteDir, pageRouteDir) : resolve(roots.siteDir);
+    const pageProjectDir =
+      pageRouteDir && pageRouteDir !== "."
+        ? resolve(roots.projectDir, pageRouteDir)
+        : resolve(roots.projectDir);
+
+    const collected = await collectReferencedPass1Assets(html, {
+      cacheDir: pageSiteDir,
+      docDir: pageProjectDir,
+      projectDir: roots.projectDir,
+      serveRoot: roots.serveRoot,
+    });
+    rewrittenPages[route] = collected.html;
+
+    for (const [rawKey, info] of Object.entries(collected.assets)) {
+      let canonicalKey = rawKey;
+      // Normalize asset key relative to siteDir or projectDir so shared `site_libs/` deduplicate cleanly
+      const relFromSite = toPosixRel(roots.siteDir, info.absPath);
+      const relFromProj = toPosixRel(roots.projectDir, info.absPath);
+      if (!relFromSite.startsWith("..") && !relFromSite.startsWith("/")) {
+        canonicalKey = relFromSite;
+      } else if (!relFromProj.startsWith("..") && !relFromProj.startsWith("/")) {
+        canonicalKey = relFromProj;
+      }
+      if (!(canonicalKey in mergedAssets)) {
+        mergedAssets[canonicalKey] = { ...info, key: canonicalKey };
+      }
+      if (rawKey !== canonicalKey && !(rawKey in mergedAssets)) {
+        mergedAssets[rawKey] = info;
+      }
+    }
+  }
+
+  // Include Quarto's client-side `search.json` if generated in the site output directory
+  const searchJsonPath = join(roots.siteDir, "search.json");
+  if (existsSync(searchJsonPath) && statSync(searchJsonPath).isFile()) {
+    const bytes = new Uint8Array(readFileSync(searchJsonPath));
+    const sha256 = await sha256BytesHex(bytes);
+    mergedAssets["search.json"] = {
+      key: "search.json",
+      absPath: searchJsonPath,
+      sha256,
+      contentType: "application/json; charset=utf-8",
+      size: bytes.byteLength,
+    };
+  }
+
+  return { pagesHtml: rewrittenPages, assets: mergedAssets };
+}
+
 // --- Shared Pass-1 Render & Content-Addressed Asset Upload Pipeline ---
 
 interface PreparedPass1Bundle {
   rootRelFile: string;
+  registryRootFile: string;
+  defaultTitle: string;
   docDir: string;
   serveRoot: string;
   manifest: ReturnType<typeof extractManifest>;
+  pages?: Record<string, { htmlSha256: string; manifest: ReturnType<typeof extractManifest> }>;
+  defaultRoute?: string;
   files: Record<string, string>;
   htmlSha256: string;
   assetManifest: Record<string, { sha256: string; contentType: string }>;
@@ -1126,6 +1221,130 @@ async function prepareAndUploadPass1Bundle(
   options: Pass1RenderOptions,
   actionLabel: "publish" | "update",
 ): Promise<PreparedPass1Bundle> {
+  const isDir = existsSync(resolvedDoc) && statSync(resolvedDoc).isDirectory();
+  const baseName = basename(resolvedDoc).toLowerCase();
+  const isConfigFile = baseName === "_quarto.yml" || baseName === "_quarto.yaml";
+  const project =
+    options.projectMode === "single"
+      ? null
+      : inspectQuartoProject(resolvedDoc, { quartoBin: options.quartoBin });
+  const useProjectMode =
+    isDir ||
+    isConfigFile ||
+    options.projectMode === "project" ||
+    Boolean(project && isMultiPageProjectType(project.projectType));
+
+  if (useProjectMode) {
+    if (!project) {
+      throw new Error(`No _quarto.yml or _quarto.yaml found in or above: ${resolvedDoc}`);
+    }
+    if (options.fullRender) {
+      options.onLog?.(`Running full project render before ${actionLabel} on ${project.projectDir}...`);
+      await runFullQuartoProjectRender({
+        projectDir: project.projectDir,
+        renderCmd: options.renderCmd,
+        quartoBin: options.quartoBin,
+        extraQuartoArgs: options.extraQuartoArgs,
+        onLog: options.onLog,
+      });
+    }
+
+    const pass1 = await runQuartoProjectPass1({
+      project,
+      luaFilterContent: LUA_FILTER_SOURCE,
+      extraQuartoArgs: options.extraQuartoArgs,
+      quartoBin: options.quartoBin,
+      useCache: options.useCache !== false,
+      forceRender: options.forceRender,
+      reuseSiteDir: options.reuseSiteDir,
+      onLog: options.onLog,
+    });
+
+    try {
+      const manifests = extractProjectManifests(
+        pass1.projectShadow,
+        pass1.pagesHtml,
+        pass1.sidecars,
+      );
+
+      const files: Record<string, string> = {};
+      for (const absQmd of pass1.projectShadow.watchedQmdFiles) {
+        const rel = toPosixRel(project.projectDir, absQmd);
+        files[rel] = normalizeLineEndings(readFileSync(absQmd, "utf8"));
+      }
+
+      const collected = await collectProjectPass1Assets(pass1.pagesHtml, {
+        siteDir: pass1.siteDir,
+        projectDir: project.projectDir,
+        serveRoot: pass1.projectShadow.serveRoot,
+      });
+
+      // Upload every page HTML blob (content-addressed deduplication)
+      const pagesPayload: Record<
+        string,
+        { htmlSha256: string; manifest: ReturnType<typeof extractManifest> }
+      > = {};
+      for (const route of pass1.projectShadow.pageOrder) {
+        const htmlStr = collected.pagesHtml[route]!;
+        const htmlBytes = new TextEncoder().encode(htmlStr);
+        const pageSha = await sha256BytesHex(htmlBytes);
+        await uploadBlobIfMissing(relay, pageSha, htmlBytes, "text/html; charset=utf-8");
+        pagesPayload[route] = {
+          htmlSha256: pageSha,
+          manifest: manifests[route]!,
+        };
+      }
+
+      // Deduplicate & upload shared static assets (e.g. site_libs/) once per SHA-256
+      const uniqueBySha = new Map<string, CollectedAsset>();
+      for (const asset of Object.values(collected.assets)) {
+        if (!uniqueBySha.has(asset.sha256)) {
+          uniqueBySha.set(asset.sha256, asset);
+        }
+      }
+
+      let uploadedAssets = 0;
+      let skippedAssets = 0;
+      for (const asset of uniqueBySha.values()) {
+        const bytes = new Uint8Array(readFileSync(asset.absPath));
+        const uploaded = await uploadBlobIfMissing(relay, asset.sha256, bytes, asset.contentType);
+        if (uploaded) uploadedAssets++;
+        else skippedAssets++;
+      }
+
+      const assetManifest: Record<string, { sha256: string; contentType: string }> = {};
+      for (const [key, info] of Object.entries(collected.assets)) {
+        assetManifest[key] = { sha256: info.sha256, contentType: info.contentType };
+      }
+
+      const defaultRoute = pass1.projectShadow.defaultRoute;
+      const defaultPage = pagesPayload[defaultRoute]!;
+      const rootRelFile = project.configPath
+        ? toPosixRel(project.projectDir, project.configPath)
+        : "_quarto.yml";
+
+      return {
+        rootRelFile,
+        registryRootFile: project.configPath ?? project.projectDir,
+        defaultTitle: project.title ?? basename(project.projectDir),
+        docDir: project.projectDir,
+        serveRoot: pass1.projectShadow.serveRoot,
+        manifest: defaultPage.manifest,
+        pages: pagesPayload,
+        defaultRoute,
+        files,
+        htmlSha256: defaultPage.htmlSha256,
+        assetManifest,
+        uploadedAssets,
+        skippedAssets,
+        totalAssets: Object.keys(assetManifest).length,
+        watchedFiles: Object.keys(files),
+      };
+    } finally {
+      cleanupPathsList(pass1.cleanupPaths);
+    }
+  }
+
   if (options.fullRender) {
     options.onLog?.(`Running full render before ${actionLabel} on ${resolvedDoc}...`);
     await runFullQuartoRender({
@@ -1195,6 +1414,8 @@ async function prepareAndUploadPass1Bundle(
 
     return {
       rootRelFile: pass1.shadow.rootRelFile,
+      registryRootFile: resolvedDoc,
+      defaultTitle: basename(resolvedDoc, extname(resolvedDoc)),
       docDir: pass1.shadow.docDir,
       serveRoot: pass1.shadow.serveRoot,
       manifest,
@@ -1330,7 +1551,7 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
       : {}),
   };
 
-  const title = options.title ?? basename(resolvedDoc, extname(resolvedDoc));
+  const title = options.title ?? bundle.defaultTitle;
   const pubRes = await fetch(
     `${relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
     {
@@ -1342,6 +1563,8 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
         rootFile: bundle.rootRelFile,
         title,
         htmlSha256: bundle.htmlSha256,
+        pages: bundle.pages,
+        defaultRoute: bundle.defaultRoute,
         assets: bundle.assetManifest,
         manifest: bundle.manifest,
         files: bundle.files,
@@ -1368,7 +1591,7 @@ export async function publishToRelay(options: PublishToRelayOptions): Promise<Pu
     {
       sessionId,
       relayUrl,
-      rootFile: resolvedDoc,
+      rootFile: bundle.registryRootFile,
       docDir: bundle.docDir,
       serveRoot: bundle.serveRoot,
       title,
@@ -1429,7 +1652,7 @@ export async function updateRelaySession(
     resolvedDoc = resolve(options.docPath);
   } else {
     const candidateTarget = resolve(options.target);
-    if (existsSync(candidateTarget) && statSync(candidateTarget).isFile()) {
+    if (existsSync(candidateTarget)) {
       resolvedDoc = candidateTarget;
     } else if (existingRecord?.rootFile) {
       resolvedDoc = resolve(existingRecord.rootFile);
@@ -1471,7 +1694,7 @@ export async function updateRelaySession(
 
   const bundle = await prepareAndUploadPass1Bundle(resolvedDoc, relay, options, "update");
 
-  const title = options.title ?? existingRecord?.title ?? basename(resolvedDoc, extname(resolvedDoc));
+  const title = options.title ?? existingRecord?.title ?? bundle.defaultTitle;
   const pubRes = await fetch(
     `${relayUrl}/admin/sessions/${encodeURIComponent(sessionId)}/publish`,
     {
@@ -1483,6 +1706,8 @@ export async function updateRelaySession(
         rootFile: bundle.rootRelFile,
         title: options.title,
         htmlSha256: bundle.htmlSha256,
+        pages: bundle.pages,
+        defaultRoute: bundle.defaultRoute,
         assets: bundle.assetManifest,
         manifest: bundle.manifest,
         files: bundle.files,
@@ -1517,7 +1742,7 @@ export async function updateRelaySession(
     {
       sessionId,
       relayUrl,
-      rootFile: resolvedDoc,
+      rootFile: bundle.registryRootFile,
       docDir: bundle.docDir,
       serveRoot: bundle.serveRoot,
       title,
@@ -1720,7 +1945,13 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
     options.configDir,
   );
 
-  const docDir = record?.docDir ?? (existsSync(options.target) ? dirname(resolve(options.target)) : process.cwd());
+  const docDir =
+    record?.docDir ??
+    (existsSync(options.target)
+      ? statSync(resolve(options.target)).isDirectory()
+        ? resolve(options.target)
+        : dirname(resolve(options.target))
+      : process.cwd());
   const serveRoot = record?.serveRoot ?? docDir;
 
   const query = new URLSearchParams();
@@ -1850,7 +2081,13 @@ export async function pullAllBranchesFromRelay(
     options.configDir,
   );
 
-  const docDir = record?.docDir ?? (existsSync(options.target) ? dirname(resolve(options.target)) : process.cwd());
+  const docDir =
+    record?.docDir ??
+    (existsSync(options.target)
+      ? statSync(resolve(options.target)).isDirectory()
+        ? resolve(options.target)
+        : dirname(resolve(options.target))
+      : process.cwd());
   const serveRoot = record?.serveRoot ?? docDir;
   const vcs = detectPullVcs(docDir, options.vcs, Boolean(options.dryRun));
 

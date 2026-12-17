@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320" width="640" height="320" role="img" aria-label="Briere thermal performance curve">
+  <rect width="640" height="320" fill="#f8fafc" rx="10" />
+  <g stroke="#e2e8f0" stroke-width="1">
+    <line x1="70" y1="60" x2="590" y2="60" />
+    <line x1="70" y1="120" x2="590" y2="120" />
+    <line x1="70" y1="180" x2="590" y2="180" />
+    <line x1="70" y1="240" x2="590" y2="240" />
+  </g>
+  <line x1="70" y1="260" x2="590" y2="260" stroke="#334155" stroke-width="2" />
+  <line x1="70" y1="40" x2="70" y2="260" stroke="#334155" stroke-width="2" />
+  <path d="M 110 260 C 200 250, 310 70, 415 70 C 485 70, 520 155, 540 260"
+        fill="none" stroke="#2563eb" stroke-width="4" stroke-linecap="round" />
+  <line x1="415" y1="70" x2="415" y2="260" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="5 5" />
+  <circle cx="415" cy="70" r="6" fill="#2563eb" />
+  <text x="415" y="54" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="600" fill="#1e40af">T_opt</text>
+  <text x="110" y="282" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#475569">T_min (15°C)</text>
+  <text x="540" y="282" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" fill="#475569">T_max (35°C)</text>
+  <text x="330" y="306" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="600" fill="#0f172a">Temperature (°C)</text>
+  <text x="26" y="155" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="600" fill="#0f172a" transform="rotate(-90 26 155)">Transmission Suitability</text>
+</svg>

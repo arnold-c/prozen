@@ -11,6 +11,11 @@ sandbox/
 *.log
 .DS_Store
 fixtures/basic-paper/paper_files/
+.quarto/
+fixtures/example-book/_book/
+fixtures/example-book-freeze/_book/
+fixtures/example-book-freeze/_freeze/
+fixtures/example-website/_site/
 .astro/
 .wrangler/
 site/public/__prozen/

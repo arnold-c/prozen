@@ -24,6 +24,7 @@ import {
   getFilesMap,
   lineRangeToOffsets,
   makeRegionId,
+  normalizePageRoute,
   splitByIncludes,
   syncProtocol,
 } from "@prozen/shared";
@@ -47,6 +48,7 @@ import {
 } from "./sandbox-history.ts";
 
 const SCROLL_STORAGE_KEY = "prozen:savedScrollY";
+const NAV_TARGET_STORAGE_KEY = "prozen:pendingNavTarget";
 const PREFS_STORAGE_KEY = "prozen:prefs:v1";
 const TAB_USER_NAME_KEY = "prozen:tabUserName";
 const TAB_USER_COLOR_KEY = "prozen:tabUserColor";
@@ -182,16 +184,22 @@ export interface RelayPageMeta {
   mode: "local" | "relay";
   basePath: string;
   branchId: string;
+  pageRoute?: string;
 }
 
 export function readRelayMetaFromDocument(doc: Document): RelayPageMeta {
   const modeMeta = doc.querySelector('meta[name="prozen-mode"]')?.getAttribute("content")?.trim();
   const baseMeta = doc.querySelector('meta[name="prozen-base"]')?.getAttribute("content")?.trim() ?? "";
   const branchMeta = doc.querySelector('meta[name="prozen-branch"]')?.getAttribute("content")?.trim() ?? "";
+  const pageMeta = doc.querySelector('meta[name="prozen-page"]')?.getAttribute("content")?.trim() ?? "";
   const mode: "local" | "relay" = modeMeta === "relay" ? "relay" : "local";
   const basePath = baseMeta.replace(/\/+$/, "");
   const branchId = branchMeta || "main";
-  return { mode, basePath, branchId };
+  const meta: RelayPageMeta = { mode, basePath, branchId };
+  if (pageMeta) {
+    meta.pageRoute = normalizePageRoute(pageMeta);
+  }
+  return meta;
 }
 
 function defaultCapabilitiesForMode(mode: "local" | "relay", browserEdit: boolean): SessionCapabilities {
@@ -264,6 +272,7 @@ export class ProzenClient {
   private mode: "local" | "relay";
   private basePath: string;
   private branchId: string;
+  private pageRoute: string | null;
   private branches: RelayBranchInfo[] = [];
   private role: SessionRole = "host";
   private capabilities: SessionCapabilities;
@@ -320,6 +329,7 @@ export class ProzenClient {
   private configBtn!: HTMLButtonElement;
   private configPopoverEl!: HTMLDivElement;
   private resyncBtn!: HTMLButtonElement;
+  private resyncProjectBtn!: HTMLButtonElement;
   private renderBtn!: HTMLButtonElement;
   private scrollBtn!: HTMLButtonElement;
   private popoverEl!: HTMLDivElement;
@@ -332,6 +342,7 @@ export class ProzenClient {
     this.mode = pageMeta.mode;
     this.basePath = pageMeta.basePath;
     this.branchId = pageMeta.branchId;
+    this.pageRoute = pageMeta.pageRoute ?? null;
     this.capabilities = defaultCapabilitiesForMode(this.mode, true);
 
     this.hydrated = hydrateDocument(document);
@@ -436,6 +447,7 @@ export class ProzenClient {
 
     yText.observe((_ev, tr) => {
       if (!this.crdtSynced || this.isPreviewingRevision) return;
+      if (!this.isFileOnActivePage(relFile)) return;
       // Refresh live DOM whenever a file changes (from local typing, remote peer, Neovim, or disk)
       const content = yText.toString();
       this.patchFile(relFile, content);
@@ -446,11 +458,56 @@ export class ProzenClient {
     });
   }
 
+  private get scrollStorageKey(): string {
+    return this.pageRoute ? `${SCROLL_STORAGE_KEY}:${this.pageRoute}` : SCROLL_STORAGE_KEY;
+  }
+
+  private isFileOnActivePage(relFile: string): boolean {
+    if (!this.manifest) return false;
+    const regionKeys = Object.keys(this.manifest.regions);
+    if (regionKeys.length === 0) return true;
+    return relFile in this.manifest.regions;
+  }
+
+  private resolveRouteUrl(route: string): string {
+    const norm = normalizePageRoute(route);
+    if (this.mode === "relay") {
+      const prefix =
+        this.branchId && this.branchId !== "main"
+          ? `${this.basePath}/b/${encodeURIComponent(this.branchId)}`
+          : this.basePath;
+      return `${prefix}/${norm}`;
+    }
+    return `/${norm}`;
+  }
+
+  public navigateToRoute(route: string, target?: { file?: string; line?: number }): void {
+    const norm = normalizePageRoute(route);
+    if (this.pageRoute && norm === this.pageRoute) {
+      if (target?.file && typeof target.line === "number") {
+        this.scrollToLine(target.file, target.line);
+      }
+      return;
+    }
+    if (target?.file && typeof target.line === "number") {
+      try {
+        sessionStorage.setItem(
+          NAV_TARGET_STORAGE_KEY,
+          JSON.stringify({ route: norm, file: target.file, line: target.line }),
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    window.location.href = this.resolveRouteUrl(norm);
+  }
+
   private onInitialCrdtSynced(): void {
     this.crdtSynced = true;
     const filesMap = getFilesMap(this.ydoc);
     for (const [relFile, yText] of filesMap.entries()) {
       this.attachYTextObserver(relFile, yText);
+      if (!this.isFileOnActivePage(relFile)) continue;
       const content = yText.toString();
       if (this.staleFiles.has(relFile) || this.morphedFiles.has(relFile)) {
         this.patchFile(relFile, content);
@@ -462,6 +519,22 @@ export class ProzenClient {
     this.renderRemotePresence();
     this.commentsPanel.refreshMarkers();
     this.updatePillUI();
+
+    // Apply any pending cross-page navigation scroll target
+    try {
+      const rawNav = sessionStorage.getItem(NAV_TARGET_STORAGE_KEY);
+      if (rawNav) {
+        const parsed = JSON.parse(rawNav) as { route?: string; file?: string; line?: number };
+        if (!parsed.route || !this.pageRoute || parsed.route === this.pageRoute) {
+          sessionStorage.removeItem(NAV_TARGET_STORAGE_KEY);
+          if (parsed.file && typeof parsed.line === "number") {
+            requestAnimationFrame(() => this.scrollToLine(parsed.file!, parsed.line!));
+          }
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
   }
 
   private annotatePass1File(file: string, content: string): void {
@@ -477,9 +550,9 @@ export class ProzenClient {
 
   private restoreScrollAfterSync(): void {
     try {
-      const saved = sessionStorage.getItem(SCROLL_STORAGE_KEY);
+      const saved = sessionStorage.getItem(this.scrollStorageKey);
       if (saved !== null) {
-        sessionStorage.removeItem(SCROLL_STORAGE_KEY);
+        sessionStorage.removeItem(this.scrollStorageKey);
         const y = Number(saved);
         if (Number.isFinite(y)) {
           requestAnimationFrame(() => {
@@ -517,6 +590,7 @@ export class ProzenClient {
         <button type="button" class="prozen-btn prozen-comments-btn" title="Open anchored comments">Comments</button>
         <button type="button" class="prozen-btn prozen-config-btn" title="Configure in-browser editing &amp; layout">Edit: H-Split ⚙</button>
         <button type="button" class="prozen-btn prozen-resync-btn" title="Refresh Pass-1 preview &amp; cache (resolves new links, cross-refs, citations, and code outputs)">Re-sync</button>
+        <button type="button" class="prozen-btn prozen-resync-project-btn" style="display:none" title="Re-render the full Quarto project Pass-1 preview (rebuilds sidebar, cross-page xrefs, search index, and _quarto.yml changes)">Re-sync Project</button>
         <button type="button" class="prozen-btn prozen-render-btn" title="Run a real full Quarto render (writes final output HTML)">Full Render</button>
         <button type="button" class="prozen-btn prozen-scroll-btn active" title="Toggle cursor scroll sync">Scroll: On</button>
       </span>
@@ -532,6 +606,7 @@ export class ProzenClient {
     this.commentsBtn = pill.querySelector(".prozen-comments-btn")!;
     this.configBtn = pill.querySelector(".prozen-config-btn")!;
     this.resyncBtn = pill.querySelector(".prozen-resync-btn")!;
+    this.resyncProjectBtn = pill.querySelector(".prozen-resync-project-btn")!;
     this.renderBtn = pill.querySelector(".prozen-render-btn")!;
     this.scrollBtn = pill.querySelector(".prozen-scroll-btn")!;
     const toggleBtn = pill.querySelector<HTMLButtonElement>(".prozen-toggle-btn")!;
@@ -576,7 +651,24 @@ export class ProzenClient {
 
     this.resyncBtn.addEventListener("click", () => {
       if (!this.capabilities.canResync) return;
-      this.sendCommand({ type: "resync_request" }, "/api/resync");
+      this.sendCommand(
+        {
+          type: "resync_request",
+          page: this.pageRoute ?? undefined,
+        },
+        "/api/resync",
+      );
+    });
+
+    this.resyncProjectBtn.addEventListener("click", () => {
+      if (!this.capabilities.canResync) return;
+      this.sendCommand(
+        {
+          type: "resync_request",
+          fullProject: true,
+        },
+        "/api/resync",
+      );
     });
 
     this.renderBtn.addEventListener("click", () => {
@@ -722,6 +814,11 @@ export class ProzenClient {
       },
       onJumpToFileLine: (file, line) => {
         this.jumpToFileLine(file, line);
+      },
+      getActivePageFiles: () => {
+        if (!this.manifest) return null;
+        const keys = Object.keys(this.manifest.regions);
+        return keys.length > 0 ? new Set(keys) : null;
       },
       onCountChange: (openCount, totalCount) => {
         this.openCommentCount = openCount;
@@ -892,16 +989,59 @@ export class ProzenClient {
     } catch {
       // Ignore storage errors
     }
+    if (this.mode === "relay" && this.pageRoute) {
+      const prefix =
+        nextBranchId && nextBranchId !== "main"
+          ? `${this.basePath}/b/${encodeURIComponent(nextBranchId)}`
+          : this.basePath;
+      window.location.href = `${prefix}/${this.pageRoute}`;
+      return;
+    }
     const url = new URL(window.location.href);
     url.searchParams.set("branch", nextBranchId);
     window.location.href = url.toString();
   }
 
+  private get isMultiPageProject(): boolean {
+    return Boolean(this.manifest?.pages && this.manifest.pages.length > 1);
+  }
+
+  private get projectKindLabel(): string {
+    if (this.manifest?.projectType === "book") return "Book";
+    if (this.manifest?.projectType === "website") return "Site";
+    return "Project";
+  }
+
   private syncCapabilitiesUI(): void {
     // Strictly hide Re-sync, Full Render, and local-editor Scroll Sync when not hosting locally
+    const multiPage = this.isMultiPageProject;
+    const kindLabel = this.projectKindLabel;
+
     this.resyncBtn.style.display = this.capabilities.canResync ? "" : "none";
+    this.resyncProjectBtn.style.display =
+      this.capabilities.canResync && multiPage ? "" : "none";
     this.renderBtn.style.display = this.capabilities.canFullRender ? "" : "none";
     this.scrollBtn.style.display = this.supportsLocalEditor() ? "" : "none";
+
+    if (multiPage) {
+      this.resyncBtn.textContent = "Re-sync Page";
+      this.resyncBtn.title =
+        "Re-render only the current page (fast incremental Pass-1 refresh)";
+      this.resyncProjectBtn.textContent = `Re-sync ${kindLabel}`;
+      this.resyncProjectBtn.title = this.manifest?.configDirty
+        ? `_quarto.yml changed — re-render the full ${kindLabel.toLowerCase()} to update navigation & config`
+        : `Re-render the full ${kindLabel.toLowerCase()} Pass-1 preview (rebuilds sidebar, cross-page xrefs, and search index)`;
+      this.resyncProjectBtn.classList.toggle("warn", Boolean(this.manifest?.configDirty));
+      this.renderBtn.textContent = `Render ${kindLabel}`;
+      this.renderBtn.title = `Run a real full Quarto render for the entire ${kindLabel.toLowerCase()} (writes final output)`;
+    } else {
+      this.resyncBtn.textContent = "Re-sync";
+      this.resyncBtn.title =
+        "Refresh Pass-1 preview & cache (resolves new links, cross-refs, citations, and code outputs)";
+      this.resyncProjectBtn.classList.remove("warn");
+      this.renderBtn.textContent = "Full Render";
+      this.renderBtn.title = "Run a real full Quarto render (writes final output HTML)";
+    }
 
     const canViewHistory = this.capabilities.canViewHistory !== false;
     // History button visible in relay mode once capabilities arrive (or if restored open on branch switch)
@@ -944,7 +1084,23 @@ export class ProzenClient {
       this.openCommentCount > 0 ? `Comments (${this.openCommentCount})` : "Comments";
   }
 
+  private findRouteForFile(file: string): string | null {
+    const pages = this.manifest?.pages;
+    if (!pages || pages.length === 0) return null;
+    const direct = pages.find((p) => p.sourceFile === file);
+    if (direct) return direct.route;
+    const viaInclude = pages.find((p) => p.files.includes(file));
+    return viaInclude ? viaInclude.route : null;
+  }
+
   private jumpToFileLine(file: string, line: number): void {
+    if (!this.isFileOnActivePage(file)) {
+      const route = this.findRouteForFile(file);
+      if (route) {
+        this.navigateToRoute(route, { file, line });
+        return;
+      }
+    }
     const hosts = Array.from(this.hydrated.regionHosts.values()).filter(
       (h) => h.getAttribute(MARKERS.fileAttr) === file,
     );
@@ -1076,27 +1232,32 @@ export class ProzenClient {
       this.dotEl.classList.add("disconnected");
       this.statusTextEl.textContent = "Disconnected";
       this.resyncBtn.disabled = true;
+      this.resyncProjectBtn.disabled = true;
       this.renderBtn.disabled = true;
     } else if (this.syncing) {
       this.dotEl.classList.add("syncing");
       this.statusTextEl.textContent = "Syncing preview…";
       this.resyncBtn.disabled = true;
+      this.resyncProjectBtn.disabled = true;
       this.renderBtn.disabled = this.rendering;
     } else if (this.rendering) {
       this.dotEl.classList.add("syncing");
       this.statusTextEl.textContent = "Full rendering…";
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = true;
     } else if (errorMsg) {
       this.dotEl.classList.add("disconnected");
       this.statusTextEl.textContent = "Render error";
       this.pillEl.title = errorMsg;
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = false;
     } else if (this.renderNotice) {
       this.pillEl.title = "";
       this.statusTextEl.textContent = this.renderNotice;
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = false;
     } else {
       this.pillEl.title =
@@ -1117,6 +1278,7 @@ export class ProzenClient {
         this.statusTextEl.textContent = `Watching files${peerSuffix}`;
       }
       this.resyncBtn.disabled = false;
+      this.resyncProjectBtn.disabled = false;
       this.renderBtn.disabled = false;
     }
 
@@ -1508,6 +1670,7 @@ export class ProzenClient {
     this.awareness.setLocalState({
       ...prev,
       user: this.userIdentity,
+      page: this.pageRoute ?? prev.page,
     });
   }
 
@@ -1524,7 +1687,8 @@ export class ProzenClient {
       name: string;
       email?: string;
       color: string;
-      editing?: { file: string; startLine: number };
+      page?: string;
+      editing?: { file: string; startLine: number; page?: string };
     }> = [];
 
     for (const [clientId, rawState] of this.awareness.getStates().entries()) {
@@ -1534,13 +1698,17 @@ export class ProzenClient {
       const name = st?.user?.name || "Collaborator";
       const email = st?.user?.email;
       const editing = st?.editing;
+      const peerPage = editing?.page ?? st?.page;
       remotePeers.push({
         name,
         email,
         color,
-        editing: editing ? { file: editing.file, startLine: editing.startLine } : undefined,
+        page: peerPage,
+        editing: editing
+          ? { file: editing.file, startLine: editing.startLine, page: editing.page ?? peerPage }
+          : undefined,
       });
-      if (!editing) continue;
+      if (!editing || !this.isFileOnActivePage(editing.file)) continue;
 
       // Find matching prose block element for that peer
       const candidates = Array.from(
@@ -1582,13 +1750,28 @@ export class ProzenClient {
         chip.className = "prozen-peer-avatar";
         chip.style.backgroundColor = p.color;
         chip.textContent = (p.name.trim()[0] || "?").toUpperCase();
+        const onOtherPage = Boolean(p.page && this.pageRoute && p.page !== this.pageRoute);
         chip.title = p.editing
-          ? `${p.name}${p.email ? ` (${p.email})` : ""} — editing ${p.editing.file}:${p.editing.startLine} (click to jump)`
-          : `${p.name}${p.email ? ` (${p.email})` : ""} — viewing`;
+          ? `${p.name}${p.email ? ` (${p.email})` : ""} — editing ${p.editing.file}:${p.editing.startLine}${onOtherPage ? ` on ${p.page}` : ""} (click to jump)`
+          : onOtherPage
+            ? `${p.name}${p.email ? ` (${p.email})` : ""} — viewing ${p.page} (click to jump)`
+            : `${p.name}${p.email ? ` (${p.email})` : ""} — viewing`;
         if (p.editing) {
           const targetEdit = p.editing;
           chip.addEventListener("click", () => {
-            this.jumpToFileLine(targetEdit.file, targetEdit.startLine);
+            if (targetEdit.page && this.pageRoute && targetEdit.page !== this.pageRoute) {
+              this.navigateToRoute(targetEdit.page, {
+                file: targetEdit.file,
+                line: targetEdit.startLine,
+              });
+            } else {
+              this.jumpToFileLine(targetEdit.file, targetEdit.startLine);
+            }
+          });
+        } else if (onOtherPage && p.page) {
+          const targetPage = p.page;
+          chip.addEventListener("click", () => {
+            this.navigateToRoute(targetPage);
           });
         }
         this.peersEl.appendChild(chip);
@@ -1658,6 +1841,9 @@ export class ProzenClient {
     if (this.mode === "relay" && this.branchId) {
       params.set("branch", this.branchId);
     }
+    if (this.pageRoute && (path === "/__prozen/ws" || path === "/__prozen/events")) {
+      params.set("page", this.pageRoute);
+    }
     if (extraQuery) {
       for (const [k, v] of Object.entries(extraQuery)) {
         params.set(k, v);
@@ -1668,7 +1854,7 @@ export class ProzenClient {
   }
 
   private sendCommand(
-    msg: { type: "resync_request" } | { type: "render_request" },
+    msg: { type: "resync_request"; page?: string; fullProject?: boolean } | { type: "render_request" },
     httpFallbackPath: string,
   ): void {
     if (this.transport === "ws" && this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1681,7 +1867,16 @@ export class ProzenClient {
         body: JSON.stringify(msg),
       });
     } else {
-      void fetch(httpFallbackPath, { method: "POST" });
+      const hasBody = msg.type === "resync_request" && (msg.page || msg.fullProject);
+      void fetch(httpFallbackPath, {
+        method: "POST",
+        ...(hasBody
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ page: msg.page, fullProject: msg.fullProject }),
+            }
+          : {}),
+      });
     }
   }
 
@@ -1789,7 +1984,14 @@ export class ProzenClient {
       this.transport = "ws";
       this.connected = true;
       this.reconnectDelayMs = 300;
-      ws.send(JSON.stringify({ type: "hello", role: "browser", crdt: true }));
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          role: "browser",
+          crdt: true,
+          page: this.pageRoute ?? undefined,
+        }),
+      );
       this.updatePillUI();
     });
 
@@ -1986,12 +2188,15 @@ export class ProzenClient {
             prev.docDir !== msg.manifest.docDir)
         ) {
           try {
-            sessionStorage.setItem(SCROLL_STORAGE_KEY, String(window.scrollY));
+            sessionStorage.setItem(this.scrollStorageKey, String(window.scrollY));
           } catch {
             // Ignore storage errors
           }
           location.reload();
           return;
+        }
+        if (msg.manifest.pageRoute && !this.pageRoute) {
+          this.pageRoute = normalizePageRoute(msg.manifest.pageRoute);
         }
 
         if (Array.isArray(msg.staleFiles)) {
@@ -2005,6 +2210,9 @@ export class ProzenClient {
         this.syncConfigPopoverUI();
         this.historyPanel?.syncIdentityUI();
         this.commentsPanel?.syncIdentityUI();
+        this.commentsPanel?.setMultiPage(
+          Boolean(msg.manifest.pages && msg.manifest.pages.length > 1),
+        );
         this.publishBaseAwareness();
         if (this.branches.length > 0) {
           this.historyPanel?.updateBranches(this.branches, this.branchId);
@@ -2035,6 +2243,22 @@ export class ProzenClient {
         this.scrollToLine(msg.file, msg.line);
         break;
       }
+      case "navigate": {
+        if (this.scrollSyncEnabled) {
+          this.navigateToRoute(msg.route, { file: msg.file, line: msg.line });
+        }
+        break;
+      }
+      case "project_config_changed": {
+        if (this.manifest) {
+          this.manifest.configDirty = true;
+        }
+        const label = this.isMultiPageProject ? `Re-sync ${this.projectKindLabel}` : "Re-sync";
+        this.showToast(`${msg.file} changed — click ${label} to rebuild navigation`, "warn");
+        this.syncCapabilitiesUI();
+        this.updatePillUI();
+        break;
+      }
       case "sync_started": {
         this.syncing = true;
         this.updatePillUI();
@@ -2043,8 +2267,13 @@ export class ProzenClient {
       case "sync_complete": {
         this.syncing = false;
         this.manifest = msg.manifest;
+        // For incremental single-page resyncs, skip reloading tabs viewing unrelated pages
+        if (msg.page && this.pageRoute && normalizePageRoute(msg.page) !== this.pageRoute) {
+          this.updatePillUI();
+          break;
+        }
         try {
-          sessionStorage.setItem(SCROLL_STORAGE_KEY, String(window.scrollY));
+          sessionStorage.setItem(this.scrollStorageKey, String(window.scrollY));
         } catch {
           // Ignore storage errors
         }
@@ -2111,6 +2340,7 @@ export class ProzenClient {
 
   private patchFile(file: string, content: string, cursorLine?: number): void {
     if (!this.manifest) return;
+    if (!this.isFileOnActivePage(file)) return;
     this.morphedFiles.add(file);
 
     const { chunks } = splitByIncludes(content, true);

@@ -185,10 +185,13 @@ export interface RelayBranchPeerPresence {
   email?: string;
   color: string;
   role: SessionRole;
+  /** Active page route for multi-page website/book sessions (e.g. "chapters/01-intro.html") */
+  page?: string;
   editing?: {
     file: string;
     startLine: number;
     endLine: number;
+    page?: string;
   };
 }
 
@@ -246,6 +249,7 @@ export interface ProzenAwarenessEditing {
   file: string;
   startLine: number;
   endLine: number;
+  page?: string;
   startRel?: number[];
   endRel?: number[];
   anchorRel?: number[];
@@ -254,7 +258,40 @@ export interface ProzenAwarenessEditing {
 
 export interface ProzenAwarenessState {
   user?: ProzenUserIdentity;
+  /** Active page route in multi-page website/book projects */
+  page?: string;
   editing?: ProzenAwarenessEditing | null;
+}
+
+export type QuartoProjectType = "default" | "website" | "book" | "manuscript";
+
+export interface PageRouteInfo {
+  /** Normalized route path relative to site output root (e.g. "index.html", "chapters/01-intro.html") */
+  route: string;
+  /** POSIX path of the root .qmd file relative to projectDir */
+  sourceFile: string;
+  /** Optional human-readable page/chapter title */
+  title?: string;
+  /** All .qmd files (root + includes) rendered on this page, relative to projectDir */
+  files: string[];
+}
+
+/**
+ * Normalize a URL pathname or relative route into a canonical POSIX route key
+ * relative to the site root (no leading slash, directory URLs map to `.../index.html`).
+ */
+export function normalizePageRoute(rawPath: string): string {
+  const withoutQuery = rawPath.split(/[?#]/)[0] ?? "";
+  let decoded = withoutQuery;
+  try {
+    decoded = decodeURIComponent(withoutQuery);
+  } catch {
+    // Keep raw if malformed percent-encoding
+  }
+  const normalized = decoded.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized) return "index.html";
+  if (normalized.endsWith("/")) return `${normalized}index.html`;
+  return normalized;
 }
 
 export interface RegionInfo {
@@ -313,7 +350,15 @@ export interface PreviewManifest {
   docDir: string;
   renderedAt: string;
   watchedFiles: string[];
-  /** Relative POSIX path (from docDir) -> ordered prose regions belonging to that file */
+  /** Present for multi-page Quarto website/book projects */
+  projectType?: QuartoProjectType;
+  /** Normalized route of the currently viewed page in multi-page projects (e.g. "chapters/01-intro.html") */
+  pageRoute?: string;
+  /** Complete ordered page index for multi-page website/book projects */
+  pages?: PageRouteInfo[];
+  /** True when `_quarto.yml` changed on disk since Pass 1 */
+  configDirty?: boolean;
+  /** Relative POSIX path (from docDir, or projectDir in project mode) -> ordered prose regions belonging to that file */
   regions: Record<string, RegionInfo[]>;
   /** True when the document uses knitr (enables bare `` `r expr` `` inline R syntax) */
   knitrInlineR?: boolean;
@@ -373,10 +418,10 @@ export interface SessionsLockfile {
 // --- WebSocket Messages ---
 
 export type ClientToServerMessage =
-  | { type: "hello"; role: "editor" | "browser"; editor?: string; crdt?: boolean }
+  | { type: "hello"; role: "editor" | "browser"; editor?: string; crdt?: boolean; page?: string }
   | { type: "buffer_update"; file: string; content: string; cursorLine?: number }
   | { type: "cursor_move"; file: string; line: number }
-  | { type: "resync_request" }
+  | { type: "resync_request"; page?: string; fullProject?: boolean }
   | { type: "render_request" };
 
 export type ServerToClientMessage =
@@ -401,8 +446,10 @@ export type ServerToClientMessage =
     }
   | { type: "patch_file"; file: string; content: string; cursorLine?: number; source: "editor" | "watcher" }
   | { type: "scroll_to"; file: string; line: number }
+  | { type: "navigate"; route: string; file?: string; line?: number }
+  | { type: "project_config_changed"; file: string }
   | { type: "sync_started" }
-  | { type: "sync_complete"; manifest: PreviewManifest; pass1VersionId?: string }
+  | { type: "sync_complete"; manifest: PreviewManifest; pass1VersionId?: string; page?: string }
   | { type: "sync_error"; message: string }
   | { type: "render_started" }
   | { type: "render_complete"; durationMs: number }

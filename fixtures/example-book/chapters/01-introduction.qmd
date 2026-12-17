@@ -1,0 +1,15 @@
+# Introduction {#sec-intro}
+
+Vector-borne disease transmission responds nonlinearly to ambient temperature [@mordecai2013; @smith2020]. As shown in @fig-curve, transmission suitability rises steadily toward an optimal temperature $T_{\text{opt}}$ before dropping sharply near the upper thermal limit $T_{\max}$.
+
+![Illustrative Briere thermal performance curve showing optimal transmission temperature $T_{\text{opt}}$ and upper thermal cutoff $T_{\max}$.](../images/thermal-curve.svg){#fig-curve}
+
+A standard asymmetric functional form is the Briere curve (@eq-briere):
+
+$$
+B(T) = c \, T (T - T_{\min}) \sqrt{T_{\max} - T}
+$$ {#eq-briere}
+
+See @sec-methods for the parameter summary in @tbl-params, and @sec-appendix for additional derivations.
+
+{{< include /_includes/shared-note.qmd >}}

@@ -1,0 +1,20 @@
+# Preface {.unnumbered}
+
+This minimal Quarto book uses `execute: freeze: auto` with **pure Base Julia** cells (no extra Julia packages required) so you can test Prozen's `_freeze/` isolation, cell preservation, and single-page vs. full-book re-syncs.
+
+## How to test `_freeze/` isolation
+
+1. Generate a real `_freeze/` directory first:
+   ```bash
+   quarto render fixtures/example-book-freeze
+   ```
+2. Launch Prozen on the book:
+   ```bash
+   bun run dev fixtures/example-book-freeze --open
+   ```
+3. Navigate to [Chapter 1](chapters/01-simulation.qmd) (`@fig-sim`) and edit prose around the Julia figure and inline value — the SVG output stays frozen in place without re-running Julia.
+4. Change a Julia cell or inline expression and click **`Re-sync Page`** (re-renders only the current chapter) vs. **`Re-sync Book`** (rebuilds the entire book).
+5. Verify your real `fixtures/example-book-freeze/_freeze/` was never modified with `prozen:region-start` markers:
+   ```bash
+   grep -rn "prozen:" fixtures/example-book-freeze/_freeze/ || echo "Clean!"
+   ```

@@ -6,6 +6,7 @@ export interface WatcherCallbacks {
   onQmdChange: (absPath: string, content: string) => void;
   onCssChange: (absPath: string) => void;
   onBibChange: (absPath: string) => void;
+  onConfigChange?: (absPath: string) => void;
 }
 
 /**
@@ -114,8 +115,11 @@ export class ProjectWatcher {
     }
     this.lastContentHash.set(absPath, hash);
 
+    const name = basename(absPath).toLowerCase();
     const ext = extname(absPath).toLowerCase();
-    if (ext === ".qmd" || ext === ".md") {
+    if (name === "_quarto.yml" || name === "_quarto.yaml") {
+      this.callbacks.onConfigChange?.(absPath);
+    } else if (ext === ".qmd" || ext === ".md") {
       this.callbacks.onQmdChange(absPath, content);
     } else if (ext === ".css" || ext === ".scss") {
       this.callbacks.onCssChange(absPath);

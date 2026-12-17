@@ -1,0 +1,21 @@
+project:
+  type: website
+  output-dir: _site
+
+website:
+  title: "Prozen Demo Site"
+  search: true
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - href: posts/live-editing/index.qmd
+        text: Field Notes
+      - href: about.qmd
+        text: About
+
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    toc: true
