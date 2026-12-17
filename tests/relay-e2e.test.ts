@@ -359,6 +359,28 @@ describe("Slice 4: Relay HTTP + WebSocket + SSE + Cloudflare Access E2E", () => 
         "Alice live prose edit.",
       );
 
+      // Before saving a checkpoint, `/__prozen/history` surfaces live `workingCopy` and `/__prozen/revisions/@working` serves its diff
+      const liveHistRes = await fetch(`${relay.url}/s/paper-demo/__prozen/history`, {
+        headers: { "Cf-Access-Jwt-Assertion": aliceJwt },
+      });
+      expect(liveHistRes.status).toBe(200);
+      const liveHist = (await liveHistRes.json()) as RelayHistoryPayload;
+      expect(liveHist.workingCopy?.main?.changedFiles).toEqual(["paper.qmd"]);
+      expect(liveHist.workingCopy?.main?.authors).toContain("alice@uni.edu");
+
+      const wcDetailRes = await fetch(
+        `${relay.url}/s/paper-demo/__prozen/revisions/${encodeURIComponent("@working")}?branch=main`,
+        { headers: { "Cf-Access-Jwt-Assertion": aliceJwt } },
+      );
+      expect(wcDetailRes.status).toBe(200);
+      const wcDetail = (await wcDetailRes.json()) as {
+        revision: { id: string; kind: string };
+        diffs: Array<{ file: string; unifiedDiff: string }>;
+      };
+      expect(wcDetail.revision.id).toBe("@working");
+      expect(wcDetail.revision.kind).toBe("working");
+      expect(wcDetail.diffs[0]?.unifiedDiff).toContain("+Alice live prose edit.");
+
       // Alice attempts to tamper with `{julia}` code cell -> rejected with prose_rejected!
       applyTextDiffToYText(
         getOrCreateFileText(aliceClient.doc, "paper.qmd"),

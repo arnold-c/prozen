@@ -1203,6 +1203,28 @@
   border-left: 4px solid #10b981;
 }
 
+.prozen-rev-item.is-working-copy {
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.14), rgba(245, 158, 11, 0.03));
+  border-left: 4px dashed #f59e0b;
+}
+
+.prozen-working-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  color: #ffffff;
+}
+
+.prozen-working-files {
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #92400e;
+}
+
 .prozen-rev-item.selected {
   background: rgba(245, 158, 11, 0.09);
   border-left: 4px solid #d97706;
@@ -1379,6 +1401,11 @@
 .prozen-rev-kind.kind-branch {
   background: #f3e8ff;
   color: #7e22ce;
+}
+
+.prozen-rev-kind.kind-working {
+  background: #fef3c7;
+  color: #b45309;
 }
 
 .prozen-rev-id {

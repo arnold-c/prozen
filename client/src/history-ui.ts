@@ -5,7 +5,10 @@ import type {
   RelayRevisionDetail,
   RelayRevisionSummary,
   SessionCapabilities,
+  WorkingCopyDiffSummary,
 } from "@prozen/shared";
+
+export const WORKING_COPY_REV_ID = "@working";
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 export type HistoryViewMode = "timeline" | "graph";
@@ -939,6 +942,17 @@ export class ProzenHistoryPanel {
           throw new Error(`Failed to load history (${res.status})`);
         }
         this.history = (await res.json()) as RelayHistoryPayload;
+        // Live working copy changes continuously; never serve a stale cached diff after refresh
+        this.detailCache.delete(WORKING_COPY_REV_ID);
+        if (this.selectedRevId === WORKING_COPY_REV_ID) {
+          if (!this.getActiveWorkingCopy()) {
+            this.selectedRevId = null;
+            this.selectedDetail = null;
+            this.detailError = null;
+          } else {
+            this.selectedDetail = null;
+          }
+        }
         if (Array.isArray(this.history.activePeers)) {
           this.activePeers = this.history.activePeers;
         }
@@ -947,6 +961,9 @@ export class ProzenHistoryPanel {
         this.renderBranchOptions(this.history.branches);
         this.renderCurrentRevBand();
         this.renderHistoryView();
+        if (this.selectedRevId === WORKING_COPY_REV_ID && this.getActiveWorkingCopy()) {
+          void this.selectRevision(WORKING_COPY_REV_ID);
+        }
       } catch (err) {
         this.setStatus(err instanceof Error ? err.message : String(err), true);
       } finally {
@@ -1000,10 +1017,91 @@ export class ProzenHistoryPanel {
     `;
   }
 
+  private getActiveWorkingCopy(): WorkingCopyDiffSummary | null {
+    const wc = this.history?.workingCopy?.[this.currentBranchId];
+    return wc && wc.stats.filesChanged > 0 ? wc : null;
+  }
+
+  private buildWorkingCopyRevisionSummary(wc: WorkingCopyDiffSummary): RelayRevisionSummary {
+    return {
+      id: WORKING_COPY_REV_ID,
+      parentId: wc.parentId,
+      branchId: wc.branchId,
+      pass1VersionId: "",
+      kind: "working",
+      authors: wc.authors,
+      message: "Working copy (uncommitted)",
+      stats: wc.stats,
+      restoredFrom: null,
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  private createWorkingCopyRowEl(wc: WorkingCopyDiffSummary): HTMLDivElement {
+    const rev = this.buildWorkingCopyRevisionSummary(wc);
+    const isSelected = this.selectedRevId === WORKING_COPY_REV_ID;
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "prozen-rev-wrapper is-working-copy";
+    wrapper.dataset.revId = WORKING_COPY_REV_ID;
+
+    const item = document.createElement("div");
+    item.className = "prozen-rev-item is-working-copy";
+    item.setAttribute("role", "button");
+    item.setAttribute("tabindex", "0");
+    item.dataset.revId = WORKING_COPY_REV_ID;
+    if (isSelected) item.classList.add("selected");
+
+    const fileCount = wc.stats.filesChanged;
+    const statsLabel = `+${wc.stats.linesAdded}/-${wc.stats.linesRemoved} · ${fileCount} file${fileCount === 1 ? "" : "s"}`;
+    const authorLabel =
+      wc.authors.length > 0
+        ? wc.authors.map((a) => this.formatAuthor(a)).join(", ")
+        : "uncommitted edits";
+    const filesHint =
+      wc.changedFiles.length > 0
+        ? `<div class="prozen-working-files">${escapeHtml(wc.changedFiles.slice(0, 3).join(", "))}${
+            wc.changedFiles.length > 3 ? ` (+${wc.changedFiles.length - 3} more)` : ""
+          }</div>`
+        : "";
+
+    item.innerHTML = `
+      <div class="prozen-rev-top">
+        <span class="prozen-rev-chevron">${isSelected ? "▾" : "▸"}</span>
+        <span class="prozen-rev-kind kind-working">uncommitted</span>
+        <span class="prozen-working-badge">LIVE</span>
+        <span class="prozen-rev-stats">${escapeHtml(statsLabel)}</span>
+      </div>
+      <div class="prozen-rev-msg">Working copy (uncommitted)</div>
+      ${filesHint}
+      <div class="prozen-rev-meta">
+        <span class="prozen-rev-author">${escapeHtml(authorLabel)}</span>
+        <span class="prozen-rev-time">unsaved checkpoint</span>
+      </div>
+    `;
+
+    item.addEventListener("click", () => {
+      void this.toggleRevision(WORKING_COPY_REV_ID);
+    });
+    item.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        void this.toggleRevision(WORKING_COPY_REV_ID);
+      }
+    });
+
+    wrapper.appendChild(item);
+    if (isSelected) {
+      wrapper.appendChild(this.createInlineDetailEl(rev));
+    }
+    return wrapper;
+  }
+
   private renderHistoryView(): void {
     this.renderCurrentRevBand();
     this.listEl.innerHTML = "";
-    if (!this.history || this.history.revisions.length === 0) {
+    const activeWc = this.getActiveWorkingCopy();
+    if (!this.history || (this.history.revisions.length === 0 && !activeWc)) {
       this.listEl.innerHTML = `<div class="prozen-drawer-empty">No revisions recorded yet.</div>`;
       return;
     }
@@ -1018,6 +1116,10 @@ export class ProzenHistoryPanel {
   private renderActiveBranchTimeline(history: RelayHistoryPayload): void {
     const timeline = buildActiveBranchTimeline(history, this.currentBranchId);
     const currentRevId = this.getCurrentActiveRevisionId();
+    const activeWc = this.getActiveWorkingCopy();
+    if (activeWc) {
+      this.listEl.appendChild(this.createWorkingCopyRowEl(activeWc));
+    }
 
     for (const row of timeline.rows) {
       const { rev, nestedBranches } = row;
@@ -1159,6 +1261,11 @@ export class ProzenHistoryPanel {
       legend.appendChild(chip);
     }
     this.listEl.appendChild(legend);
+
+    const activeWc = this.getActiveWorkingCopy();
+    if (activeWc) {
+      this.listEl.appendChild(this.createWorkingCopyRowEl(activeWc));
+    }
 
     const graphContainer = document.createElement("div");
     graphContainer.className = "prozen-graph-container";
@@ -1341,7 +1448,8 @@ export class ProzenHistoryPanel {
       return panel;
     }
 
-    const isPreviewingThis = this.previewingDetail?.revision.id === rev.id;
+    const isWorkingCopy = rev.id === WORKING_COPY_REV_ID;
+    const isPreviewingThis = !isWorkingCopy && this.previewingDetail?.revision.id === rev.id;
     const authors =
       rev.authors.length > 0 ? rev.authors.map((a) => this.formatAuthor(a)).join(", ") : "unknown";
     const diffSections = detail.diffs
@@ -1362,25 +1470,31 @@ export class ProzenHistoryPanel {
 
     panel.innerHTML = `
       <div class="prozen-inline-detail-banner">
-        <span>Change Details · <code>${escapeHtml(rev.id)}</code></span>
+        <span>${isWorkingCopy ? "Uncommitted Diff" : "Change Details"} · <code>${escapeHtml(rev.id)}</code></span>
         <button type="button" class="prozen-drawer-icon-btn prozen-detail-close-btn" title="Collapse details">×</button>
       </div>
       <div class="prozen-inline-detail-meta">
         <span><strong>Authors:</strong> ${escapeHtml(authors)}</span>
-        <span><strong>Edited:</strong> ${escapeHtml(formatExactTime(rev.createdAt))}</span>
+        <span><strong>${isWorkingCopy ? "Base:" : "Edited:"}</strong> ${escapeHtml(isWorkingCopy ? (rev.parentId ?? "HEAD") : formatExactTime(rev.createdAt))}</span>
       </div>
       <div class="prozen-detail-actions">
         ${
-          this.capabilities.canRollback && !isAlreadyHead
-            ? `<button type="button" class="prozen-primary-btn prozen-detail-restore-btn" title="Restore ${escapeHtml(this.currentBranchId)} directly to this version">Restore version</button>`
-            : ""
+          isWorkingCopy
+            ? this.capabilities.canCheckpoint
+              ? `<button type="button" class="prozen-primary-btn prozen-detail-save-checkpoint-btn" title="Save these uncommitted edits as a named checkpoint">Save checkpoint</button>`
+              : ""
+            : `${
+                this.capabilities.canRollback && !isAlreadyHead
+                  ? `<button type="button" class="prozen-primary-btn prozen-detail-restore-btn" title="Restore ${escapeHtml(this.currentBranchId)} directly to this version">Restore version</button>`
+                  : ""
+              }
+              <button type="button" class="prozen-secondary-btn prozen-detail-preview-btn">
+                ${isPreviewingThis ? "Exit preview" : "Preview version"}
+              </button>`
         }
-        <button type="button" class="prozen-secondary-btn prozen-detail-preview-btn">
-          ${isPreviewingThis ? "Exit preview" : "Preview version"}
-        </button>
       </div>
       ${
-        this.capabilities.canBranch
+        !isWorkingCopy && this.capabilities.canBranch
           ? `<form class="prozen-new-branch-form">
                <input type="text" class="prozen-new-branch-input" maxlength="40" placeholder="New branch from ${escapeHtml(rev.id)}…" />
                <button type="submit" class="prozen-secondary-btn">Branch</button>
@@ -1388,7 +1502,7 @@ export class ProzenHistoryPanel {
           : ""
       }
       <div class="prozen-detail-diffs">
-        ${diffSections || `<div class="prozen-diff-empty">No prose diff from parent revision.</div>`}
+        ${diffSections || `<div class="prozen-diff-empty">${isWorkingCopy ? "No uncommitted prose changes." : "No prose diff from parent revision."}</div>`}
       </div>
     `;
 
@@ -1399,7 +1513,11 @@ export class ProzenHistoryPanel {
       this.renderHistoryView();
     });
 
-    panel.querySelector(".prozen-detail-preview-btn")!.addEventListener("click", () => {
+    panel.querySelector(".prozen-detail-save-checkpoint-btn")?.addEventListener("click", () => {
+      void this.saveCheckpoint(this.checkpointInputEl.value.trim());
+    });
+
+    panel.querySelector(".prozen-detail-preview-btn")?.addEventListener("click", () => {
       if (this.previewingDetail?.revision.id === rev.id) {
         this.exitPreview();
       } else {
@@ -1438,13 +1556,16 @@ export class ProzenHistoryPanel {
   public async selectRevision(revId: string): Promise<void> {
     this.selectedRevId = revId;
     this.detailError = null;
+    const isWorking = revId === WORKING_COPY_REV_ID;
 
-    const cached = this.detailCache.get(revId);
-    if (cached) {
-      this.selectedDetail = cached;
-      this.detailLoadingRevId = null;
-      this.renderHistoryView();
-      return;
+    if (!isWorking) {
+      const cached = this.detailCache.get(revId);
+      if (cached) {
+        this.selectedDetail = cached;
+        this.detailLoadingRevId = null;
+        this.renderHistoryView();
+        return;
+      }
     }
 
     this.selectedDetail = null;
@@ -1452,15 +1573,18 @@ export class ProzenHistoryPanel {
     this.renderHistoryView();
 
     try {
+      const query = isWorking ? `?branch=${encodeURIComponent(this.currentBranchId)}` : "";
       const res = await this.fetchFn(
-        this.apiUrl(`/__prozen/revisions/${encodeURIComponent(revId)}`),
+        this.apiUrl(`/__prozen/revisions/${encodeURIComponent(revId)}${query}`),
         { credentials: "same-origin" },
       );
       if (!res.ok) {
         throw new Error(`Failed to load revision (${res.status})`);
       }
       const detail = (await res.json()) as RelayRevisionDetail;
-      this.detailCache.set(revId, detail);
+      if (!isWorking) {
+        this.detailCache.set(revId, detail);
+      }
       if (this.selectedRevId === revId) {
         this.selectedDetail = detail;
         this.detailLoadingRevId = null;

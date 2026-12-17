@@ -735,6 +735,23 @@ export class RelaySessionController {
         );
       }
       const revId = revMatch[1]!;
+      if (revId === "@working") {
+        const targetBranch =
+          url.searchParams.get("branch") ||
+          defaultBranchForCapabilities(
+            actor.capabilities,
+            this.store.listBranches().map((b) => b.id),
+          );
+        if (!isBranchAllowedForCapabilities(targetBranch, actor.capabilities)) {
+          return jsonResponse(
+            { error: `Access to branch "${targetBranch}" is not permitted for your account` },
+            403,
+          );
+        }
+        const detail = this.store.getWorkingCopyDetail(targetBranch);
+        if (!detail) return jsonResponse({ error: `Unknown branch: ${targetBranch}` }, 404);
+        return jsonResponse(detail);
+      }
       const compare = url.searchParams.get("compare") || undefined;
       if (!this.store.isRevisionAllowedForCapabilities(revId, actor.capabilities)) {
         return jsonResponse(

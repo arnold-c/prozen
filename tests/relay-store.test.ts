@@ -809,4 +809,106 @@ describe("Slice 3: SQLite revision DAG, branching, checkpoints, rollback & prose
       sql.close();
     }
   });
+
+  test("computes live workingCopy diff summaries and @working detail per allowed branch", () => {
+    const sql = new BunSqliteStorage(":memory:");
+    const store = new RelaySessionStore(sql, {
+      onBroadcastBinary: () => {},
+    });
+
+    try {
+      const pub = store.publishInitial({
+        sessionId: "sess-working-copy",
+        rootFile: "paper.qmd",
+        htmlKey: "assets/html-v1",
+        assets: {},
+        manifest: makeManifest(),
+        files: initialFiles,
+        accessPolicy: {
+          hostEmail: "owner@lab.org",
+          editors: ["alice@uni.edu", "bob@uni.edu"],
+          commenters: ["rev@uni.edu"],
+          viewers: [],
+        },
+      });
+
+      // Clean initial state: no workingCopy summary
+      expect(store.getWorkingCopySummary("main")).toBeNull();
+      expect(store.getHistoryTree().workingCopy).toBeUndefined();
+
+      // Alice makes a live CRDT edit on `main` without saving a checkpoint
+      const alice = makeActor("editor", "alice@uni.edu");
+      const bob = makeActor("editor", "bob@uni.edu");
+      const mainRt = store.getOrLoadBranchRuntime("main");
+      const editRes = store.applyClientBinary(
+        "main",
+        "ws-alice",
+        alice,
+        makeClientUpdate(mainRt.doc, (d) => {
+          applyTextDiffToYText(
+            getOrCreateFileText(d, "sections/_intro.qmd"),
+            initialFiles["sections/_intro.qmd"].replace("Closing line.", "Live uncommitted edit."),
+          );
+        }),
+        () => {},
+      );
+      expect(editRes.ok).toBe(true);
+
+      // History payload immediately includes `workingCopy.main`
+      const tree1 = store.getHistoryTree();
+      expect(tree1.workingCopy?.main).toBeDefined();
+      expect(tree1.workingCopy!.main!.branchId).toBe("main");
+      expect(tree1.workingCopy!.main!.parentId).toBe(pub.revision.id);
+      expect(tree1.workingCopy!.main!.changedFiles).toEqual(["sections/_intro.qmd"]);
+      expect(tree1.workingCopy!.main!.authors).toEqual(["alice@uni.edu"]);
+      expect(tree1.workingCopy!.main!.stats.filesChanged).toBe(1);
+      expect(tree1.workingCopy!.main!.stats.linesAdded).toBe(1);
+      expect(tree1.workingCopy!.main!.stats.linesRemoved).toBe(1);
+
+      // `@working` revision detail returns live unified diff
+      const wcDetail = store.getWorkingCopyDetail("main");
+      expect(wcDetail).not.toBeNull();
+      expect(wcDetail!.revision.id).toBe("@working");
+      expect(wcDetail!.revision.kind).toBe("working");
+      expect(wcDetail!.diffs.length).toBe(1);
+      expect(wcDetail!.diffs[0]!.file).toBe("sections/_intro.qmd");
+      expect(wcDetail!.diffs[0]!.unifiedDiff).toContain("-Closing line.");
+      expect(wcDetail!.diffs[0]!.unifiedDiff).toContain("+Live uncommitted edit.");
+
+      // Bob creates `alt-draft` and makes an uncommitted edit there
+      const { branch: altBranch } = store.createBranch("alt-draft", pub.revision.id, "bob@uni.edu");
+      const altRt = store.getOrLoadBranchRuntime(altBranch.id);
+      store.applyClientBinary(
+        altBranch.id,
+        "ws-bob",
+        bob,
+        makeClientUpdate(altRt.doc, (d) => {
+          applyTextDiffToYText(
+            getOrCreateFileText(d, "sections/_intro.qmd"),
+            initialFiles["sections/_intro.qmd"].replace("Closing line.", "Bob uncommitted draft."),
+          );
+        }),
+        () => {},
+      );
+
+      // Unrestricted history sees both branches' workingCopy; main-only commenter sees ONLY `main`
+      const fullTree = store.getHistoryTree();
+      expect(Object.keys(fullTree.workingCopy ?? {}).sort()).toEqual(["alt-draft", "main"]);
+      const mainOnlyTree = store.getHistoryTreeForCapabilities(capabilitiesForRelayRole("commenter"));
+      expect(Object.keys(mainOnlyTree.workingCopy ?? {})).toEqual(["main"]);
+
+      // Saving a checkpoint on `main` clears `workingCopy.main`
+      const cp = store.createCheckpoint("main", {
+        kind: "named",
+        author: "alice@uni.edu",
+        message: "Promote working copy",
+      });
+      expect(cp).not.toBeNull();
+      expect(store.getWorkingCopySummary("main")).toBeNull();
+      expect(Object.keys(store.getHistoryTree().workingCopy ?? {})).toEqual(["alt-draft"]);
+    } finally {
+      store.close();
+      sql.close();
+    }
+  });
 });

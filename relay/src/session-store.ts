@@ -11,6 +11,7 @@ import {
   type RevisionDiffStats,
   type RevisionKind,
   type SessionCapabilities,
+  type WorkingCopyDiffSummary,
   CRDT_MSG_AWARENESS,
   CRDT_MSG_SYNC,
   CRDT_SCHEMA_VERSION,
@@ -1236,14 +1237,108 @@ export class RelaySessionStore {
     }));
   }
 
+  public getWorkingCopySummary(branchId: string): WorkingCopyDiffSummary | null {
+    const branch = this.getBranch(branchId);
+    if (!branch) return null;
+    const rt = this.getOrLoadBranchRuntime(branchId);
+    const liveFiles = extractFilesFromYDoc(rt.doc);
+    const headFiles = this.getRevisionFiles(branch.headRevisionId);
+    const allFiles = Array.from(new Set([...Object.keys(headFiles), ...Object.keys(liveFiles)])).sort();
+
+    let filesChanged = 0;
+    let linesAdded = 0;
+    let linesRemoved = 0;
+    const changedFiles: string[] = [];
+
+    for (const file of allFiles) {
+      const prev = headFiles[file] ?? "";
+      const next = liveFiles[file] ?? "";
+      if (normalizeLineEndings(prev) === normalizeLineEndings(next)) continue;
+      const st = computeFileDiffStats(prev, next);
+      if (st.changed) {
+        filesChanged++;
+        linesAdded += st.added;
+        linesRemoved += st.removed;
+        changedFiles.push(file);
+      }
+    }
+
+    if (filesChanged === 0) return null;
+
+    return {
+      branchId: branch.id,
+      parentId: branch.headRevisionId,
+      stats: { filesChanged, linesAdded, linesRemoved },
+      changedFiles,
+      authors: Array.from(rt.pendingAuthors),
+    };
+  }
+
+  public getWorkingCopyDetail(branchId: string): RelayRevisionDetail | null {
+    const branch = this.getBranch(branchId);
+    if (!branch) return null;
+    const rt = this.getOrLoadBranchRuntime(branchId);
+    const liveFiles = extractFilesFromYDoc(rt.doc);
+    const headFiles = this.getRevisionFiles(branch.headRevisionId);
+
+    const diffs: RelayRevisionDetail["diffs"] = [];
+    const allFiles = Array.from(new Set([...Object.keys(headFiles), ...Object.keys(liveFiles)])).sort();
+    let filesChanged = 0;
+    let linesAdded = 0;
+    let linesRemoved = 0;
+
+    for (const file of allFiles) {
+      const oldText = headFiles[file] ?? "";
+      const newText = liveFiles[file] ?? "";
+      const st = computeFileDiffStats(oldText, newText);
+      if (!st.changed) continue;
+      filesChanged++;
+      linesAdded += st.added;
+      linesRemoved += st.removed;
+      diffs.push({
+        file,
+        added: st.added,
+        removed: st.removed,
+        unifiedDiff: computeUnifiedDiff(oldText, newText, file),
+      });
+    }
+
+    return {
+      revision: {
+        id: "@working",
+        parentId: branch.headRevisionId,
+        branchId: branch.id,
+        pass1VersionId: branch.pass1VersionId,
+        kind: "working",
+        authors: Array.from(rt.pendingAuthors),
+        message: "Working copy (uncommitted)",
+        stats: { filesChanged, linesAdded, linesRemoved },
+        restoredFrom: null,
+        createdAt: new Date().toISOString(),
+      },
+      files: liveFiles,
+      diffs,
+    };
+  }
+
   public getHistoryTree(): RelayHistoryPayload {
     const displayNames = this.getDisplayNames();
+    const branches = this.listBranches();
+    const workingCopy: Record<string, WorkingCopyDiffSummary> = {};
+    for (const b of branches) {
+      if (b.status !== "active") continue;
+      const wc = this.getWorkingCopySummary(b.id);
+      if (wc) {
+        workingCopy[b.id] = wc;
+      }
+    }
     return {
       sessionId: this.getSessionId(),
       rootFile: this.getRootFile(),
-      branches: this.listBranches(),
+      branches,
       revisions: this.listRevisions(),
       ...(Object.keys(displayNames).length > 0 ? { displayNames } : {}),
+      ...(Object.keys(workingCopy).length > 0 ? { workingCopy } : {}),
     };
   }
 
@@ -1302,10 +1397,21 @@ export class RelaySessionStore {
         curId = rev.parentId;
       }
     }
+    const filteredWorkingCopy: Record<string, WorkingCopyDiffSummary> = {};
+    if (full.workingCopy) {
+      const allowedBranchIds = new Set(allowedBranches.map((b) => b.id));
+      for (const [bId, wc] of Object.entries(full.workingCopy)) {
+        if (allowedBranchIds.has(bId)) {
+          filteredWorkingCopy[bId] = wc;
+        }
+      }
+    }
+    const { workingCopy: _ignoredWc, ...fullRest } = full;
     return {
-      ...full,
+      ...fullRest,
       branches: allowedBranches,
       revisions: full.revisions.filter((r) => allowedRevIds.has(r.id)),
+      ...(Object.keys(filteredWorkingCopy).length > 0 ? { workingCopy: filteredWorkingCopy } : {}),
     };
   }
 

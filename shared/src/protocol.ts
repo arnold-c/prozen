@@ -146,12 +146,20 @@ export function effectiveCommentLevel(capabilities: SessionCapabilities): Commen
   return capabilities.canEdit ? "moderate" : "own";
 }
 
-export type RevisionKind = "publish" | "auto" | "named" | "rollback" | "branch";
+export type RevisionKind = "publish" | "auto" | "named" | "rollback" | "branch" | "working";
 
 export interface RevisionDiffStats {
   filesChanged: number;
   linesAdded: number;
   linesRemoved: number;
+}
+
+export interface WorkingCopyDiffSummary {
+  branchId: string;
+  parentId: string;
+  stats: RevisionDiffStats;
+  changedFiles: string[];
+  authors: string[];
 }
 
 export interface RelayRevisionSummary {
@@ -204,6 +212,8 @@ export interface RelayHistoryPayload {
   activePeers?: RelayBranchPeerPresence[];
   /** Optional cosmetic display-name labels keyed by lowercase verified email (never affects access control) */
   displayNames?: Record<string, string>;
+  /** Live uncommitted working-copy diff summaries keyed by branchId (only branches with pending edits) */
+  workingCopy?: Record<string, WorkingCopyDiffSummary>;
 }
 
 export interface RelayRevisionDetail {

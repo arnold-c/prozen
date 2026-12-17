@@ -1283,4 +1283,169 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
     expect(sandboxScrollBtn.style.display).toBe("none");
     expect(document.documentElement.getAttribute("data-prozen-edit-mode")).toBe("active");
   });
+
+  test("ProzenHistoryPanel renders live working copy row, loads @working diff, and promotes it to a checkpoint", async () => {
+    installDom("<!doctype html><html><head></head><body><main><p>Doc</p></main></body></html>");
+
+    let committed = false;
+    const fetchedUrls: string[] = [];
+
+    const makeHistory = (): RelayHistoryPayload => ({
+      sessionId: "paper-wc",
+      rootFile: "paper.qmd",
+      branches: [
+        {
+          id: "main",
+          name: "main",
+          baseRevisionId: "rev_0",
+          headRevisionId: committed ? "rev_1" : "rev_0",
+          pass1VersionId: "p1_1",
+          createdBy: "host@lab.org",
+          createdAt: "2026-12-11T00:00:00Z",
+          status: "active",
+        },
+      ],
+      revisions: committed
+        ? [
+            {
+              id: "rev_0",
+              parentId: null,
+              branchId: "main",
+              pass1VersionId: "p1_1",
+              kind: "publish",
+              authors: ["host@lab.org"],
+              message: "Initial publish",
+              stats: { filesChanged: 1, linesAdded: 3, linesRemoved: 0 },
+              restoredFrom: null,
+              createdAt: "2026-12-11T00:00:00Z",
+            },
+            {
+              id: "rev_1",
+              parentId: "rev_0",
+              branchId: "main",
+              pass1VersionId: "p1_1",
+              kind: "named",
+              authors: ["alice@uni.edu"],
+              message: "Saved working edits",
+              stats: { filesChanged: 1, linesAdded: 2, linesRemoved: 1 },
+              restoredFrom: null,
+              createdAt: "2026-12-11T00:02:00Z",
+            },
+          ]
+        : [
+            {
+              id: "rev_0",
+              parentId: null,
+              branchId: "main",
+              pass1VersionId: "p1_1",
+              kind: "publish",
+              authors: ["host@lab.org"],
+              message: "Initial publish",
+              stats: { filesChanged: 1, linesAdded: 3, linesRemoved: 0 },
+              restoredFrom: null,
+              createdAt: "2026-12-11T00:00:00Z",
+            },
+          ],
+      ...(committed
+        ? {}
+        : {
+            workingCopy: {
+              main: {
+                branchId: "main",
+                parentId: "rev_0",
+                stats: { filesChanged: 1, linesAdded: 2, linesRemoved: 1 },
+                changedFiles: ["paper.qmd"],
+                authors: ["alice@uni.edu"],
+              },
+            },
+          }),
+    });
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      fetchedUrls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.endsWith("/__prozen/history")) {
+        return Response.json(makeHistory());
+      }
+      if (url.includes("/__prozen/revisions/%40working")) {
+        return Response.json({
+          revision: {
+            id: "@working",
+            parentId: "rev_0",
+            branchId: "main",
+            pass1VersionId: "p1_1",
+            kind: "working",
+            authors: ["alice@uni.edu"],
+            message: "Working copy (uncommitted)",
+            stats: { filesChanged: 1, linesAdded: 2, linesRemoved: 1 },
+            restoredFrom: null,
+            createdAt: "2026-12-11T00:01:00Z",
+          },
+          files: { "paper.qmd": "# Title\n\nLive edited prose.\nExtra line.\n" },
+          diffs: [
+            {
+              file: "paper.qmd",
+              added: 2,
+              removed: 1,
+              unifiedDiff: "--- a/paper.qmd\n+++ b/paper.qmd\n@@ -1,3 +1,4 @@\n # Title\n \n-Old prose.\n+Live edited prose.\n+Extra line.",
+            },
+          ],
+        } satisfies RelayRevisionDetail);
+      }
+      if (url.endsWith("/__prozen/checkpoints")) {
+        committed = true;
+        return Response.json({ ok: true });
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const panel = new ProzenHistoryPanel({
+      basePath: "/s/paper-wc",
+      currentBranchId: "main",
+      capabilities: {
+        canComment: true,
+        canEdit: true,
+        canCheckpoint: true,
+        canRollback: true,
+        canBranch: true,
+        canResync: false,
+        canFullRender: false,
+      },
+      fetchFn: mockFetch,
+      onPreviewSnapshot: () => {},
+      onExitPreview: () => {},
+      onSwitchBranch: () => {},
+    });
+
+    panel.open();
+    await panel.refresh();
+
+    // Working copy row appears at top of Branch timeline
+    const wcRow = panel.drawerEl.querySelector<HTMLElement>('.prozen-rev-item.is-working-copy[data-rev-id="@working"]')!;
+    expect(wcRow).not.toBeNull();
+    expect(wcRow.textContent).toContain("Working copy (uncommitted)");
+    expect(wcRow.textContent).toContain("+2/-1 · 1 file");
+    expect(wcRow.textContent).toContain("paper.qmd");
+
+    // Clicking opens live unified diff via @working?branch=main and renders "Save checkpoint"
+    await panel.selectRevision("@working");
+    expect(fetchedUrls.some((u) => u === "GET /s/paper-wc/__prozen/revisions/%40working?branch=main")).toBe(true);
+    const detailEl = panel.drawerEl.querySelector<HTMLElement>('.prozen-inline-detail[data-detail-for="@working"]')!;
+    expect(detailEl).not.toBeNull();
+    expect(detailEl.textContent).toContain("+Live edited prose.");
+    expect(detailEl.querySelector(".prozen-detail-save-checkpoint-btn")).not.toBeNull();
+    expect(detailEl.querySelector(".prozen-detail-restore-btn")).toBeNull();
+
+    // Also visible in Graph view!
+    panel.setViewMode("graph");
+    expect(panel.drawerEl.querySelector('.prozen-rev-item.is-working-copy[data-rev-id="@working"]')).not.toBeNull();
+    panel.setViewMode("timeline");
+
+    // Clicking "Save checkpoint" promotes working copy to named checkpoint and clears the working row
+    await panel.saveCheckpoint("Saved working edits");
+    expect(panel.drawerEl.querySelector('.prozen-rev-item.is-working-copy')).toBeNull();
+    expect(panel.drawerEl.textContent).toContain("Saved working edits");
+
+    panel.destroy();
+  });
 });
