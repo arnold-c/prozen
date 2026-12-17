@@ -427,6 +427,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
   let allowUnsafe = false;
   let createJjChange = false;
   let useGit = false;
+  let squashPull = false;
+  let allRevisionsPull = false;
   let jsonOutput = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -592,7 +594,12 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     else if (arg === "--allow-unsafe") allowUnsafe = true;
     else if (arg === "--jj") createJjChange = true;
     else if (arg === "--git") useGit = true;
-    else if (arg === "--json") jsonOutput = true;
+    else if (arg === "--squash") squashPull = true;
+    else if (arg === "--all-revisions") allRevisionsPull = true;
+    else if (arg === "--replay") {
+      squashPull = false;
+      allRevisionsPull = false;
+    } else if (arg === "--json") jsonOutput = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option for "${subcmd}": ${arg}`);
     else if (!target) target = arg;
     else throw new Error(`Unexpected positional argument: ${arg}`);
@@ -863,6 +870,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       if (createJjChange && useGit) {
         throw new Error("Cannot pass both --jj and --git.");
       }
+      if (squashPull && allRevisionsPull) {
+        throw new Error("Cannot combine --squash with --all-revisions.");
+      }
       const res = await pullAllBranchesFromRelay({
         target,
         relay: {
@@ -876,6 +886,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
         allowUnsafe,
         vcs: createJjChange ? "jj" : useGit ? "git" : undefined,
         branchPrefix,
+        squash: squashPull,
+        allRevisions: allRevisionsPull,
         onLog: (line) => console.error(`[prozen] ${line}`),
       });
 
@@ -923,6 +935,9 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
     if (createJjChange && useGit) {
       throw new Error("Cannot pass both --jj and --git.");
     }
+    if (squashPull && allRevisionsPull) {
+      throw new Error("Cannot combine --squash with --all-revisions.");
+    }
 
     const res = await pullFromRelay({
       target,
@@ -939,6 +954,8 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       allowUnsafe,
       createJjChange,
       createGitCommit: useGit,
+      squash: squashPull,
+      allRevisions: allRevisionsPull,
       onLog: (line) => console.error(`[prozen] ${line}`),
     });
 
@@ -949,10 +966,12 @@ async function runRelaySubcommand(subcmd: string, argv: string[]): Promise<void>
       console.log(`[prozen] Contributors: ${res.authors.join(", ")}`);
     }
     if (res.jjChangeCreated) {
-      console.log(`[prozen] Created new jj change before applying pulled edits.`);
+      const n = res.replayedCommits ?? 1;
+      console.log(`[prozen] Replayed ${n} jj revision(s) with pulled edits.`);
     }
     if (res.gitCommitCreated) {
-      console.log(`[prozen] Created new git commit with pulled edits.`);
+      const n = res.replayedCommits ?? 1;
+      console.log(`[prozen] Replayed ${n} git commit(s) with pulled edits.`);
     }
     if (res.changedFiles.length === 0) {
       console.log("[prozen] No prose changes relative to local files.");

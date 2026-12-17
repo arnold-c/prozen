@@ -227,6 +227,18 @@ export interface RelayRevisionDetail {
   }>;
 }
 
+export interface PullExportRevisionEntry {
+  id: string;
+  parentId: string | null;
+  branchId: string;
+  kind: RevisionKind;
+  message: string;
+  authors: string[];
+  createdAt: string;
+  restoredFrom?: string | null;
+  fileHashes: Record<string, string>;
+}
+
 export interface ProzenCommentReply {
   id: string;
   author: ProzenUserIdentity;

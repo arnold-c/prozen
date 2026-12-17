@@ -3,6 +3,7 @@ import {
   type ProzenAwarenessState,
   type ProzenCommentAnchor,
   type ProzenUserIdentity,
+  type PullExportRevisionEntry,
   type RelayBranchInfo,
   type RelayHistoryPayload,
   type RelayRevisionDetail,
@@ -184,6 +185,10 @@ export interface PullExportResult {
   authors: string[];
   revisions: RelayRevisionSummary[];
   comments: ProzenCommentAnchor[];
+  /** Deduplicated content-addressed file blobs (`sha256` -> file text) referenced by `revisionChain` */
+  blobs?: Record<string, string>;
+  /** Ordered topological revision chain (with per-revision `fileHashes`) for multi-commit local replay */
+  revisionChain?: PullExportRevisionEntry[];
 }
 
 export interface BinaryApplyResult {
@@ -1447,14 +1452,20 @@ export class RelaySessionStore {
     };
   }
 
-  public getRevisionFiles(revId: string): Record<string, string> {
+  public getRevisionFileHashes(revId: string): Record<string, string> {
     const rows = this.sql.exec<{ files_json: string }>(
       "SELECT files_json FROM revisions WHERE id = ?",
       revId,
     );
     const row = rows[0];
     if (!row) return {};
-    return this.loadFilesFromHashes(JSON.parse(row.files_json) as Record<string, string>);
+    return JSON.parse(row.files_json) as Record<string, string>;
+  }
+
+  public getRevisionFiles(revId: string): Record<string, string> {
+    const hashes = this.getRevisionFileHashes(revId);
+    if (Object.keys(hashes).length === 0) return {};
+    return this.loadFilesFromHashes(hashes);
   }
 
   public getRevisionDetail(revId: string, compareWithRevId?: string): RelayRevisionDetail | null {
@@ -2029,9 +2040,12 @@ export class RelaySessionStore {
 
   /**
    * Export a branch (or exact historical revision) for `prozen pull`, including base publish files
-   * for 3-way merging, author audit trail, and anchored comments.
+   * for 3-way merging, author audit trail, anchored comments, and deduplicated `blobs` + `revisionChain`
+   * for DAG-preserving multi-commit replay.
    */
-  public exportForPull(options: { branchId?: string; revId?: string } = {}): PullExportResult {
+  public exportForPull(
+    options: { branchId?: string; revId?: string; sinceRev?: string } = {},
+  ): PullExportResult {
     const baseFiles = this.getBasePublishFiles();
     const allRevs = this.listRevisions();
     const revById = new Map(allRevs.map((r) => [r.id, r]));
@@ -2051,11 +2065,52 @@ export class RelaySessionStore {
       return chain;
     };
 
+    const buildChainAndBlobs = (
+      lineage: RelayRevisionSummary[],
+    ): { blobs: Record<string, string>; revisionChain: PullExportRevisionEntry[] } => {
+      let sliced = lineage;
+      if (options.sinceRev) {
+        const sinceIdx = lineage.findIndex((r) => r.id === options.sinceRev);
+        if (sinceIdx >= 0) {
+          // Include the `sinceRev` anchor itself so the client has exact prevFiles for the first step
+          sliced = lineage.slice(sinceIdx);
+        }
+      }
+
+      const blobs: Record<string, string> = {};
+      const revisionChain: PullExportRevisionEntry[] = [];
+      for (const r of sliced) {
+        const fileHashes = this.getRevisionFileHashes(r.id);
+        for (const digest of Object.values(fileHashes)) {
+          if (!(digest in blobs)) {
+            const rows = this.sql.exec<{ content: string }>(
+              "SELECT content FROM blobs WHERE sha256 = ?",
+              digest,
+            );
+            blobs[digest] = rows[0]?.content ?? "";
+          }
+        }
+        revisionChain.push({
+          id: r.id,
+          parentId: r.parentId,
+          branchId: r.branchId,
+          kind: r.kind,
+          message: r.message,
+          authors: r.authors,
+          createdAt: r.createdAt,
+          restoredFrom: r.restoredFrom,
+          fileHashes,
+        });
+      }
+      return { blobs, revisionChain };
+    };
+
     if (options.revId) {
       const rev = this.getRevisionSummary(options.revId);
       if (!rev) throw new Error(`Unknown revision: ${options.revId}`);
       const lineage = collectLineage(rev.id);
       const authors = Array.from(new Set(lineage.flatMap((r) => r.authors)));
+      const { blobs, revisionChain } = buildChainAndBlobs(lineage);
       return {
         sessionId: this.getSessionId(),
         rootFile: this.getRootFile(),
@@ -2068,6 +2123,8 @@ export class RelaySessionStore {
         authors,
         revisions: lineage,
         comments: [],
+        blobs,
+        revisionChain,
       };
     }
 
@@ -2083,6 +2140,7 @@ export class RelaySessionStore {
     const authors = Array.from(
       new Set([...lineage.flatMap((r) => r.authors), ...rt.pendingAuthors]),
     );
+    const { blobs, revisionChain } = buildChainAndBlobs(lineage);
 
     return {
       sessionId: this.getSessionId(),
@@ -2096,6 +2154,8 @@ export class RelaySessionStore {
       authors,
       revisions: lineage,
       comments: listAnchoredComments(rt.doc),
+      blobs,
+      revisionChain,
     };
   }
 

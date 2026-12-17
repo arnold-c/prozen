@@ -14,6 +14,7 @@ import {
   type CommentPermissionLevel,
   type FileDiffStats,
   type ProzenCommentAnchor,
+  type PullExportRevisionEntry,
   type RelayBranchInfo,
   type RelayHistoryPayload,
   type RelayRevisionSummary,
@@ -79,6 +80,10 @@ export interface PublishedSessionRecord {
   editToken?: string;
   commentToken?: string;
   viewToken?: string;
+  /** Last pulled remote revision ID per branch (for incremental multi-commit `prozen pull`) */
+  lastPulledRevByBranch?: Record<string, string>;
+  /** Map of remote Prozen revision ID -> local git/jj commit ID materialized during pull */
+  pulledRevCommits?: Record<string, string>;
 }
 
 export interface PublishedRegistry {
@@ -402,6 +407,29 @@ export interface PullExportResponse {
   authors: string[];
   revisions: RelayRevisionSummary[];
   comments: ProzenCommentAnchor[];
+  blobs?: Record<string, string>;
+  revisionChain?: PullExportRevisionEntry[];
+}
+
+export type PullReplayMode = "replay" | "all-revisions" | "squash";
+
+export interface ReplayStep {
+  revisionId: string;
+  coveredRevIds: string[];
+  parentRevId: string | null;
+  branchId: string;
+  kind: PullExportRevisionEntry["kind"];
+  message: string;
+  authors: string[];
+  createdAt: string;
+  prevFiles: Record<string, string>;
+  nextFiles: Record<string, string>;
+}
+
+export interface ReplayPlan {
+  anchorRevId: string | null;
+  anchorAliases: string[];
+  steps: ReplayStep[];
 }
 
 export interface PulledFileSummary {
@@ -423,6 +451,10 @@ export interface PullFromRelayOptions {
   allowUnsafe?: boolean;
   createJjChange?: boolean;
   createGitCommit?: boolean;
+  /** Legacy single-commit squash behavior (default: false -> replay named checkpoints 1:1) */
+  squash?: boolean;
+  /** Replay every revision including auto checkpoints (default: false -> fold auto into named) */
+  allRevisions?: boolean;
   configDir?: string;
   onLog?: (line: string) => void;
 }
@@ -442,6 +474,8 @@ export interface PullFromRelayResult {
   wroteFiles: boolean;
   jjChangeCreated: boolean;
   gitCommitCreated: boolean;
+  replayedCommits?: number;
+  conflictedRevisionId?: string;
 }
 
 export interface PullAllBranchesOptions {
@@ -453,6 +487,10 @@ export interface PullAllBranchesOptions {
   vcs?: "jj" | "git";
   /** Prefix for created jj bookmarks / git branches (default: `"prozen/"`) */
   branchPrefix?: string;
+  /** Legacy single-commit squash behavior per branch */
+  squash?: boolean;
+  /** Replay every revision including auto checkpoints */
+  allRevisions?: boolean;
   configDir?: string;
   onLog?: (line: string) => void;
 }
@@ -466,6 +504,8 @@ export interface PulledBranchEntry {
   files: PulledFileSummary[];
   changedFiles: string[];
   conflictedFiles: string[];
+  replayedCommits?: number;
+  conflictedRevisionId?: string;
 }
 
 export interface PullAllBranchesResult {
@@ -1753,6 +1793,8 @@ export async function updateRelaySession(
       editToken: existingRecord?.editToken,
       commentToken: existingRecord?.commentToken,
       viewToken: existingRecord?.viewToken,
+      lastPulledRevByBranch: existingRecord?.lastPulledRevByBranch,
+      pulledRevCommits: existingRecord?.pulledRevCommits,
     },
     options.configDir,
   );
@@ -1886,14 +1928,42 @@ export function sanitizeVcsBranchName(branchId: string, prefix = "prozen/"): str
   return `${cleanedPrefix}${sep}${cleanedBranch}`;
 }
 
-function runSyncOrThrow(cmd: string[], cwd: string, label: string): string {
-  const proc = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
+function runSyncOrThrow(
+  cmd: string[],
+  cwd: string,
+  label: string,
+  extraEnv?: Record<string, string>,
+): string {
+  const proc = Bun.spawnSync(cmd, {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+  });
   const stdout = new TextDecoder().decode(proc.stdout);
   const stderr = new TextDecoder().decode(proc.stderr);
   if (proc.exitCode !== 0) {
     throw new Error(`${label} failed (${cmd.join(" ")}): ${stderr.trim() || stdout.trim() || `exit ${proc.exitCode}`}`);
   }
   return stdout.trim();
+}
+
+export function detectVcs(cwd: string): "jj" | "git" | "none" {
+  try {
+    if (Bun.spawnSync(["jj", "--no-pager", "root"], { cwd, stdout: "pipe", stderr: "pipe" }).exitCode === 0) {
+      return "jj";
+    }
+  } catch {
+    // jj not installed
+  }
+  try {
+    if (Bun.spawnSync(["git", "rev-parse", "--show-toplevel"], { cwd, stdout: "pipe", stderr: "pipe" }).exitCode === 0) {
+      return "git";
+    }
+  } catch {
+    // git not installed
+  }
+  return "none";
 }
 
 function detectPullVcs(
@@ -1937,7 +2007,451 @@ function detectPullVcs(
   );
 }
 
+function normalizeFilesMap(files: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(files)) {
+    out[k] = normalizeLineEndings(v);
+  }
+  return out;
+}
+
+function reconstructRevisionFiles(
+  entry: PullExportRevisionEntry,
+  blobs: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [relFile, digest] of Object.entries(entry.fileHashes)) {
+    out[relFile] = normalizeLineEndings(blobs[digest] ?? "");
+  }
+  return out;
+}
+
+function filesMapsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!(k in b) || normalizeLineEndings(a[k] ?? "") !== normalizeLineEndings(b[k] ?? "")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseAuthorIdentity(rawAuthor?: string): { name: string; email: string } | null {
+  if (!rawAuthor || !rawAuthor.trim()) return null;
+  const trimmed = rawAuthor.trim();
+  const angle = trimmed.match(/^(.+?)\s*<([^>]+)>$/);
+  if (angle) {
+    const name = angle[1]!.trim();
+    const email = angle[2]!.trim();
+    if (name && email) return { name, email };
+  }
+  if (trimmed.includes("@")) {
+    const local = trimmed.split("@")[0]?.trim() || trimmed;
+    return { name: local, email: trimmed };
+  }
+  const slug =
+    trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "collaborator";
+  return { name: trimmed, email: `${slug}@prozen.local` };
+}
+
+export function formatReplayCommitMessage(
+  step: ReplayStep,
+  sessionId: string,
+  isSquash: boolean,
+): string {
+  if (isSquash) {
+    return step.message;
+  }
+  const subject =
+    (step.message || `Prozen checkpoint (${step.revisionId})`).split(/\r?\n/)[0]?.trim() ||
+    `Prozen checkpoint (${step.revisionId})`;
+  const trailers = [
+    `Prozen-Session: ${sessionId}`,
+    `Prozen-Branch: ${step.branchId}`,
+    `Prozen-Revision: ${step.revisionId}`,
+  ];
+  if (step.authors.length > 0) {
+    trailers.push(`Prozen-Authors: ${step.authors.join(", ")}`);
+  }
+  return `${subject}\n\n${trailers.join("\n")}`;
+}
+
+/**
+ * Plan the ordered sequence of local commits/revisions to replay from a `PullExportResponse`.
+ *
+ * - `"replay"` (default): Replays every `named` checkpoint and `rollback` 1:1, folding preceding
+ *   `auto` checkpoints into the next named checkpoint (and emitting one trailing commit if
+ *   uncheckpointed/auto edits exist after the last named checkpoint). Zero-diff `branch` and
+ *   `publish` markers are aliased to their parent so fork points are preserved with zero empty commits.
+ * - `"all-revisions"`: Replays every revision with file changes, including individual `auto` checkpoints.
+ * - `"squash"`: Collapses the entire branch diff into a single commit (legacy behavior).
+ */
+export function planReplaySteps(
+  exported: PullExportResponse,
+  options: { mode: PullReplayMode; sinceRevId?: string },
+): ReplayPlan {
+  const { mode, sinceRevId } = options;
+  const baseFiles = normalizeFilesMap(exported.baseFiles);
+  const currentFiles = normalizeFilesMap(exported.currentFiles);
+
+  if (
+    mode === "squash" ||
+    !exported.revisionChain ||
+    exported.revisionChain.length === 0 ||
+    !exported.blobs
+  ) {
+    const anchorRevId = exported.revisionChain?.[0]?.id ?? null;
+    if (filesMapsEqual(baseFiles, currentFiles)) {
+      return { anchorRevId, anchorAliases: anchorRevId ? [anchorRevId] : [], steps: [] };
+    }
+    const authorsLabel =
+      exported.authors.length > 0 ? ` by ${exported.authors.join(", ")}` : "";
+    const commitMsg = `Prozen pull: ${exported.sessionId} (${exported.branchId}@${exported.revisionId})${authorsLabel}`;
+    const coveredRevIds = exported.revisionChain
+      ? exported.revisionChain.slice(1).map((r) => r.id)
+      : [exported.revisionId];
+    if (!coveredRevIds.includes(exported.revisionId)) {
+      coveredRevIds.push(exported.revisionId);
+    }
+    const tipMeta = exported.revisions[exported.revisions.length - 1];
+    return {
+      anchorRevId,
+      anchorAliases: anchorRevId ? [anchorRevId] : [],
+      steps: [
+        {
+          revisionId: exported.revisionId,
+          coveredRevIds,
+          parentRevId: anchorRevId,
+          branchId: exported.branchId,
+          kind: tipMeta?.kind ?? "named",
+          message: commitMsg,
+          authors: exported.authors,
+          createdAt: tipMeta?.createdAt ?? new Date().toISOString(),
+          prevFiles: baseFiles,
+          nextFiles: currentFiles,
+        },
+      ],
+    };
+  }
+
+  const chain = exported.revisionChain;
+  const blobs = exported.blobs;
+
+  let startIdx = 0;
+  if (sinceRevId) {
+    const foundIdx = chain.findIndex((r) => r.id === sinceRevId);
+    if (foundIdx >= 0) {
+      startIdx = foundIdx;
+    }
+  }
+
+  const anchorEntry = chain[startIdx]!;
+  const anchorRevId = anchorEntry.id;
+  const anchorAliases: string[] = [anchorRevId];
+  let lastEmittedRevId = anchorRevId;
+  let lastEmittedFiles = reconstructRevisionFiles(anchorEntry, blobs);
+
+  const steps: ReplayStep[] = [];
+  let pendingAutoAuthors: string[] = [];
+  let pendingAutoRevIds: string[] = [];
+  let lastPendingAuto: PullExportRevisionEntry | null = null;
+
+  const aliasToLastEmitted = (revId: string) => {
+    if (steps.length > 0) {
+      steps[steps.length - 1]!.coveredRevIds.push(revId);
+    } else {
+      anchorAliases.push(revId);
+    }
+  };
+
+  for (let i = startIdx + 1; i < chain.length; i++) {
+    const entry = chain[i]!;
+    const entryFiles = reconstructRevisionFiles(entry, blobs);
+
+    if (entry.kind === "branch") {
+      aliasToLastEmitted(entry.id);
+      continue;
+    }
+
+    if (entry.kind === "publish") {
+      if (filesMapsEqual(lastEmittedFiles, entryFiles)) {
+        aliasToLastEmitted(entry.id);
+        continue;
+      }
+      if (mode === "all-revisions") {
+        steps.push({
+          revisionId: entry.id,
+          coveredRevIds: [entry.id],
+          parentRevId: lastEmittedRevId,
+          branchId: entry.branchId,
+          kind: entry.kind,
+          message: entry.message,
+          authors: [...entry.authors],
+          createdAt: entry.createdAt,
+          prevFiles: lastEmittedFiles,
+          nextFiles: entryFiles,
+        });
+        lastEmittedRevId = entry.id;
+        lastEmittedFiles = entryFiles;
+      } else {
+        // Flush any accumulated auto edits before a publish sync point that modified files
+        if (lastPendingAuto) {
+          const autoFiles = reconstructRevisionFiles(lastPendingAuto, blobs);
+          if (!filesMapsEqual(lastEmittedFiles, autoFiles)) {
+            steps.push({
+              revisionId: lastPendingAuto.id,
+              coveredRevIds: [...pendingAutoRevIds],
+              parentRevId: lastEmittedRevId,
+              branchId: lastPendingAuto.branchId,
+              kind: "auto",
+              message: lastPendingAuto.message,
+              authors: Array.from(new Set(pendingAutoAuthors)),
+              createdAt: lastPendingAuto.createdAt,
+              prevFiles: lastEmittedFiles,
+              nextFiles: autoFiles,
+            });
+            lastEmittedRevId = lastPendingAuto.id;
+            lastEmittedFiles = autoFiles;
+          } else {
+            for (const id of pendingAutoRevIds) aliasToLastEmitted(id);
+          }
+          pendingAutoAuthors = [];
+          pendingAutoRevIds = [];
+          lastPendingAuto = null;
+        }
+        // Advance tracking base across the publish sync point
+        aliasToLastEmitted(entry.id);
+        lastEmittedFiles = entryFiles;
+      }
+      continue;
+    }
+
+    if (entry.kind === "auto") {
+      if (mode === "all-revisions") {
+        if (!filesMapsEqual(lastEmittedFiles, entryFiles)) {
+          steps.push({
+            revisionId: entry.id,
+            coveredRevIds: [entry.id],
+            parentRevId: lastEmittedRevId,
+            branchId: entry.branchId,
+            kind: "auto",
+            message: entry.message,
+            authors: [...entry.authors],
+            createdAt: entry.createdAt,
+            prevFiles: lastEmittedFiles,
+            nextFiles: entryFiles,
+          });
+          lastEmittedRevId = entry.id;
+          lastEmittedFiles = entryFiles;
+        } else {
+          aliasToLastEmitted(entry.id);
+        }
+      } else {
+        pendingAutoAuthors.push(...entry.authors);
+        pendingAutoRevIds.push(entry.id);
+        lastPendingAuto = entry;
+      }
+      continue;
+    }
+
+    // `named` or `rollback`
+    const combinedAuthors = Array.from(new Set([...pendingAutoAuthors, ...entry.authors]));
+    const combinedCovered = [...pendingAutoRevIds, entry.id];
+    pendingAutoAuthors = [];
+    pendingAutoRevIds = [];
+    lastPendingAuto = null;
+
+    if (!filesMapsEqual(lastEmittedFiles, entryFiles)) {
+      steps.push({
+        revisionId: entry.id,
+        coveredRevIds: combinedCovered,
+        parentRevId: lastEmittedRevId,
+        branchId: entry.branchId,
+        kind: entry.kind,
+        message: entry.message,
+        authors: combinedAuthors,
+        createdAt: entry.createdAt,
+        prevFiles: lastEmittedFiles,
+        nextFiles: entryFiles,
+      });
+      lastEmittedRevId = entry.id;
+      lastEmittedFiles = entryFiles;
+    } else {
+      for (const id of combinedCovered) aliasToLastEmitted(id);
+    }
+  }
+
+  // Emit one trailing commit if uncheckpointed/auto edits exist after the last named checkpoint
+  if (lastPendingAuto) {
+    const trailingFiles = reconstructRevisionFiles(lastPendingAuto, blobs);
+    if (!filesMapsEqual(lastEmittedFiles, trailingFiles)) {
+      steps.push({
+        revisionId: lastPendingAuto.id,
+        coveredRevIds: [...pendingAutoRevIds],
+        parentRevId: lastEmittedRevId,
+        branchId: lastPendingAuto.branchId,
+        kind: "auto",
+        message: lastPendingAuto.message,
+        authors: Array.from(new Set(pendingAutoAuthors)),
+        createdAt: lastPendingAuto.createdAt,
+        prevFiles: lastEmittedFiles,
+        nextFiles: trailingFiles,
+      });
+    } else {
+      for (const id of pendingAutoRevIds) aliasToLastEmitted(id);
+    }
+  }
+
+  return { anchorRevId, anchorAliases, steps };
+}
+
+function validateReplayStepsSecurity(
+  exported: PullExportResponse,
+  steps: ReplayStep[],
+  docDir: string,
+  serveRoot: string,
+  allowUnsafe?: boolean,
+): void {
+  if (allowUnsafe) return;
+  const currentBaseKeys = Object.keys(exported.baseFiles);
+  for (const step of steps) {
+    const stepAllowedKeys = Array.from(new Set([...currentBaseKeys, ...Object.keys(step.prevFiles)]));
+    for (const relFile of Object.keys(step.nextFiles)) {
+      if (!(relFile in step.prevFiles) && !(relFile in exported.baseFiles)) {
+        throw new Error(
+          `Security check failed (${exported.branchId}@${step.revisionId}): unknown file "${relFile}" not present in published base.`,
+        );
+      }
+      const absTarget = resolve(docDir, relFile);
+      if (!isWithinDir(absTarget, serveRoot)) {
+        throw new Error(
+          `Security check failed (${exported.branchId}@${step.revisionId}): file path "${relFile}" resolves outside repository boundary (${serveRoot}).`,
+        );
+      }
+      if (!relFile.startsWith("..") && !isSafeWatchedFilePath(relFile, stepAllowedKeys)) {
+        throw new Error(
+          `Security check failed (${exported.branchId}@${step.revisionId}): unsafe watched file path "${relFile}".`,
+        );
+      }
+    }
+    const proseCheck = validateProseOnlyFiles(step.prevFiles, step.nextFiles, {
+      allowBareR: Boolean(exported.knitrInlineR),
+    });
+    if (!proseCheck.ok) {
+      throw new Error(
+        `Security check failed (${exported.branchId}@${step.revisionId}) on "${proseCheck.file ?? "unknown"}": ${proseCheck.reason}. ` +
+          `No local files were modified. (Inspect remote revisions or pass --allow-unsafe to override.)`,
+      );
+    }
+  }
+}
+
+function mergeStepOntoLocal(
+  step: ReplayStep,
+  currentLocal: Map<string, string>,
+  docDir: string,
+): {
+  nextLocal: Map<string, string>;
+  pendingWrites: Array<{ absPath: string; relFile: string; content: string }>;
+  conflictedFiles: string[];
+} {
+  const nextLocal = new Map(currentLocal);
+  const pendingWrites: Array<{ absPath: string; relFile: string; content: string }> = [];
+  const conflictedFiles: string[] = [];
+
+  for (const [relFile, nextRaw] of Object.entries(step.nextFiles).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    const prevRemote = normalizeLineEndings(step.prevFiles[relFile] ?? "");
+    const nextRemote = normalizeLineEndings(nextRaw);
+    if (prevRemote === nextRemote) continue;
+
+    const absPath = resolve(docDir, relFile);
+    const localText = nextLocal.has(relFile)
+      ? nextLocal.get(relFile)!
+      : existsSync(absPath)
+        ? normalizeLineEndings(readFileSync(absPath, "utf8"))
+        : prevRemote;
+
+    const merged = threeWayMergeText(prevRemote, localText, nextRemote);
+    nextLocal.set(relFile, merged.merged);
+    if (merged.hasConflicts) {
+      conflictedFiles.push(relFile);
+    }
+    if (merged.merged !== localText) {
+      pendingWrites.push({ absPath, relFile, content: merged.merged });
+    }
+  }
+
+  return { nextLocal, pendingWrites, conflictedFiles };
+}
+
+function getGitIdentityFlags(docDir: string): string[] {
+  const hasUserName =
+    Bun.spawnSync(["git", "config", "user.name"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
+      .exitCode === 0;
+  const hasUserEmail =
+    Bun.spawnSync(["git", "config", "user.email"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
+      .exitCode === 0;
+  return hasUserName && hasUserEmail
+    ? []
+    : ["-c", "user.name=Prozen", "-c", "user.email=prozen@local"];
+}
+
+function isCommitAncestorOfHead(vcs: "jj" | "git", commitId: string, cwd: string): boolean {
+  if (!commitId) return false;
+  try {
+    if (vcs === "git") {
+      return (
+        Bun.spawnSync(["git", "merge-base", "--is-ancestor", commitId, "HEAD"], {
+          cwd,
+          stdout: "pipe",
+          stderr: "pipe",
+        }).exitCode === 0
+      );
+    }
+    const proc = Bun.spawnSync(
+      ["jj", "--no-pager", "log", "-r", `${commitId} & ancestors(@)`, "--no-graph", "-T", "commit_id"],
+      { cwd, stdout: "pipe", stderr: "pipe" },
+    );
+    return proc.exitCode === 0 && new TextDecoder().decode(proc.stdout).trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function commitAuthorEnvForGit(step: ReplayStep): Record<string, string> | undefined {
+  const env: Record<string, string> = {};
+  const author = parseAuthorIdentity(step.authors[0]);
+  if (author) {
+    env.GIT_AUTHOR_NAME = author.name;
+    env.GIT_AUTHOR_EMAIL = author.email;
+  }
+  if (step.createdAt && Number.isFinite(Date.parse(step.createdAt))) {
+    env.GIT_AUTHOR_DATE = step.createdAt;
+  }
+  return Object.keys(env).length > 0 ? env : undefined;
+}
+
+function commitAuthorEnvForJj(step: ReplayStep): Record<string, string> | undefined {
+  const author = parseAuthorIdentity(step.authors[0]);
+  if (!author) return undefined;
+  return {
+    JJ_USER: author.name,
+    JJ_EMAIL: author.email,
+  };
+}
+
 export async function pullFromRelay(options: PullFromRelayOptions): Promise<PullFromRelayResult> {
+  if (options.createJjChange && options.createGitCommit) {
+    throw new Error("Cannot pass both --jj and --git.");
+  }
+
   const { sessionId, relay, record } = resolveRelayConfigForTarget(
     options.target,
     "pull",
@@ -1954,9 +2468,32 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
       : process.cwd());
   const serveRoot = record?.serveRoot ?? docDir;
 
+  const targetBranch = options.branchId ?? "main";
+  const replayMode: PullReplayMode = options.squash
+    ? "squash"
+    : options.allRevisions
+      ? "all-revisions"
+      : "replay";
+  const targetVcs: "jj" | "git" | null = options.createJjChange
+    ? "jj"
+    : options.createGitCommit
+      ? "git"
+      : null;
+
+  // Incremental watermark: only skip already-pulled checkpoints if their local commit is an ancestor of HEAD/@
+  let sinceRevId: string | undefined;
+  if (targetVcs && !options.revId && !options.squash && record?.lastPulledRevByBranch?.[targetBranch]) {
+    const candidateRev = record.lastPulledRevByBranch[targetBranch]!;
+    const candidateCommit = record.pulledRevCommits?.[candidateRev];
+    if (candidateCommit && isCommitAncestorOfHead(targetVcs, candidateCommit, docDir)) {
+      sinceRevId = candidateRev;
+    }
+  }
+
   const query = new URLSearchParams();
   if (options.branchId) query.set("branch", options.branchId);
   if (options.revId) query.set("rev", options.revId);
+  if (sinceRevId) query.set("sinceRev", sinceRevId);
   const qs = query.toString() ? `?${query.toString()}` : "";
 
   const res = await fetch(
@@ -1980,75 +2517,169 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
     options.allowUnsafe,
   );
 
-  if (options.createJjChange && options.createGitCommit) {
-    throw new Error("Cannot pass both --jj and --git.");
-  }
+  const plan = planReplaySteps(exported, { mode: replayMode, sinceRevId });
+  validateReplayStepsSecurity(exported, plan.steps, docDir, serveRoot, options.allowUnsafe);
 
   let jjChangeCreated = false;
   let gitCommitCreated = false;
   let wroteFiles = false;
-  const conflictedFiles = files.filter((f) => f.hasConflicts).map((f) => f.file);
+  let replayedCommits = 0;
+  let conflictedRevisionId: string | undefined;
+  let conflictedFiles = files.filter((f) => f.hasConflicts).map((f) => f.file);
 
-  if (!options.dryRun && pendingWrites.length > 0) {
-    const authorsLabel =
-      exported.authors.length > 0 ? ` by ${exported.authors.join(", ")}` : "";
-    const commitMsg = `Prozen pull: ${exported.sessionId} (${exported.branchId}@${exported.revisionId})${authorsLabel}`;
-
-    if (options.createGitCommit) {
-      detectPullVcs(docDir, "git");
-      const staged = runSyncOrThrow(
-        ["git", "diff", "--cached", "--name-only"],
-        docDir,
-        "Checking git staged changes",
-      );
-      if (staged.length > 0) {
-        throw new Error(
-          "Git index already has staged changes. Commit or unstage them before running " +
-            "'prozen pull --git' (or run with --dry-run to preview diffs).",
-        );
+  if (!options.dryRun) {
+    if (!targetVcs) {
+      // Plain working-tree pull (no VCS commits)
+      if (pendingWrites.length > 0) {
+        for (const w of pendingWrites) {
+          mkdirSync(dirname(w.absPath), { recursive: true });
+          writeFileSync(w.absPath, w.content, "utf8");
+        }
+        wroteFiles = true;
       }
-    }
-
-    if (options.createJjChange) {
-      detectPullVcs(docDir, "jj");
-      runSyncOrThrow(["jj", "--no-pager", "new", "-m", commitMsg], docDir, "Creating jj change");
-      jjChangeCreated = true;
-    }
-
-    for (const w of pendingWrites) {
-      mkdirSync(dirname(w.absPath), { recursive: true });
-      writeFileSync(w.absPath, w.content, "utf8");
-    }
-    wroteFiles = true;
-
-    if (options.createGitCommit) {
-      if (conflictedFiles.length > 0) {
-        options.onLog?.(
-          `Skipped git commit because merge conflicts require manual resolution in: ${conflictedFiles.join(", ")}`,
-        );
-      } else {
-        const hasUserName =
-          Bun.spawnSync(["git", "config", "user.name"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
-            .exitCode === 0;
-        const hasUserEmail =
-          Bun.spawnSync(["git", "config", "user.email"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
-            .exitCode === 0;
-        const gitIdentityFlags =
-          hasUserName && hasUserEmail
-            ? []
-            : ["-c", "user.name=Prozen", "-c", "user.email=prozen@local"];
-
-        runSyncOrThrow(
-          ["git", "add", "--", ...pendingWrites.map((w) => w.absPath)],
+    } else {
+      // VCS replay (`--jj` or `--git`)
+      detectPullVcs(docDir, targetVcs);
+      if (targetVcs === "git") {
+        const staged = runSyncOrThrow(
+          ["git", "diff", "--cached", "--name-only"],
           docDir,
-          "Staging pulled files for git commit",
+          "Checking git staged changes",
         );
-        runSyncOrThrow(
-          ["git", ...gitIdentityFlags, "commit", "-m", commitMsg],
-          docDir,
-          "Creating git commit",
+        if (staged.length > 0) {
+          throw new Error(
+            "Git index already has staged changes. Commit or unstage them before running " +
+              "'prozen pull --git' (or run with --dry-run to preview diffs).",
+          );
+        }
+      }
+
+      const stepsToReplay = plan.steps;
+      const isSquash = replayMode === "squash";
+      const gitIdentityFlags = targetVcs === "git" ? getGitIdentityFlags(docDir) : [];
+
+      const currentLocal = new Map<string, string>();
+      for (const relFile of Object.keys(exported.currentFiles)) {
+        const absPath = resolve(docDir, relFile);
+        if (existsSync(absPath)) {
+          currentLocal.set(relFile, normalizeLineEndings(readFileSync(absPath, "utf8")));
+        }
+      }
+
+      const newRevCommits: Record<string, string> = {};
+      const stepConflicts: string[] = [];
+
+      for (const step of stepsToReplay) {
+        const mergedStep = mergeStepOntoLocal(step, currentLocal, docDir);
+        if (mergedStep.conflictedFiles.length > 0) {
+          conflictedRevisionId = step.revisionId;
+          stepConflicts.push(...mergedStep.conflictedFiles);
+          // Write conflicted files so user can resolve markers, without committing them
+          for (const w of mergedStep.pendingWrites) {
+            mkdirSync(dirname(w.absPath), { recursive: true });
+            writeFileSync(w.absPath, w.content, "utf8");
+          }
+          if (mergedStep.pendingWrites.length > 0) wroteFiles = true;
+          options.onLog?.(
+            `Stopped replay at revision ${step.revisionId} ("${step.message}") due to merge conflicts in: ${mergedStep.conflictedFiles.join(", ")}`,
+          );
+          break;
+        }
+
+        if (mergedStep.pendingWrites.length === 0) {
+          for (const [k, v] of mergedStep.nextLocal) currentLocal.set(k, v);
+          continue;
+        }
+
+        const commitMsg = formatReplayCommitMessage(step, exported.sessionId, isSquash);
+
+        if (targetVcs === "jj") {
+          runSyncOrThrow(
+            ["jj", "--no-pager", "new", "-m", commitMsg],
+            docDir,
+            `Creating jj revision for ${step.revisionId}`,
+            isSquash ? undefined : commitAuthorEnvForJj(step),
+          );
+          for (const w of mergedStep.pendingWrites) {
+            mkdirSync(dirname(w.absPath), { recursive: true });
+            writeFileSync(w.absPath, w.content, "utf8");
+          }
+          const commitId = runSyncOrThrow(
+            ["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"],
+            docDir,
+            "Reading replayed jj commit ID",
+          );
+          for (const cid of step.coveredRevIds) {
+            newRevCommits[cid] = commitId;
+          }
+          jjChangeCreated = true;
+          wroteFiles = true;
+          replayedCommits++;
+        } else {
+          for (const w of mergedStep.pendingWrites) {
+            mkdirSync(dirname(w.absPath), { recursive: true });
+            writeFileSync(w.absPath, w.content, "utf8");
+          }
+          runSyncOrThrow(
+            ["git", "add", "--", ...mergedStep.pendingWrites.map((w) => w.absPath)],
+            docDir,
+            `Staging files for ${step.revisionId}`,
+          );
+          runSyncOrThrow(
+            ["git", ...gitIdentityFlags, "commit", "-m", commitMsg],
+            docDir,
+            `Creating git commit for ${step.revisionId}`,
+            isSquash ? undefined : commitAuthorEnvForGit(step),
+          );
+          const commitId = runSyncOrThrow(
+            ["git", "rev-parse", "HEAD"],
+            docDir,
+            "Reading replayed git commit ID",
+          );
+          for (const cid of step.coveredRevIds) {
+            newRevCommits[cid] = commitId;
+          }
+          gitCommitCreated = true;
+          wroteFiles = true;
+          replayedCommits++;
+        }
+
+        for (const [k, v] of mergedStep.nextLocal) currentLocal.set(k, v);
+      }
+
+      if (stepConflicts.length > 0) {
+        conflictedFiles = Array.from(new Set(stepConflicts));
+      }
+
+      // Persist incremental pull watermark when replay succeeded cleanly without conflicts
+      if (record && replayedCommits > 0 && conflictedFiles.length === 0) {
+        const nextPulledByBranch = {
+          ...(record.lastPulledRevByBranch ?? {}),
+          [exported.branchId]: exported.revisionId,
+        };
+        const nextRevCommits = {
+          ...(record.pulledRevCommits ?? {}),
+          ...newRevCommits,
+        };
+        if (!(exported.revisionId in nextRevCommits)) {
+          const tipCommit =
+            targetVcs === "jj"
+              ? runSyncOrThrow(
+                  ["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"],
+                  docDir,
+                  "Reading jj tip commit",
+                )
+              : runSyncOrThrow(["git", "rev-parse", "HEAD"], docDir, "Reading git HEAD");
+          nextRevCommits[exported.revisionId] = tipCommit;
+        }
+        savePublishedSession(
+          {
+            ...record,
+            lastPulledRevByBranch: nextPulledByBranch,
+            pulledRevCommits: nextRevCommits,
+          },
+          options.configDir,
         );
-        gitCommitCreated = true;
       }
     }
   }
@@ -2068,6 +2699,8 @@ export async function pullFromRelay(options: PullFromRelayOptions): Promise<Pull
     wroteFiles,
     jjChangeCreated,
     gitCommitCreated,
+    replayedCommits,
+    ...(conflictedRevisionId ? { conflictedRevisionId } : {}),
   };
 }
 
@@ -2090,6 +2723,12 @@ export async function pullAllBranchesFromRelay(
       : process.cwd());
   const serveRoot = record?.serveRoot ?? docDir;
   const vcs = detectPullVcs(docDir, options.vcs, Boolean(options.dryRun));
+  const replayMode: PullReplayMode = options.squash
+    ? "squash"
+    : options.allRevisions
+      ? "all-revisions"
+      : "replay";
+  const isSquash = replayMode === "squash";
 
   // 1. Discover all branches from the remote revision tree
   const logRes = await fetch(
@@ -2143,12 +2782,13 @@ export async function pullAllBranchesFromRelay(
     }
   }
 
-  // 3. Validate & 3-way merge EVERY branch BEFORE mutating disk or VCS
+  // 3. Validate & plan EVERY branch BEFORE mutating disk or VCS
   const prefix = options.branchPrefix ?? "prozen/";
   const usedVcsNames = new Set<string>();
   const prepared: Array<{
     entry: PulledBranchEntry;
     exported: PullExportResponse;
+    plan: ReplayPlan;
     pendingWrites: Array<{ absPath: string; relFile: string; content: string }>;
   }> = [];
 
@@ -2160,6 +2800,9 @@ export async function pullAllBranchesFromRelay(
       localSnapshot,
       options.allowUnsafe,
     );
+    const plan = planReplaySteps(exp, { mode: replayMode });
+    validateReplayStepsSecurity(exp, plan.steps, docDir, serveRoot, options.allowUnsafe);
+
     let vcsBranch = sanitizeVcsBranchName(exp.branchId, prefix);
     if (usedVcsNames.has(vcsBranch)) {
       let suffix = 2;
@@ -2170,6 +2813,7 @@ export async function pullAllBranchesFromRelay(
 
     prepared.push({
       exported: exp,
+      plan,
       pendingWrites,
       entry: {
         branchId: exp.branchId,
@@ -2180,6 +2824,7 @@ export async function pullAllBranchesFromRelay(
         files,
         changedFiles: files.filter((f) => f.changed).map((f) => f.file),
         conflictedFiles: files.filter((f) => f.hasConflicts).map((f) => f.file),
+        replayedCommits: 0,
       },
     });
   }
@@ -2195,7 +2840,11 @@ export async function pullAllBranchesFromRelay(
     };
   }
 
-  // 4. Materialize each Prozen branch into its own jj bookmark or git branch
+  // Shared cross-branch DAG mapping: remote revision ID -> materialized local commit ID & files
+  const revToLocalCommit = new Map<string, string>();
+  const revToLocalFiles = new Map<string, Map<string, string>>();
+
+  // 4. Materialize each Prozen branch with DAG-preserving replay into jj bookmarks or git branches
   if (vcs === "jj") {
     const baseCommitId = runSyncOrThrow(
       ["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"],
@@ -2205,24 +2854,84 @@ export async function pullAllBranchesFromRelay(
 
     try {
       for (const item of prepared) {
-        const authorsLabel =
-          item.exported.authors.length > 0 ? ` by ${item.exported.authors.join(", ")}` : "";
-        const commitMsg = `Prozen pull: ${item.exported.sessionId} (${item.exported.branchId}@${item.exported.revisionId})${authorsLabel}`;
-        runSyncOrThrow(
-          ["jj", "--no-pager", "new", baseCommitId, "-m", commitMsg],
-          docDir,
-          `Creating jj change for branch "${item.entry.branchId}"`,
-        );
-        for (const w of item.pendingWrites) {
-          mkdirSync(dirname(w.absPath), { recursive: true });
-          writeFileSync(w.absPath, w.content, "utf8");
+        for (const anchorId of item.plan.anchorAliases) {
+          if (!revToLocalCommit.has(anchorId)) {
+            revToLocalCommit.set(anchorId, baseCommitId);
+            revToLocalFiles.set(anchorId, new Map(localSnapshot));
+          }
         }
+
+        let tipCommitId =
+          (item.plan.anchorRevId && revToLocalCommit.get(item.plan.anchorRevId)) || baseCommitId;
+        let currentLocal = new Map(
+          (item.plan.anchorRevId && revToLocalFiles.get(item.plan.anchorRevId)) || localSnapshot,
+        );
+        let branchCommits = 0;
+
+        for (const step of item.plan.steps) {
+          const existingCommit = revToLocalCommit.get(step.revisionId);
+          if (existingCommit && !isSquash) {
+            tipCommitId = existingCommit;
+            currentLocal = new Map(revToLocalFiles.get(step.revisionId) ?? currentLocal);
+            continue;
+          }
+
+          const parentCommit =
+            (!isSquash && step.parentRevId && revToLocalCommit.get(step.parentRevId)) ||
+            tipCommitId;
+          const parentFiles =
+            (!isSquash && step.parentRevId && revToLocalFiles.get(step.parentRevId)) ||
+            currentLocal;
+
+          const mergedStep = mergeStepOntoLocal(step, parentFiles, docDir);
+          if (mergedStep.conflictedFiles.length > 0) {
+            item.entry.conflictedRevisionId = step.revisionId;
+            item.entry.conflictedFiles = Array.from(
+              new Set([...item.entry.conflictedFiles, ...mergedStep.conflictedFiles]),
+            );
+          }
+
+          const commitMsg = formatReplayCommitMessage(step, item.exported.sessionId, isSquash);
+          runSyncOrThrow(
+            ["jj", "--no-pager", "new", parentCommit, "-m", commitMsg],
+            docDir,
+            `Creating jj revision for branch "${item.entry.branchId}" (${step.revisionId})`,
+            isSquash ? undefined : commitAuthorEnvForJj(step),
+          );
+          for (const w of mergedStep.pendingWrites) {
+            mkdirSync(dirname(w.absPath), { recursive: true });
+            writeFileSync(w.absPath, w.content, "utf8");
+          }
+          const newCommitId = runSyncOrThrow(
+            ["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id"],
+            docDir,
+            `Reading jj commit ID for "${item.entry.branchId}"`,
+          );
+
+          tipCommitId = newCommitId;
+          currentLocal = mergedStep.nextLocal;
+          branchCommits++;
+          if (!isSquash) {
+            for (const cid of step.coveredRevIds) {
+              revToLocalCommit.set(cid, newCommitId);
+              revToLocalFiles.set(cid, new Map(currentLocal));
+            }
+          }
+          if (mergedStep.conflictedFiles.length > 0) {
+            break;
+          }
+        }
+
+        // If a branch had zero changes relative to its parent, still create/point its bookmark
         runSyncOrThrow(
-          ["jj", "--no-pager", "bookmark", "set", item.entry.vcsBranch, "-r", "@"],
+          ["jj", "--no-pager", "bookmark", "set", item.entry.vcsBranch, "-r", tipCommitId],
           docDir,
           `Setting jj bookmark "${item.entry.vcsBranch}"`,
         );
-        options.onLog?.(`Created jj bookmark "${item.entry.vcsBranch}" from Prozen branch "${item.entry.branchId}".`);
+        item.entry.replayedCommits = branchCommits;
+        options.onLog?.(
+          `Created jj bookmark "${item.entry.vcsBranch}" from Prozen branch "${item.entry.branchId}" (${branchCommits} revision(s)).`,
+        );
       }
     } finally {
       runSyncOrThrow(
@@ -2256,44 +2965,108 @@ export async function pullAllBranchesFromRelay(
       );
     }
 
-    const hasUserName =
-      Bun.spawnSync(["git", "config", "user.name"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
-        .exitCode === 0;
-    const hasUserEmail =
-      Bun.spawnSync(["git", "config", "user.email"], { cwd: docDir, stdout: "pipe", stderr: "pipe" })
-        .exitCode === 0;
-    const gitIdentityFlags =
-      hasUserName && hasUserEmail
-        ? []
-        : ["-c", "user.name=Prozen", "-c", "user.email=prozen@local"];
+    const gitIdentityFlags = getGitIdentityFlags(docDir);
 
     try {
       for (const item of prepared) {
-        const authorsLabel =
-          item.exported.authors.length > 0 ? ` by ${item.exported.authors.join(", ")}` : "";
-        const commitMsg = `Prozen pull: ${item.exported.sessionId} (${item.exported.branchId}@${item.exported.revisionId})${authorsLabel}`;
-        runSyncOrThrow(
-          ["git", "checkout", "-B", item.entry.vcsBranch, baseCommit],
-          docDir,
-          `Creating git branch "${item.entry.vcsBranch}"`,
-        );
-        for (const w of item.pendingWrites) {
-          mkdirSync(dirname(w.absPath), { recursive: true });
-          writeFileSync(w.absPath, w.content, "utf8");
+        for (const anchorId of item.plan.anchorAliases) {
+          if (!revToLocalCommit.has(anchorId)) {
+            revToLocalCommit.set(anchorId, baseCommit);
+            revToLocalFiles.set(anchorId, new Map(localSnapshot));
+          }
         }
-        if (item.pendingWrites.length > 0) {
+
+        let tipCommit =
+          (item.plan.anchorRevId && revToLocalCommit.get(item.plan.anchorRevId)) || baseCommit;
+        let currentLocal = new Map(
+          (item.plan.anchorRevId && revToLocalFiles.get(item.plan.anchorRevId)) || localSnapshot,
+        );
+        let branchCommits = 0;
+        let checkedOutBranch = false;
+
+        for (const step of item.plan.steps) {
+          const existingCommit = revToLocalCommit.get(step.revisionId);
+          if (existingCommit && !isSquash) {
+            tipCommit = existingCommit;
+            currentLocal = new Map(revToLocalFiles.get(step.revisionId) ?? currentLocal);
+            continue;
+          }
+
+          const parentCommit =
+            (!isSquash && step.parentRevId && revToLocalCommit.get(step.parentRevId)) || tipCommit;
+          const parentFiles =
+            (!isSquash && step.parentRevId && revToLocalFiles.get(step.parentRevId)) ||
+            currentLocal;
+
+          const mergedStep = mergeStepOntoLocal(step, parentFiles, docDir);
+          if (mergedStep.conflictedFiles.length > 0) {
+            item.entry.conflictedRevisionId = step.revisionId;
+            item.entry.conflictedFiles = Array.from(
+              new Set([...item.entry.conflictedFiles, ...mergedStep.conflictedFiles]),
+            );
+            options.onLog?.(
+              `Stopped replay for branch "${item.entry.branchId}" at ${step.revisionId} due to merge conflicts in: ${mergedStep.conflictedFiles.join(", ")}`,
+            );
+            break;
+          }
+
+          if (!checkedOutBranch) {
+            runSyncOrThrow(
+              ["git", "checkout", "-B", item.entry.vcsBranch, parentCommit],
+              docDir,
+              `Creating git branch "${item.entry.vcsBranch}"`,
+            );
+            checkedOutBranch = true;
+          }
+
+          for (const w of mergedStep.pendingWrites) {
+            mkdirSync(dirname(w.absPath), { recursive: true });
+            writeFileSync(w.absPath, w.content, "utf8");
+          }
+          if (mergedStep.pendingWrites.length > 0) {
+            runSyncOrThrow(
+              ["git", "add", "--", ...mergedStep.pendingWrites.map((w) => w.absPath)],
+              docDir,
+              `Staging files for git branch "${item.entry.vcsBranch}"`,
+            );
+          }
+
+          const commitMsg = formatReplayCommitMessage(step, item.exported.sessionId, isSquash);
           runSyncOrThrow(
-            ["git", "add", "--", ...item.pendingWrites.map((w) => w.absPath)],
+            ["git", ...gitIdentityFlags, "commit", "--allow-empty", "-m", commitMsg],
             docDir,
-            `Staging files for git branch "${item.entry.vcsBranch}"`,
+            `Committing git branch "${item.entry.vcsBranch}" (${step.revisionId})`,
+            isSquash ? undefined : commitAuthorEnvForGit(step),
+          );
+          const newCommit = runSyncOrThrow(
+            ["git", "rev-parse", "HEAD"],
+            docDir,
+            `Reading git commit ID for "${item.entry.vcsBranch}"`,
+          );
+
+          tipCommit = newCommit;
+          currentLocal = mergedStep.nextLocal;
+          branchCommits++;
+          if (!isSquash) {
+            for (const cid of step.coveredRevIds) {
+              revToLocalCommit.set(cid, newCommit);
+              revToLocalFiles.set(cid, new Map(currentLocal));
+            }
+          }
+        }
+
+        if (!checkedOutBranch) {
+          runSyncOrThrow(
+            ["git", "checkout", "-B", item.entry.vcsBranch, tipCommit],
+            docDir,
+            `Creating git branch "${item.entry.vcsBranch}"`,
           );
         }
-        runSyncOrThrow(
-          ["git", ...gitIdentityFlags, "commit", "--allow-empty", "-m", commitMsg],
-          docDir,
-          `Committing git branch "${item.entry.vcsBranch}"`,
+
+        item.entry.replayedCommits = branchCommits;
+        options.onLog?.(
+          `Created git branch "${item.entry.vcsBranch}" from Prozen branch "${item.entry.branchId}" (${branchCommits} commit(s)).`,
         );
-        options.onLog?.(`Created git branch "${item.entry.vcsBranch}" from Prozen branch "${item.entry.branchId}".`);
       }
     } finally {
       runSyncOrThrow(
@@ -2302,6 +3075,27 @@ export async function pullAllBranchesFromRelay(
         "Restoring original git branch",
       );
     }
+  }
+
+  if (record && revToLocalCommit.size > 0) {
+    const nextPulledByBranch = { ...(record.lastPulledRevByBranch ?? {}) };
+    for (const item of prepared) {
+      if (item.entry.conflictedFiles.length === 0) {
+        nextPulledByBranch[item.entry.branchId] = item.entry.revisionId;
+      }
+    }
+    const nextRevCommits = {
+      ...(record.pulledRevCommits ?? {}),
+      ...Object.fromEntries(revToLocalCommit.entries()),
+    };
+    savePublishedSession(
+      {
+        ...record,
+        lastPulledRevByBranch: nextPulledByBranch,
+        pulledRevCommits: nextRevCommits,
+      },
+      options.configDir,
+    );
   }
 
   return {
@@ -2515,6 +3309,8 @@ export async function restoreRelaySession(
       editToken,
       commentToken,
       viewToken,
+      lastPulledRevByBranch: record?.lastPulledRevByBranch,
+      pulledRevCommits: record?.pulledRevCommits,
     },
     options.configDir,
   );

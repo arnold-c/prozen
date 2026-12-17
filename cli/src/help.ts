@@ -392,8 +392,11 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
             { flags: "-r, --rev", arg: "<revId>", description: "Pull a specific historical revision snapshot" },
             { flags: "--all-branches", description: "Pull EVERY remote branch into its own jj bookmark or git branch" },
             { flags: "--branch-prefix", arg: "<pfx>", description: "Prefix for --all-branches names (default: prozen/)" },
-            { flags: "--jj", description: "Single branch: create a new jj change; --all-branches: force jj bookmarks" },
-            { flags: "--git", description: "Single branch: commit pulled files in git; --all-branches: force git branches" },
+            { flags: "--jj", description: "Single branch: replay checkpoints as jj revisions; --all-branches: force jj bookmarks" },
+            { flags: "--git", description: "Single branch: replay checkpoints as git commits; --all-branches: force git branches" },
+            { flags: "--replay", description: "Replay named checkpoints 1:1 as commits/revisions, folding auto saves (default)" },
+            { flags: "--all-revisions", description: "Replay every remote revision individually, including auto checkpoints" },
+            { flags: "--squash", description: "Collapse the entire pulled branch diff into a single squashed commit/revision" },
           ],
         },
         {

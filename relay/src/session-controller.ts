@@ -1313,12 +1313,13 @@ export class RelaySessionController {
       return jsonResponse({ error: "Session not found" }, 404);
     }
 
-    // GET /admin/sessions/:id/pull?branch=...&rev=...
+    // GET /admin/sessions/:id/pull?branch=...&rev=...&sinceRev=...
     if (pathname.endsWith("/pull") && req.method === "GET") {
       const branchId = url.searchParams.get("branch") || undefined;
       const revId = url.searchParams.get("rev") || undefined;
+      const sinceRev = url.searchParams.get("sinceRev") || undefined;
       try {
-        const exported = this.store.exportForPull({ branchId, revId });
+        const exported = this.store.exportForPull({ branchId, revId, sinceRev });
         return jsonResponse(exported);
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 404);

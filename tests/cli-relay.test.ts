@@ -27,6 +27,7 @@ import {
   parseCollaboratorGrantSpec,
   parseCommentLevelSpec,
   parseExpiresSpec,
+  planReplaySteps,
   publishToRelay,
   pullAllBranchesFromRelay,
   pullFromRelay,
@@ -811,12 +812,297 @@ describe("Slice 5: CLI publish, pull, log, and revoke commands", () => {
     expect(singleGitPull.wroteFiles).toBe(true);
     expect(singleGitPull.gitCommitCreated).toBe(true);
     expect(readFileSync(gitSetup.paperPath, "utf8")).toContain("Main branch revised intro.");
-    const lastCommitMsg = new TextDecoder()
+    const lastCommitSubject = new TextDecoder()
       .decode(
         Bun.spawnSync(["git", "log", "-1", "--pretty=%s"], { cwd: gitDir, stdout: "pipe" }).stdout,
       )
       .trim();
-    expect(lastCommitMsg).toContain(`Prozen pull: ${gitSetup.pub.sessionId}`);
+    const lastCommitBody = new TextDecoder()
+      .decode(
+        Bun.spawnSync(["git", "log", "-1", "--pretty=%B"], { cwd: gitDir, stdout: "pipe" }).stdout,
+      )
+      .trim();
+    expect(lastCommitSubject).toBe("Main edits");
+    expect(lastCommitBody).toContain(`Prozen-Session: ${gitSetup.pub.sessionId}`);
+  });
+
+  test("multi-commit DAG-preserving replay for prozen pull in jj and git (shared fork point, folding, --all-revisions, --squash, incremental)", async () => {
+    const hostToken = "host-secret-replay-dag-123456";
+    const relay = new BunRelayServer({
+      port: 0,
+      auth: { hostSecret: hostToken, hostEmail: "host@uni.edu" },
+      clientAssets: {
+        clientJs: "/* js */",
+        clientCss: "/* css */",
+        katexCss: "/* katex */",
+        getKatexFont: () => null,
+      },
+    });
+    activeRelay = relay;
+
+    // Seed a session with 3 named checkpoints across 2 branches + 1 intermediate auto checkpoint:
+    //   rev0 (publish) -> cp1 ("Checkpoint 1: tighten intro", Alice)
+    //                       ├─> auto1 (folded) -> cp2 ("Checkpoint 2: expand discussion", Alice) [main]
+    //                       └─> branch(alt-draft) -> cp3 ("Alt draft: reviewer framing", Bob) [alt-draft]
+    const seedMultiCheckpointSession = async (repoDir: string, cfgDir: string) => {
+      const paperPath = join(repoDir, "paper.qmd");
+      const htmlPath = join(repoDir, "paper.html");
+      const baseQmd = [
+        "---",
+        "title: DAG Replay",
+        "---",
+        "",
+        "Intro paragraph v0.",
+        "",
+        "Discussion paragraph v0.",
+        "",
+        "```{julia}",
+        "1 + 1",
+        "```",
+        "",
+      ].join("\n");
+      writeFileSync(paperPath, baseQmd);
+      writeFileSync(
+        htmlPath,
+        `<!DOCTYPE html><html><head></head><body><main><p>Intro paragraph v0.</p></main></body></html>`,
+      );
+
+      const pub = await publishToRelay({
+        docPath: paperPath,
+        relay: { relayUrl: relay.url, hostToken },
+        reuseHtmlPath: htmlPath,
+        configDir: cfgDir,
+      });
+
+      const store = relay.getSessionStore(pub.sessionId)!;
+      const mainRt = store.getOrLoadBranchRuntime("main");
+
+      // Checkpoint 1 on main (Alice)
+      const textAfterCp1 = baseQmd.replace("Intro paragraph v0.", "Intro paragraph v1 tightened.");
+      mainRt.doc.transact(() => {
+        applyTextDiffToYText(getOrCreateFileText(mainRt.doc, "paper.qmd"), textAfterCp1);
+      });
+      const cp1 = store.createCheckpoint("main", {
+        kind: "named",
+        author: "alice@uni.edu",
+        message: "Checkpoint 1: tighten intro",
+      })!;
+
+      // Intermediate auto checkpoint on main (folded into Checkpoint 2 in default replay mode)
+      const textAfterAuto = textAfterCp1.replace("Discussion paragraph v0.", "Discussion draft WIP.");
+      mainRt.doc.transact(() => {
+        applyTextDiffToYText(getOrCreateFileText(mainRt.doc, "paper.qmd"), textAfterAuto);
+      });
+      store.createCheckpoint("main", { kind: "auto", author: "alice@uni.edu" });
+
+      // Checkpoint 2 on main (Alice)
+      const textAfterCp2 = textAfterAuto.replace(
+        "Discussion draft WIP.",
+        "Discussion paragraph v2 expanded.",
+      );
+      mainRt.doc.transact(() => {
+        applyTextDiffToYText(getOrCreateFileText(mainRt.doc, "paper.qmd"), textAfterCp2);
+      });
+      store.createCheckpoint("main", {
+        kind: "named",
+        author: "alice@uni.edu",
+        message: "Checkpoint 2: expand discussion",
+      });
+
+      // Fork `alt-draft` from Checkpoint 1 (NOT root!) and add Checkpoint 3 (Bob)
+      const { branch: alt } = store.createBranch("alt-draft", cp1.id, "bob@uni.edu");
+      const altRt = store.getOrLoadBranchRuntime(alt.id);
+      const textAfterCp3 = textAfterCp1.replace(
+        "Discussion paragraph v0.",
+        "Discussion reframed for reviewers.",
+      );
+      altRt.doc.transact(() => {
+        applyTextDiffToYText(getOrCreateFileText(altRt.doc, "paper.qmd"), textAfterCp3);
+      });
+      store.createCheckpoint(alt.id, {
+        kind: "named",
+        author: "bob@uni.edu",
+        message: "Alt draft: reviewer framing",
+      });
+
+      return { paperPath, pub, store, textAfterCp2 };
+    };
+
+    // 1. Unit-check planReplaySteps modes against real exportForPull payload
+    const unitDir = makeTempDir("prozen-replay-unit-");
+    const unitCfg = makeTempDir("prozen-replay-unit-cfg-");
+    const unitSetup = await seedMultiCheckpointSession(unitDir, unitCfg);
+    const mainExport = unitSetup.store.exportForPull({ branchId: "main" });
+    expect(mainExport.blobs).toBeDefined();
+    expect(mainExport.revisionChain?.length).toBe(4); // publish, cp1, auto, cp2
+
+    const defaultPlan = planReplaySteps(mainExport, { mode: "replay" });
+    expect(defaultPlan.steps.map((s) => s.message)).toEqual([
+      "Checkpoint 1: tighten intro",
+      "Checkpoint 2: expand discussion",
+    ]);
+
+    const allRevPlan = planReplaySteps(mainExport, { mode: "all-revisions" });
+    expect(allRevPlan.steps.length).toBe(3); // cp1, auto, cp2
+
+    const squashPlan = planReplaySteps(mainExport, { mode: "squash" });
+    expect(squashPlan.steps.length).toBe(1);
+    expect(squashPlan.steps[0]!.message).toContain(`Prozen pull: ${unitSetup.pub.sessionId}`);
+
+    // 2. Real `git` DAG-preserving multi-branch replay + incremental single-branch replay + --squash
+    const gitDir = makeTempDir("prozen-replay-git-");
+    const gitCfg = makeTempDir("prozen-replay-git-cfg-");
+    expect(Bun.spawnSync(["git", "init", "-b", "main"], { cwd: gitDir }).exitCode).toBe(0);
+    const gitSetup = await seedMultiCheckpointSession(gitDir, gitCfg);
+    expect(Bun.spawnSync(["git", "add", "."], { cwd: gitDir }).exitCode).toBe(0);
+    expect(
+      Bun.spawnSync(
+        ["git", "-c", "user.name=Host", "-c", "user.email=host@uni.edu", "commit", "-m", "base"],
+        { cwd: gitDir },
+      ).exitCode,
+    ).toBe(0);
+
+    const gitAll = await pullAllBranchesFromRelay({
+      target: gitSetup.paperPath,
+      relay: { hostToken },
+      vcs: "git",
+      configDir: gitCfg,
+    });
+    expect(gitAll.wroteVcs).toBe(true);
+    expect(gitAll.branches.map((b) => [b.branchId, b.replayedCommits])).toEqual([
+      ["main", 2],
+      ["alt-draft", 1], // cp1 was already materialized by main and shared as the fork parent!
+    ]);
+
+    // Verify exact commit subjects and shared parent commit between prozen/main and prozen/alt-draft!
+    const gitOut = (args: string[]) =>
+      new TextDecoder()
+        .decode(Bun.spawnSync(["git", ...args], { cwd: gitDir, stdout: "pipe" }).stdout)
+        .trim();
+
+    expect(gitOut(["log", "-2", "--pretty=%s", "prozen/main"]).split("\n")).toEqual([
+      "Checkpoint 2: expand discussion",
+      "Checkpoint 1: tighten intro",
+    ]);
+    expect(gitOut(["log", "-2", "--pretty=%s", "prozen/alt-draft"]).split("\n")).toEqual([
+      "Alt draft: reviewer framing",
+      "Checkpoint 1: tighten intro",
+    ]);
+    // Both branches share the EXACT same commit hash for Checkpoint 1!
+    expect(gitOut(["rev-parse", "prozen/main~1"])).toBe(gitOut(["rev-parse", "prozen/alt-draft~1"]));
+    // Author email metadata preserved!
+    expect(gitOut(["log", "-1", "--pretty=%ae", "prozen/main"])).toBe("alice@uni.edu");
+    expect(gitOut(["log", "-1", "--pretty=%ae", "prozen/alt-draft"])).toBe("bob@uni.edu");
+
+    // Single-branch replay onto `main`: replays 2 commits, then incremental re-pull replays ONLY 1 new commit!
+    const gitSingle1 = await pullFromRelay({
+      target: gitSetup.paperPath,
+      relay: { hostToken },
+      createGitCommit: true,
+      configDir: gitCfg,
+    });
+    expect(gitSingle1.replayedCommits).toBe(2);
+    expect(gitOut(["log", "-2", "--pretty=%s", "HEAD"]).split("\n")).toEqual([
+      "Checkpoint 2: expand discussion",
+      "Checkpoint 1: tighten intro",
+    ]);
+
+    // Add Checkpoint 3 on remote main -> incremental pull replays ONLY Checkpoint 3 (no duplicates!)
+    const mainRt = gitSetup.store.getOrLoadBranchRuntime("main");
+    mainRt.doc.transact(() => {
+      applyTextDiffToYText(
+        getOrCreateFileText(mainRt.doc, "paper.qmd"),
+        gitSetup.textAfterCp2.replace(
+          "Discussion paragraph v2 expanded.",
+          "Discussion paragraph v3 polished.",
+        ),
+      );
+    });
+    gitSetup.store.createCheckpoint("main", {
+      kind: "named",
+      author: "alice@uni.edu",
+      message: "Checkpoint 3: final polish",
+    });
+
+    const gitSingle2 = await pullFromRelay({
+      target: gitSetup.paperPath,
+      relay: { hostToken },
+      createGitCommit: true,
+      configDir: gitCfg,
+    });
+    expect(gitSingle2.replayedCommits).toBe(1);
+    expect(gitOut(["log", "-3", "--pretty=%s", "HEAD"]).split("\n")).toEqual([
+      "Checkpoint 3: final polish",
+      "Checkpoint 2: expand discussion",
+      "Checkpoint 1: tighten intro",
+    ]);
+
+    // --squash flag creates a single legacy commit with "Prozen pull: ..."
+    const squashDir = makeTempDir("prozen-replay-squash-");
+    const squashCfg = makeTempDir("prozen-replay-squash-cfg-");
+    expect(Bun.spawnSync(["git", "init", "-b", "main"], { cwd: squashDir }).exitCode).toBe(0);
+    const squashSetup = await seedMultiCheckpointSession(squashDir, squashCfg);
+    expect(Bun.spawnSync(["git", "add", "."], { cwd: squashDir }).exitCode).toBe(0);
+    expect(
+      Bun.spawnSync(
+        ["git", "-c", "user.name=Host", "-c", "user.email=host@uni.edu", "commit", "-m", "base"],
+        { cwd: squashDir },
+      ).exitCode,
+    ).toBe(0);
+    const squashed = await pullFromRelay({
+      target: squashSetup.paperPath,
+      relay: { hostToken },
+      createGitCommit: true,
+      squash: true,
+      configDir: squashCfg,
+    });
+    expect(squashed.replayedCommits).toBe(1);
+    const squashSubject = new TextDecoder()
+      .decode(
+        Bun.spawnSync(["git", "log", "-1", "--pretty=%s"], { cwd: squashDir, stdout: "pipe" }).stdout,
+      )
+      .trim();
+    expect(squashSubject).toContain(`Prozen pull: ${squashSetup.pub.sessionId}`);
+
+    // 3. Real `jj` DAG-preserving multi-branch replay verifying exact descriptions & shared parent commit
+    if (Bun.which("jj")) {
+      const jjDir = makeTempDir("prozen-replay-jj-");
+      const jjCfg = makeTempDir("prozen-replay-jj-cfg-");
+      expect(Bun.spawnSync(["jj", "--no-pager", "git", "init"], { cwd: jjDir }).exitCode).toBe(0);
+      const jjSetup = await seedMultiCheckpointSession(jjDir, jjCfg);
+      expect(
+        Bun.spawnSync(["jj", "--no-pager", "describe", "-m", "base paper"], { cwd: jjDir }).exitCode,
+      ).toBe(0);
+
+      const jjAll = await pullAllBranchesFromRelay({
+        target: jjSetup.paperPath,
+        relay: { hostToken },
+        vcs: "jj",
+        configDir: jjCfg,
+      });
+      expect(jjAll.vcs).toBe("jj");
+      expect(jjAll.wroteVcs).toBe(true);
+      expect(jjAll.branches.map((b) => [b.branchId, b.replayedCommits])).toEqual([
+        ["main", 2],
+        ["alt-draft", 1],
+      ]);
+
+      const jjOut = (args: string[]) =>
+        new TextDecoder()
+          .decode(Bun.spawnSync(["jj", "--no-pager", ...args], { cwd: jjDir, stdout: "pipe" }).stdout)
+          .trim();
+
+      const mainParentId = jjOut(["log", "-r", "prozen/main-", "--no-graph", "-T", "commit_id"]);
+      const altParentId = jjOut(["log", "-r", "prozen/alt-draft-", "--no-graph", "-T", "commit_id"]);
+      expect(mainParentId).toBe(altParentId);
+
+      const mainTipDesc = jjOut(["log", "-r", "prozen/main", "--no-graph", "-T", "description.first_line()"]);
+      const sharedDesc = jjOut(["log", "-r", "prozen/main-", "--no-graph", "-T", "description.first_line()"]);
+      const altTipDesc = jjOut(["log", "-r", "prozen/alt-draft", "--no-graph", "-T", "description.first_line()"]);
+      expect(mainTipDesc).toBe("Checkpoint 2: expand discussion");
+      expect(sharedDesc).toBe("Checkpoint 1: tighten intro");
+      expect(altTipDesc).toBe("Alt draft: reviewer framing");
+    }
   });
 
   test("resetRelayData wipes sessions, assets, and published.json while keeping relay server & relay.json intact", async () => {
