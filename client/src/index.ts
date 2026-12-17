@@ -827,7 +827,7 @@ export class ProzenClient {
       },
     });
 
-    if (this.mode === "relay" && this.capabilities.canViewHistory !== false) {
+    if (this.capabilities.canViewHistory === true) {
       this.ensureHistoryPanel();
     }
   }
@@ -901,6 +901,7 @@ export class ProzenClient {
       basePath: this.basePath,
       currentBranchId: this.branchId,
       capabilities: this.capabilities,
+      mode: this.sandboxHistory ? "relay" : this.mode,
       fetchFn: sandboxFetch,
       getUserIdentity: () => ({
         name: this.userIdentity.name,
@@ -917,6 +918,12 @@ export class ProzenClient {
       onPreviewSnapshot: (detail) => this.enterRevisionPreview(detail),
       onExitPreview: () => this.exitRevisionPreview(),
       onSwitchBranch: (nextBranchId, opts) => this.switchBranch(nextBranchId, opts),
+      onBranchActivated: (nextBranchId, branches) => {
+        this.branchId = nextBranchId;
+        this.branches = branches;
+        this.exitRevisionPreview();
+        this.syncCapabilitiesUI();
+      },
       onToast: (msg, tone) => this.showToast(msg, tone),
     });
     this.restoreHistoryOpenAfterSwitch();
@@ -982,6 +989,10 @@ export class ProzenClient {
       this.showToast(`Switched to branch "${this.branchId}"`, "info");
       return;
     }
+    if (this.mode === "local") {
+      void this.switchLocalBranch(nextBranchId, options);
+      return;
+    }
     try {
       if (options?.keepHistoryOpen || this.historyPanel?.isOpen()) {
         sessionStorage.setItem(HISTORY_KEEP_OPEN_KEY, "1");
@@ -1000,6 +1011,63 @@ export class ProzenClient {
     const url = new URL(window.location.href);
     url.searchParams.set("branch", nextBranchId);
     window.location.href = url.toString();
+  }
+
+  private async switchLocalBranch(
+    nextBranchId: string,
+    options?: { keepHistoryOpen?: boolean },
+  ): Promise<void> {
+    if (!nextBranchId || nextBranchId === this.branchId) return;
+    this.closeBlockEditor();
+    try {
+      if (options?.keepHistoryOpen || this.historyPanel?.isOpen()) {
+        sessionStorage.setItem(HISTORY_KEEP_OPEN_KEY, "1");
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      const res = await fetch(`${this.basePath}/__prozen/switch-branch`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branchId: nextBranchId }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || `Failed to switch branch (${res.status})`);
+      }
+      const data = (await res.json()) as {
+        branchId?: string;
+        branches?: RelayBranchInfo[];
+        resyncTriggered?: boolean;
+      };
+      this.exitRevisionPreview();
+      this.branchId = data.branchId || nextBranchId;
+      if (Array.isArray(data.branches)) {
+        this.branches = data.branches;
+      }
+      this.historyPanel?.updateBranches(this.branches, this.branchId);
+      this.syncCapabilitiesUI();
+      if (!data.resyncTriggered) {
+        try {
+          sessionStorage.removeItem(HISTORY_KEEP_OPEN_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+        await this.historyPanel?.refresh();
+      }
+      this.showToast(
+        data.resyncTriggered
+          ? `Switched to branch "${this.branchId}" (re-syncing preview…)`
+          : `Switched to branch "${this.branchId}"`,
+        "info",
+      );
+    } catch (err) {
+      // Revert branch dropdown back to the active branch on error (e.g. dirty git working tree)
+      this.historyPanel?.updateBranches(this.branches, this.branchId);
+      this.showToast(err instanceof Error ? err.message : String(err), "error");
+    }
   }
 
   private get isMultiPageProject(): boolean {
@@ -1043,14 +1111,17 @@ export class ProzenClient {
       this.renderBtn.title = "Run a real full Quarto render (writes final output HTML)";
     }
 
-    const canViewHistory = this.capabilities.canViewHistory !== false;
-    // History button visible in relay mode once capabilities arrive (or if restored open on branch switch)
-    if (this.mode === "relay" && canViewHistory) {
+    const canViewHistory =
+      this.mode === "relay"
+        ? this.capabilities.canViewHistory !== false
+        : this.capabilities.canViewHistory === true;
+    // History button visible whenever capabilities permit history (relay sessions & local jj/git repos)
+    if (canViewHistory) {
       this.ensureHistoryPanel();
       const showBtn = this.manifest !== null || Boolean(this.historyPanel?.isOpen());
       this.historyBtn.style.display = showBtn ? "" : "none";
       this.historyBtn.textContent =
-        this.branchId && this.branchId !== "main"
+        this.branchId && this.branchId !== "main" && this.branchId !== "working"
           ? `History (${this.branchId})`
           : "History";
       this.historyPanel?.updateCapabilities(this.capabilities);

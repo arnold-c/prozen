@@ -20,13 +20,16 @@ export interface HistoryPanelOptions {
   basePath: string;
   currentBranchId: string;
   capabilities: SessionCapabilities;
+  /** `"local"` (local jj/git dev server) or `"relay"` (hosted collaboration session) */
+  mode?: "local" | "relay";
   fetchFn?: FetchLike;
   getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   onUpdateDisplayName?: (name: string) => void;
   onOpen?: () => void;
   onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   onExitPreview: () => void;
-  onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void;
+  onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void | Promise<void>;
+  onBranchActivated?: (branchId: string, branches: RelayBranchInfo[]) => void;
   onToast?: (message: string, tone?: "info" | "warn" | "error") => void;
 }
 
@@ -553,13 +556,15 @@ export class ProzenHistoryPanel {
   private readonly basePath: string;
   private currentBranchId: string;
   private capabilities: SessionCapabilities;
+  private readonly mode: "local" | "relay";
   private readonly fetchFn: FetchLike;
   private readonly getUserIdentity?: () => { name: string; color?: string; email?: string; verified: boolean };
   private readonly onUpdateDisplayName?: (name: string) => void;
   private readonly onOpen?: () => void;
   private readonly onPreviewSnapshot: (detail: RelayRevisionDetail) => void;
   private readonly onExitPreview: () => void;
-  private readonly onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void;
+  private readonly onSwitchBranch: (branchId: string, options?: { keepHistoryOpen?: boolean }) => void | Promise<void>;
+  private readonly onBranchActivated?: (branchId: string, branches: RelayBranchInfo[]) => void;
   private readonly onToast?: (message: string, tone?: "info" | "warn" | "error") => void;
 
   public readonly drawerEl: HTMLDivElement;
@@ -590,6 +595,7 @@ export class ProzenHistoryPanel {
     this.basePath = options.basePath.replace(/\/+$/, "");
     this.currentBranchId = options.currentBranchId;
     this.capabilities = options.capabilities;
+    this.mode = options.mode ?? "relay";
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.getUserIdentity = options.getUserIdentity;
     this.onUpdateDisplayName = options.onUpdateDisplayName;
@@ -597,6 +603,7 @@ export class ProzenHistoryPanel {
     this.onPreviewSnapshot = options.onPreviewSnapshot;
     this.onExitPreview = options.onExitPreview;
     this.onSwitchBranch = options.onSwitchBranch;
+    this.onBranchActivated = options.onBranchActivated;
     this.onToast = options.onToast;
 
     try {
@@ -630,6 +637,10 @@ export class ProzenHistoryPanel {
   }
 
   public syncIdentityUI(): void {
+    if (this.mode === "local") {
+      this.identityRowEl.style.display = "none";
+      return;
+    }
     const id = this.getUserIdentity?.();
     if (!id) {
       this.identityRowEl.style.display = "none";
@@ -1685,10 +1696,24 @@ export class ProzenHistoryPanel {
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(body.error || `Branch creation failed (${res.status})`);
       }
-      const data = (await res.json()) as { branch: RelayBranchInfo };
+      const data = (await res.json()) as {
+        branch: RelayBranchInfo;
+        branches?: RelayBranchInfo[];
+        branchId?: string;
+      };
       this.setStatus(null);
       this.onToast?.(`Created branch "${data.branch.name}"`, "info");
-      this.triggerBranchSwitch(data.branch.id);
+      if (data.branchId && data.branchId === data.branch.id) {
+        // Local VCS backend already checked out the new branch in place
+        this.currentBranchId = data.branch.id;
+        if (Array.isArray(data.branches)) {
+          this.renderBranchOptions(data.branches);
+          this.onBranchActivated?.(data.branch.id, data.branches);
+        }
+        await this.refresh();
+      } else {
+        this.triggerBranchSwitch(data.branch.id);
+      }
     } catch (err) {
       this.setStatus(err instanceof Error ? err.message : String(err), true);
     }

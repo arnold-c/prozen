@@ -1448,4 +1448,181 @@ describe("Slice 6: Browser History, Branching, Comments, and Relay Capability Ga
 
     panel.destroy();
   });
+
+  test("ProzenClient mounts History & Branching UI in local mode when VCS capabilities are advertised and switches branches via /__prozen/switch-branch", async () => {
+    const origFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    let failNextSwitch = false;
+    let currentBranch = "main";
+
+    const branches = [
+      {
+        id: "main",
+        name: "main",
+        baseRevisionId: "aaa111222333",
+        headRevisionId: "aaa111222333",
+        pass1VersionId: "local",
+        createdBy: "Author",
+        createdAt: "2026-12-16T00:00:00Z",
+        status: "active" as const,
+      },
+      {
+        id: "alt-draft",
+        name: "alt-draft",
+        baseRevisionId: "aaa111222333",
+        headRevisionId: "bbb444555666",
+        pass1VersionId: "local",
+        createdBy: "Author",
+        createdAt: "2026-12-16T00:05:00Z",
+        status: "active" as const,
+      },
+    ];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ url, method, body });
+
+      if (url.endsWith("/__prozen/history")) {
+        return Response.json({
+          sessionId: "local-git",
+          rootFile: "paper.qmd",
+          branches,
+          revisions: [
+            {
+              id: "aaa111222333",
+              parentId: null,
+              branchId: "main",
+              pass1VersionId: "local",
+              kind: "publish",
+              authors: ["Author"],
+              message: "Base commit",
+              stats: { filesChanged: 1, linesAdded: 3, linesRemoved: 0 },
+              restoredFrom: null,
+              createdAt: "2026-12-16T00:00:00Z",
+            },
+            {
+              id: "bbb444555666",
+              parentId: "aaa111222333",
+              branchId: "alt-draft",
+              pass1VersionId: "local",
+              kind: "named",
+              authors: ["Author"],
+              message: "Alt draft commit",
+              stats: { filesChanged: 1, linesAdded: 2, linesRemoved: 1 },
+              restoredFrom: null,
+              createdAt: "2026-12-16T00:05:00Z",
+            },
+          ],
+        } satisfies RelayHistoryPayload);
+      }
+      if (url.endsWith("/__prozen/switch-branch") && method === "POST") {
+        if (failNextSwitch) {
+          return Response.json({ error: "Working tree has uncommitted git changes" }, { status: 400 });
+        }
+        const parsed = JSON.parse(body ?? "{}") as { branchId: string };
+        currentBranch = parsed.branchId;
+        return Response.json({
+          ok: true,
+          branchId: currentBranch,
+          branches,
+          resyncTriggered: false,
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const manifest: PreviewManifest = {
+        version: MANIFEST_VERSION,
+        rootFile: "paper.qmd",
+        projectDir: "/tmp/local-vcs",
+        docDir: "/tmp/local-vcs",
+        renderedAt: "2026-12-16T00:00:00Z",
+        watchedFiles: ["paper.qmd"],
+        regions: {},
+        cells: {},
+        inlines: {},
+        xrefs: {},
+        citations: {},
+      };
+
+      installDom("<!doctype html><html><head></head><body><main><p>Local VCS doc</p></main></body></html>");
+      const client = new ProzenClient({ autoConnect: false });
+
+      // 1. Before VCS capabilities arrive (plain local mode), History button is hidden
+      client.handleMessage({
+        type: "connected",
+        manifest,
+        syncing: false,
+        rendering: false,
+        editors: [],
+        browserEdit: true,
+        crdt: true,
+        mode: "local",
+      });
+      const historyBtn = document.querySelector<HTMLButtonElement>(".prozen-history-btn")!;
+      expect(historyBtn.style.display).toBe("none");
+
+      // 2. When local ProzenServer advertises VCS capabilities, History button & drawer mount
+      client.handleMessage({
+        type: "connected",
+        manifest,
+        syncing: false,
+        rendering: false,
+        editors: [],
+        browserEdit: true,
+        crdt: true,
+        mode: "local",
+        branchId: "main",
+        branches,
+        capabilities: {
+          canEdit: true,
+          canComment: true,
+          canResync: true,
+          canFullRender: true,
+          canCheckpoint: true,
+          canRollback: true,
+          canBranch: true,
+          canViewHistory: true,
+          canViewAllBranches: true,
+          allowedBranches: "all",
+        },
+      });
+      expect(historyBtn.style.display).not.toBe("none");
+      expect(historyBtn.textContent).toBe("History");
+      // Local controls stay visible alongside History!
+      expect(document.querySelector<HTMLButtonElement>(".prozen-resync-btn")!.style.display).not.toBe("none");
+      expect(document.querySelector<HTMLButtonElement>(".prozen-scroll-btn")!.style.display).not.toBe("none");
+
+      // Open drawer -> identity row stays hidden in local mode
+      historyBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      const identityRow = document.querySelector<HTMLElement>(".prozen-history-identity-row")!;
+      expect(identityRow.style.display).toBe("none");
+
+      // 3. Switching branch in local mode sends POST /__prozen/switch-branch and updates pill label
+      const branchSelect = document.querySelector<HTMLSelectElement>(".prozen-branch-select")!;
+      branchSelect.value = "alt-draft";
+      branchSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(calls.some((c) => c.url === "/__prozen/switch-branch" && c.method === "POST")).toBe(true);
+      expect(historyBtn.textContent).toBe("History (alt-draft)");
+
+      // 4. Failed switch (e.g. dirty working tree) surfaces error toast and reverts select back to alt-draft
+      failNextSwitch = true;
+      branchSelect.value = "main";
+      branchSelect.dispatchEvent(new window.Event("change", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(branchSelect.value).toBe("alt-draft");
+      expect(document.querySelector<HTMLElement>(".prozen-toast")!.textContent).toContain(
+        "uncommitted git changes",
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
