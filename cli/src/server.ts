@@ -1,16 +1,22 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, posix, resolve, sep } from "node:path";
 import type { ServerWebSocket } from "bun";
 import {
   type ClientToServerMessage,
   type PreviewManifest,
+  type RelayRevisionSummary,
   type ServerToClientMessage,
+  type SessionCapabilities,
+  checkComputationsUnchanged,
+  getFilesMap,
+  normalizeLineEndings,
   normalizePageRoute,
 } from "@prozen/shared";
 import { CrdtDocumentStore } from "./crdt-store.ts";
 import { canonicalPath } from "./lockfile.ts";
 import { loadBibCitations } from "./manifest.ts";
 import { toPosixRel } from "./quarto.ts";
+import { LocalVcsHistoryStore, detectLocalVcs } from "./vcs-history.ts";
 import { ProjectWatcher } from "./watcher.ts";
 
 export interface BundledAssets {
@@ -74,6 +80,8 @@ export interface DevServerOptions {
   enableWatcher?: boolean;
   /** Enable in-browser CRDT prose editing (default: true) */
   browserEdit?: boolean;
+  /** Enable local jj/git-backed History & Branching endpoints when inside a repo (default: true) */
+  enableVcsHistory?: boolean;
   /** Debounce (ms) for flushing browser CRDT edits to disk (default: 250) */
   diskWriteDebounceMs?: number;
   onLog?: (msg: string) => void;
@@ -239,6 +247,7 @@ export class ProzenServer {
   private server: ReturnType<typeof Bun.serve<WsData>>;
   private watcher: ProjectWatcher | null = null;
   private crdt: CrdtDocumentStore;
+  private vcsHistory: LocalVcsHistoryStore | null = null;
   private browserEdit: boolean;
   private clients = new Set<ServerWebSocket<WsData>>();
   private ssePeers = new Map<number, SsePeer>();
@@ -253,6 +262,7 @@ export class ProzenServer {
   private serveRoot: string;
   private initialPatches = new Map<string, string>();
   private watchedQmdCanonical = new Map<string, string>(); // canonicalAbs -> relPosix
+  private watchedQmdAbsPaths: string[] = [];
   private watchedBibFiles: string[];
   private assets: BundledAssets;
   private onResync: (req?: ResyncRequestOptions) => Promise<ResyncOutput>;
@@ -322,6 +332,20 @@ export class ProzenServer {
       onLog: this.onLog,
     });
     this.crdt.loadWatchedFiles(this.keyBaseDir, options.watchedQmdFiles, false);
+
+    if (options.enableVcsHistory !== false) {
+      const detected = detectLocalVcs(this.keyBaseDir);
+      if (detected) {
+        this.vcsHistory = new LocalVcsHistoryStore({
+          vcs: detected.kind,
+          repoRoot: detected.repoRoot,
+          baseDir: this.keyBaseDir,
+          rootFile: this.manifest.rootFile,
+          getWatchedFiles: () => this.getWatchedQmdRefs(),
+          getLiveFiles: () => this.getLiveCrdtFiles(),
+        });
+      }
+    }
 
     if (options.enableWatcher !== false) {
       this.watcher = new ProjectWatcher({
@@ -428,6 +452,10 @@ export class ProzenServer {
     return this.crdt;
   }
 
+  public get localVcs(): "jj" | "git" | null {
+    return this.vcsHistory?.vcs ?? null;
+  }
+
   public flushPendingWrites(): void {
     this.crdt.flushPendingWrites();
   }
@@ -528,11 +556,133 @@ export class ProzenServer {
 
   private rebuildWatchedQmdMap(watchedQmdFiles: string[]): void {
     this.watchedQmdCanonical.clear();
+    this.watchedQmdAbsPaths = watchedQmdFiles.map((p) => resolve(p));
     const baseDir = this.keyBaseDir;
     for (const abs of watchedQmdFiles) {
       const rel = toPosixRel(baseDir, abs);
       this.watchedQmdCanonical.set(canonicalPath(abs), rel);
       this.watchedQmdCanonical.set(resolve(abs), rel);
+    }
+  }
+
+  private getWatchedQmdRefs(): Array<{ relFile: string; absPath: string }> {
+    const baseDir = this.keyBaseDir;
+    return this.watchedQmdAbsPaths.map((absPath) => ({
+      relFile: toPosixRel(baseDir, absPath),
+      absPath,
+    }));
+  }
+
+  private getLiveCrdtFiles(): Record<string, string> {
+    const out: Record<string, string> = {};
+    const filesMap = getFilesMap(this.crdt.doc);
+    for (const [relFile, yText] of filesMap.entries()) {
+      out[relFile] = normalizeLineEndings(yText.toString());
+    }
+    return out;
+  }
+
+  private buildLocalConnectedMessage(pageRoute?: string): ServerToClientMessage {
+    const base: ServerToClientMessage = {
+      type: "connected",
+      manifest: this.manifestForPage(pageRoute),
+      syncing: this.syncing,
+      rendering: this.rendering,
+      editors: this.getConnectedEditors(),
+      browserEdit: this.browserEdit,
+      crdt: true,
+      staleFiles: Array.from(this.initialPatches.keys()),
+    };
+
+    if (!this.vcsHistory) {
+      return base;
+    }
+
+    try {
+      const snap = this.vcsHistory.getSnapshot();
+      const capabilities: SessionCapabilities = {
+        canEdit: this.browserEdit,
+        canComment: true,
+        canResync: true,
+        canFullRender: Boolean(this.onFullRender),
+        canCheckpoint: this.browserEdit,
+        canRollback: this.browserEdit,
+        canBranch: this.browserEdit,
+        canViewHistory: true,
+        canViewAllBranches: true,
+        allowedBranches: "all",
+        commentLevel: "moderate",
+        canResolveAnyComment: true,
+        canDeleteAnyComment: true,
+      };
+      return {
+        ...base,
+        mode: "local",
+        branchId: snap.activeBranchId,
+        branches: snap.payload.branches,
+        capabilities,
+      };
+    } catch (err) {
+      this.onLog(
+        `Local VCS history snapshot warning: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return base;
+    }
+  }
+
+  private syncWatchedFilesAfterVcsChange(prevFiles: Record<string, string>): {
+    resyncTriggered: boolean;
+  } {
+    let computationsChanged = false;
+    const allowBareR = Boolean(this.manifest.knitrInlineR);
+
+    for (const ref of this.getWatchedQmdRefs()) {
+      if (!existsSync(ref.absPath)) continue;
+      let nextContent = "";
+      try {
+        nextContent = readFileSync(ref.absPath, "utf8");
+      } catch {
+        continue;
+      }
+      const prevContent = prevFiles[ref.relFile];
+      if (prevContent !== undefined) {
+        const compCheck = checkComputationsUnchanged(prevContent, nextContent, allowBareR);
+        if (!compCheck.ok) {
+          computationsChanged = true;
+        }
+      }
+      this.watcher?.recordExternalContent(ref.absPath, nextContent);
+      this.initialPatches.set(ref.relFile, nextContent);
+      this.crdt.applyExternalContent(ref.relFile, nextContent, "disk");
+      this.broadcastToBrowsers(
+        {
+          type: "patch_file",
+          file: ref.relFile,
+          content: nextContent,
+          source: "watcher",
+        },
+        (ws) => !ws.data.crdt,
+        false,
+      );
+    }
+
+    if (computationsChanged) {
+      void this.triggerResync();
+    }
+    return { resyncTriggered: computationsChanged };
+  }
+
+  private broadcastLocalHistoryUpdated(latestRevision?: RelayRevisionSummary): void {
+    if (!this.vcsHistory) return;
+    try {
+      const snap = this.vcsHistory.getSnapshot();
+      this.broadcastToBrowsers({
+        type: "history_updated",
+        branches: snap.payload.branches,
+        ...(latestRevision ? { latestRevision } : {}),
+      });
+    } catch {
+      // Best-effort notification
     }
   }
 
@@ -671,17 +821,7 @@ export class ProzenServer {
           ws.data.pageRoute = normalizePageRoute(msg.page);
         }
         if (msg.role === "browser") {
-          const pageManifest = this.manifestForPage(ws.data.pageRoute);
-          this.sendJson(ws, {
-            type: "connected",
-            manifest: pageManifest,
-            syncing: this.syncing,
-            rendering: this.rendering,
-            editors: this.getConnectedEditors(),
-            browserEdit: this.browserEdit,
-            crdt: true,
-            staleFiles: Array.from(this.initialPatches.keys()),
-          });
+          this.sendJson(ws, this.buildLocalConnectedMessage(ws.data.pageRoute));
           if (ws.data.crdt) {
             this.crdt.handleClientConnect(ws, (frame) => this.sendBinary(ws, frame));
           } else {
@@ -960,16 +1100,7 @@ export class ProzenServer {
           peer.sendEvent("session", JSON.stringify({ clientId: peerId }));
 
           // 2. Deliver initial `connected` payload (matching WS hello handshake)
-          const connectedMsg: ServerToClientMessage = {
-            type: "connected",
-            manifest: this.manifestForPage(ssePageRoute),
-            syncing: this.syncing,
-            rendering: this.rendering,
-            editors: this.getConnectedEditors(),
-            browserEdit: this.browserEdit,
-            crdt: true,
-            staleFiles: Array.from(this.initialPatches.keys()),
-          };
+          const connectedMsg = this.buildLocalConnectedMessage(ssePageRoute);
           peer.sendEvent("json", JSON.stringify(connectedMsg));
 
           // 3. Initiate Yjs CRDT + Awareness sync over SSE
@@ -1024,6 +1155,173 @@ export class ProzenServer {
         peer.sendEvent("bin", bytesToBase64(frame));
       });
       return new Response(null, { status: 204 });
+    }
+
+    // Local VCS-backed History & Branching endpoints (matching Relay wire contracts)
+    if (pathname === "/__prozen/history" && req.method === "GET") {
+      if (!this.vcsHistory) {
+        return Response.json(
+          { error: "Local VCS history is unavailable (document is not inside a jj or git repository)" },
+          { status: 404 },
+        );
+      }
+      try {
+        return Response.json(this.vcsHistory.getHistory(), {
+          headers: { "Cache-Control": "no-store" },
+        });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 500 },
+        );
+      }
+    }
+
+    const revDetailMatch = pathname.match(/^\/__prozen\/revisions\/([^/]+)$/);
+    if (revDetailMatch && req.method === "GET") {
+      if (!this.vcsHistory) {
+        return Response.json(
+          { error: "Local VCS history is unavailable (document is not inside a jj or git repository)" },
+          { status: 404 },
+        );
+      }
+      const revId = revDetailMatch[1]!;
+      const compare = url.searchParams.get("compare") || undefined;
+      try {
+        const detail = this.vcsHistory.getRevisionDetail(revId, compare);
+        if (!detail) return Response.json({ error: "Revision not found" }, { status: 404 });
+        return Response.json(detail, { headers: { "Cache-Control": "no-store" } });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 500 },
+        );
+      }
+    }
+
+    if (pathname === "/__prozen/checkpoints" && req.method === "POST") {
+      if (!this.vcsHistory) {
+        return Response.json(
+          { error: "Local VCS history is unavailable (document is not inside a jj or git repository)" },
+          { status: 404 },
+        );
+      }
+      if (!this.browserEdit) {
+        return Response.json({ error: "Server is running in read-only mode (--no-edit)" }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as { message?: string };
+      try {
+        this.crdt.flushPendingWrites();
+        const res = this.vcsHistory.createCheckpoint({ message: body.message });
+        if (res.revision) {
+          this.broadcastLocalHistoryUpdated(res.revision);
+        }
+        return Response.json({ ok: true, ...res });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 400 },
+        );
+      }
+    }
+
+    if (pathname === "/__prozen/rollback" && req.method === "POST") {
+      if (!this.vcsHistory) {
+        return Response.json(
+          { error: "Local VCS history is unavailable (document is not inside a jj or git repository)" },
+          { status: 404 },
+        );
+      }
+      if (!this.browserEdit) {
+        return Response.json({ error: "Server is running in read-only mode (--no-edit)" }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as {
+        targetRevId?: string;
+        message?: string;
+      };
+      if (!body.targetRevId) {
+        return Response.json({ error: "Missing targetRevId" }, { status: 400 });
+      }
+      try {
+        this.crdt.flushPendingWrites();
+        const prevFiles = this.getLiveCrdtFiles();
+        const res = this.vcsHistory.rollback({
+          targetRevId: body.targetRevId,
+          message: body.message,
+        });
+        const { resyncTriggered } = this.syncWatchedFilesAfterVcsChange(prevFiles);
+        this.broadcastLocalHistoryUpdated(res.revision);
+        return Response.json({ ok: true, ...res, resyncTriggered });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 400 },
+        );
+      }
+    }
+
+    if (pathname === "/__prozen/branches" && req.method === "POST") {
+      if (!this.vcsHistory) {
+        return Response.json(
+          { error: "Local VCS history is unavailable (document is not inside a jj or git repository)" },
+          { status: 404 },
+        );
+      }
+      if (!this.browserEdit) {
+        return Response.json({ error: "Server is running in read-only mode (--no-edit)" }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as {
+        name?: string;
+        fromRevId?: string;
+      };
+      if (!body.name?.trim()) {
+        return Response.json({ error: "Missing branch name" }, { status: 400 });
+      }
+      try {
+        this.crdt.flushPendingWrites();
+        const prevFiles = this.getLiveCrdtFiles();
+        const res = this.vcsHistory.createBranch({
+          name: body.name,
+          fromRevId: body.fromRevId,
+        });
+        const { resyncTriggered } = this.syncWatchedFilesAfterVcsChange(prevFiles);
+        this.broadcastLocalHistoryUpdated(res.revision ?? undefined);
+        return Response.json({ ok: true, ...res, resyncTriggered }, { status: 201 });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 400 },
+        );
+      }
+    }
+
+    if (pathname === "/__prozen/switch-branch" && req.method === "POST") {
+      if (!this.vcsHistory) {
+        return Response.json(
+          { error: "Local VCS history is unavailable (document is not inside a jj or git repository)" },
+          { status: 404 },
+        );
+      }
+      if (!this.browserEdit) {
+        return Response.json({ error: "Server is running in read-only mode (--no-edit)" }, { status: 403 });
+      }
+      const body = (await req.json().catch(() => ({}))) as { branchId?: string };
+      if (!body.branchId?.trim()) {
+        return Response.json({ error: "Missing branchId" }, { status: 400 });
+      }
+      try {
+        this.crdt.flushPendingWrites();
+        const prevFiles = this.getLiveCrdtFiles();
+        const res = this.vcsHistory.switchBranch(body.branchId.trim());
+        const { resyncTriggered } = this.syncWatchedFilesAfterVcsChange(prevFiles);
+        this.broadcastLocalHistoryUpdated();
+        return Response.json({ ok: true, ...res, resyncTriggered });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 400 },
+        );
+      }
     }
 
     // Internal Prozen assets & manifest
