@@ -233,29 +233,46 @@ jobs:
           name: homebrew-formula
           path: generated-formula
 
-      - name: Checkout Homebrew tap repository
+      - name: Update Formula/prozen.rb in Homebrew tap
         if: steps.check.outputs.should_update == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ vars.HOMEBREW_TAP_REPO || 'arnold-c/homebrew-tap' }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          path: homebrew-tap
-
-      - name: Commit and push Formula/prozen.rb
-        if: steps.check.outputs.should_update == 'true'
-        working-directory: homebrew-tap
+        shell: bash
         env:
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'arnold-c/homebrew-tap' }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
+          REMOTE_URL="https://github.com/${TAP_REPO}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_AUTH=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}")
+
+          REMOTE_HEAD="$(git "${GIT_AUTH[@]}" ls-remote --symref "$REMOTE_URL" HEAD)"
+          BRANCH="$(printf '%s\n' "$REMOTE_HEAD" | awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2; exit }')"
+          HEAD_SHA="$(printf '%s\n' "$REMOTE_HEAD" | awk '$2 == "HEAD" && $1 ~ /^[0-9a-f]{40,}$/ { print $1; exit }')"
+          BRANCH="${BRANCH:-main}"
+
+          if [ -n "$HEAD_SHA" ]; then
+            git "${GIT_AUTH[@]}" clone --no-tags --depth=1 --branch "$BRANCH" "$REMOTE_URL" homebrew-tap
+            cd homebrew-tap
+          else
+            echo "::notice::Tap repository ${TAP_REPO} has no commits yet; initializing branch ${BRANCH}."
+            git "${GIT_AUTH[@]}" clone "$REMOTE_URL" homebrew-tap
+            cd homebrew-tap
+            git symbolic-ref HEAD "refs/heads/${BRANCH}"
+          fi
+
           mkdir -p Formula
           cp ../generated-formula/prozen.rb Formula/prozen.rb
-          if [ -z "$(git status --porcelain Formula/prozen.rb)" ]; then
+
+          if [ -n "$HEAD_SHA" ] && [ -z "$(git status --porcelain Formula/prozen.rb)" ]; then
             echo "Formula/prozen.rb is already up to date for ${VERSION}."
             exit 0
           fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/prozen.rb
           git commit -m "prozen ${VERSION}"
-          git push
+          git "${GIT_AUTH[@]}" push origin "HEAD:refs/heads/${BRANCH}"
