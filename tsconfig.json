@@ -25,6 +25,7 @@
     "client/src/**/*.ts",
     "relay/src/**/*.ts",
     "client/build.ts",
+    "scripts/**/*.ts",
     "tests/**/*.ts"
   ],
   "exclude": [

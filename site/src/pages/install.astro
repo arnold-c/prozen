@@ -4,6 +4,7 @@ import CopyCommand from "../components/CopyCommand.astro";
 
 const toc: TocItem[] = [
   { id: "binary", label: "Standalone binary" },
+  { id: "homebrew", label: "Homebrew", depth: 3 },
   { id: "shell-completion", label: "Shell autocomplete" },
   { id: "editors", label: "Editor integrations" },
   { id: "neovim", label: "Neovim", depth: 3 },
@@ -36,9 +37,25 @@ const toc: TocItem[] = [
       <span class="section-index">01 / Standalone Binary</span>
       <h2>Download &amp; install</h2>
 
+      <h3 id="homebrew" style="margin-top: 1.25rem;">Homebrew (macOS &amp; Linux)</h3>
+      <p class="muted" style="font-size: 0.92rem;">
+        Installs the prebuilt binary for <code>darwin-arm64</code>, <code>darwin-x64</code>,{" "}
+        <code>linux-arm64</code>, or <code>linux-x64</code> from the{" "}
+        <a href="https://github.com/arnold-c/homebrew-tap" target="_blank" rel="noreferrer">
+          <code>arnold-c/homebrew-tap</code>
+        </a>{" "}
+        tap along with Bash, Zsh, and Fish completions. Upgrade later with{" "}
+        <code>brew upgrade prozen</code>.
+      </p>
+      <CopyCommand
+        id="install-homebrew"
+        label="Homebrew"
+        code="brew install arnold-c/tap/prozen"
+      />
+
       <div class="two-col">
         <div>
-          <h3>macOS &amp; Linux</h3>
+          <h3>macOS &amp; Linux (shell script)</h3>
           <p class="muted" style="font-size: 0.92rem;">
             Detects <code>darwin-arm64</code>, <code>darwin-x64</code>, <code>linux-x64</code>, or{" "}
             <code>linux-arm64</code>, checks <code>SHA256SUMS.txt</code>, and installs to{" "}
@@ -90,9 +107,10 @@ const toc: TocItem[] = [
       <p class="muted" style="font-size: 0.92rem;">
         <code>prozen completion</code> generates dynamic completions for top-level commands, nested{" "}
         <code>relay</code> subcommands, flags, enum values, <code>.qmd</code>/<code>.html</code>{" "}
-        files, and published session IDs from <code>~/.config/prozen/published.json</code>. See{" "}
-        <a href="/cli/#completion"><code>prozen completion</code></a> in the CLI reference for full
-        details.
+        files, and published session IDs from <code>~/.config/prozen/published.json</code>. If you
+        installed via <a href="#homebrew">Homebrew</a>, Bash, Zsh, and Fish completions are
+        installed automatically. See <a href="/cli/#completion"><code>prozen completion</code></a>{" "}
+        in the CLI reference for full details.
       </p>
 
       <h3 style="margin-top: 1.25rem;">Zsh</h3>

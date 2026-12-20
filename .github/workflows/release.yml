@@ -153,6 +153,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -164,6 +168,27 @@ jobs:
           sha256sum prozen-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate Homebrew formula
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          bun run scripts/generate-homebrew-formula.ts \
+            --tag "$RELEASE_TAG" \
+            --repo "$RELEASE_REPO" \
+            --checksums release-assets/SHA256SUMS.txt \
+            --out release-assets/prozen.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c release-assets/prozen.rb
+          fi
+
+      - name: Upload Homebrew formula artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: release-assets/prozen.rb
+          if-no-files-found: error
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -172,5 +197,65 @@ jobs:
           files: |
             release-assets/prozen-*
             release-assets/SHA256SUMS.txt
+            release-assets/prozen.rb
             scripts/install.sh
             scripts/install.ps1
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Homebrew tap prerequisites
+        id: check
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not set; skipping automatic Homebrew tap update. Download prozen.rb from the GitHub Release or run scripts/generate-homebrew-formula.ts manually."
+            echo "should_update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$RELEASE_TAG" in
+            *-*)
+              echo "::notice::Skipping Homebrew tap update for prerelease tag $RELEASE_TAG."
+              echo "should_update=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          echo "should_update=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download generated Homebrew formula
+        if: steps.check.outputs.should_update == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+          path: generated-formula
+
+      - name: Checkout Homebrew tap repository
+        if: steps.check.outputs.should_update == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO || 'arnold-c/homebrew-tap' }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Commit and push Formula/prozen.rb
+        if: steps.check.outputs.should_update == 'true'
+        working-directory: homebrew-tap
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          mkdir -p Formula
+          cp ../generated-formula/prozen.rb Formula/prozen.rb
+          if [ -z "$(git status --porcelain Formula/prozen.rb)" ]; then
+            echo "Formula/prozen.rb is already up to date for ${VERSION}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/prozen.rb
+          git commit -m "prozen ${VERSION}"
+          git push

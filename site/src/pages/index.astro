@@ -3,6 +3,7 @@ import Layout, { type TocItem } from "../layouts/Layout.astro";
 import LiveDemoShowcase from "../components/LiveDemoShowcase.astro";
 import CopyCommand from "../components/CopyCommand.astro";
 
+const brewInstallCmd = "brew install arnold-c/tap/prozen";
 const unixInstallCmd =
   "curl -fsSL https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.sh | sh";
 const winInstallCmd =
@@ -44,6 +45,14 @@ const toc: TocItem[] = [
               type="button"
               class="cmd-tab active"
               data-tab-group="hero-install"
+              data-tab-id="hero-install-brew"
+            >
+              Homebrew
+            </button>
+            <button
+              type="button"
+              class="cmd-tab"
+              data-tab-group="hero-install"
               data-tab-id="hero-install-unix"
             >
               macOS &amp; Linux
@@ -61,13 +70,14 @@ const toc: TocItem[] = [
             type="button"
             class="copy-btn"
             data-copy-group="hero-install"
-            data-copy-target="hero-install-unix"
+            data-copy-target="hero-install-brew"
           >
             Copy
           </button>
         </div>
         <div class="cmd-body">
-          <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-unix"><span class="cmd-prompt">$</span><code id="hero-install-unix">{unixInstallCmd}</code></pre>
+          <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-brew"><span class="cmd-prompt">$</span><code id="hero-install-brew">{brewInstallCmd}</code></pre>
+          <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-unix" hidden><span class="cmd-prompt">$</span><code id="hero-install-unix">{unixInstallCmd}</code></pre>
           <pre data-tab-panel-group="hero-install" data-tab-panel-id="hero-install-win" hidden><span class="cmd-prompt">&gt;</span><code id="hero-install-win">{winInstallCmd}</code></pre>
         </div>
       </div>

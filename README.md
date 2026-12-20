@@ -11,7 +11,15 @@ Fast, keystroke-level (~10–30 ms) live prose previewer and air-gapped collabor
 
 ## Quick Start & Install
 
-### macOS & Linux
+### Homebrew (macOS & Linux)
+
+```bash
+brew install arnold-c/tap/prozen
+```
+
+Installs the standalone binary along with Bash, Zsh, and Fish shell completions. Upgrade later with `brew upgrade prozen`.
+
+### macOS & Linux (shell installer)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arnold-c/prozen/main/scripts/install.sh | sh

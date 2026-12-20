@@ -19,6 +19,7 @@ describe("website docs search index", () => {
     expect(urls.has("/#projects")).toBe(true);
     expect(urls.has("/demo/")).toBe(true);
     expect(urls.has("/install/")).toBe(true);
+    expect(urls.has("/install/#homebrew")).toBe(true);
     expect(urls.has("/install/#shell-completion")).toBe(true);
     expect(urls.has("/install/#neovim")).toBe(true);
     expect(urls.has("/relay/")).toBe(true);
@@ -96,6 +97,9 @@ describe("website docs search engine", () => {
 
     const nvimHits = searchDocs(index, "neovim");
     expect(nvimHits[0]?.entry.url).toBe("/install/#neovim");
+
+    const brewHits = searchDocs(index, "homebrew");
+    expect(brewHits.some((h) => h.entry.url === "/install/#homebrew")).toBe(true);
 
     const katexHits = searchDocs(index, "katex");
     expect(katexHits[0]?.entry.category).toBe("Editor");
