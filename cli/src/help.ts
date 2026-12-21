@@ -620,7 +620,8 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
       ],
       notes: [
         "Works both before initial deploy ('init') and after deploy ('migrate') to scrub plaintext secrets from relay.json.",
-        "In 'exec' / 'pass-cli' mode, prozen automatically wraps relay commands with your injector (e.g. pass-cli run --env-file ... --).",
+        "In 'exec' / 'pass-cli' mode, prozen automatically wraps relay commands with your injector (e.g. pass-cli run --env-file ... --) unless PROZEN_RELAY_TOKEN is already in your shell env.",
+        "Proton Pass tip: name-based pass://<vault>/<item> URIs scan and decrypt the entire vault on each run (slow on large vaults). Pass Share ID and Item ID to --vault/--item (from 'pass-cli vault list --output json' and 'pass-cli item list --share-id <id> --output json') for fast direct lookups, or preload a shell with 'pass-cli run --env-file ~/.config/prozen/secrets.env -- $SHELL'.",
       ],
       sections: [
         {
@@ -643,8 +644,8 @@ function buildHelpPages(defaultPort: number): Record<string, HelpPage> {
             { flags: "-r, --recipient", arg: "<key|file>", description: "age public key (age1...) or recipients file (repeatable)" },
             { flags: "-i, --identity", arg: "<keyfile>", description: "age private key identity file used for decryption (-i)" },
             { flags: "-p, --passphrase", description: "Encrypt/decrypt age file with an interactive passphrase" },
-            { flags: "--vault", arg: "<name>", description: "Proton Pass vault name for pass-cli template (default: Personal)" },
-            { flags: "--item", arg: "<name>", description: "Proton Pass item name for pass-cli template (default: Prozen Relay)" },
+            { flags: "--vault", arg: "<name|share-id>", description: "Proton Pass vault name or Share ID for pass-cli template (default: Personal; Share ID avoids full-vault scans)" },
+            { flags: "--item", arg: "<name|item-id>", description: "Proton Pass item title or Item ID for pass-cli template (default: Prozen Relay; Item ID avoids full-vault scans)" },
             { flags: "--cmd, --command", arg: "<cmd>", description: "Custom wrapper command prefix for 'exec' mode" },
             { flags: "--show-secrets", description: "Print unmasked current secret values once while migrating to external vault" },
             { flags: "-y, --yes", description: "Confirm scrubbing plaintext secrets from relay.json after saving to vault" },

@@ -984,7 +984,8 @@ prozen relay config --clear`,
     notes: [
       "Use `init` before your initial deploy so `prozen relay deploy` writes directly to the chosen backend, or `migrate` afterwards to move secrets out of plaintext `relay.json`.",
       "When migrating to an external vault (`pass-cli`, `exec`, `env`), Prozen does not scrub plaintext secrets until you re-run with `--yes`.",
-      "In `exec` / `pass-cli` mode, Prozen automatically wraps relay commands through your configured injector.",
+      "In `exec` / `pass-cli` mode, Prozen automatically wraps relay commands through your configured injector (skipped automatically when `PROZEN_RELAY_TOKEN` is already set in the shell environment).",
+      "Proton Pass (`pass-cli`) performance tip: name-based `pass://<vault>/<item>` URIs download and decrypt the entire vault on every command (often 10–30s on large vaults). Pass the vault's Share ID and item's Item ID to `--vault` and `--item` (from `pass-cli vault list --output json` and `pass-cli item list --share-id <SHARE_ID> --output json`) for direct single-item lookups, move the item into a small dedicated vault, or run `pass-cli run --env-file ~/.config/prozen/secrets.env -- $SHELL` once per terminal session.",
     ],
     subItems: {
       heading: "Supported Secret Backends",
@@ -1042,15 +1043,17 @@ prozen relay config --clear`,
           },
           {
             flags: "--vault",
-            arg: "<name>",
+            arg: "<name|share-id>",
             defaultVal: "Personal",
-            description: "Proton Pass vault name written into the `pass-cli` template.",
+            description:
+              "Proton Pass vault name or Share ID written into the `pass-cli` template (Share ID avoids full-vault scans on large vaults).",
           },
           {
             flags: "--item",
-            arg: "<name>",
+            arg: "<name|item-id>",
             defaultVal: "Prozen Relay",
-            description: "Proton Pass item title written into the `pass-cli` template.",
+            description:
+              "Proton Pass item title or Item ID written into the `pass-cli` template (Item ID avoids full-vault scans on large vaults).",
           },
           {
             flags: "--cmd, --command",
@@ -1072,7 +1075,7 @@ prozen relay config --clear`,
 prozen relay secrets migrate env-file
 prozen relay secrets migrate age -r age1... -i ~/.config/age/keys.txt
 prozen relay secrets migrate pass-cli --vault "Personal" --item "Prozen Relay" --show-secrets
-prozen relay secrets migrate pass-cli --vault "Personal" --item "Prozen Relay" --yes
+prozen relay secrets migrate pass-cli --vault "<SHARE_ID>" --item "<ITEM_ID>" --yes
 prozen relay secrets migrate exec --cmd "op run --env-file ~/.config/prozen/secrets.env --" --yes`,
   },
   {

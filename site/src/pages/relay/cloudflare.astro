@@ -544,6 +544,22 @@ const toc: TocItem[] = [
                 <code>prozen publish paper.qmd</code>.
               </td>
             </tr>
+            <tr>
+              <td>
+                <code>prozen relay status</code> or <code>publish</code> takes 10–30s when using{" "}
+                <code>pass-cli</code>
+              </td>
+              <td>
+                Name-based Proton Pass URIs (<code>pass://Personal/Prozen Relay/...</code>) force{" "}
+                <code>pass-cli</code> to download and decrypt the entire vault on every command.
+                Replace the vault and item names in <code>~/.config/prozen/secrets.env</code> with
+                their IDs (<code>pass://&lt;share-id&gt;/&lt;item-id&gt;/...</code> from{" "}
+                <code>pass-cli vault list --output json</code> and{" "}
+                <code>pass-cli item list --share-id &lt;id&gt; --output json</code>), keep the item
+                in a small dedicated vault, or inject once per shell with{" "}
+                <code>pass-cli run --env-file ~/.config/prozen/secrets.env -- $SHELL</code>.
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>

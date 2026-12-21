@@ -336,6 +336,8 @@ export function buildPassCliEnvTemplate(options: {
   const lines = [
     "# Proton Pass CLI (`pass-cli run`) secret references for Prozen Relay",
     "# Safe to keep on disk: contains pass:// URIs only, zero plaintext secrets.",
+    "# Tip: On large vaults, replace vault/item names with Share ID and Item ID for much faster lookups",
+    "# (`pass-cli vault list --output json` and `pass-cli item list --share-id <SHARE_ID> --output json`).",
     `PROZEN_RELAY_TOKEN=pass://${vault}/${item}/host_token`,
   ];
   if (options.includeCfAccess !== false) {
