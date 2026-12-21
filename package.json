@@ -17,7 +17,7 @@
   "scripts": {
     "build:client": "bun run --cwd client build",
     "build:worker": "bun run --cwd relay build:worker",
-    "build:bin": "bun run build:client && bun run build:worker && bun build cli/src/main.ts --compile --outfile dist/prozen",
+    "build:bin": "bun run build:client && bun run build:worker && bun run scripts/build-bin.ts",
     "install:bin": "bun run build:bin && mkdir -p \"$HOME/.bun/bin\" && ln -sf \"$PWD/dist/prozen\" \"$HOME/.bun/bin/prozen\"",
     "homebrew:formula": "bun run scripts/generate-homebrew-formula.ts",
     "dev": "bun run cli/src/main.ts",
