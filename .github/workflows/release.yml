@@ -89,12 +89,21 @@ jobs:
       - name: Compile standalone binary (Unix)
         if: matrix.ext == 'tar.gz'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
           mkdir -p release-out
-          bun build cli/src/main.ts --compile --target=${{ matrix.target }} --outfile release-out/prozen
+          RELEASE_VERSION="${RELEASE_TAG#v}"
+          PROZEN_BUILD_VERSION="$RELEASE_VERSION" bun build cli/src/main.ts --compile '--env=PROZEN_BUILD_*' --target=${{ matrix.target }} --outfile release-out/prozen
           chmod +x release-out/prozen
           if [ "${{ matrix.smoke }}" = "true" ]; then
-            ./release-out/prozen --version
+            ACTUAL_VERSION="$(./release-out/prozen --version)"
+            echo "$ACTUAL_VERSION"
+            if [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && [ "$ACTUAL_VERSION" != "prozen ${RELEASE_VERSION}" ]; then
+              echo "Error: expected 'prozen ${RELEASE_VERSION}', got '${ACTUAL_VERSION}'" >&2
+              exit 1
+            fi
             ./release-out/prozen --help >/dev/null
           fi
           tar -czf "${{ matrix.artifact }}.tar.gz" -C release-out prozen
@@ -102,11 +111,20 @@ jobs:
       - name: Compile standalone binary (Windows)
         if: matrix.ext == 'zip'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Path release-out -Force | Out-Null
-          bun build cli/src/main.ts --compile --target=${{ matrix.target }} --outfile release-out/prozen.exe
+          $releaseVersion = $env:RELEASE_TAG -replace '^v', ''
+          $env:PROZEN_BUILD_VERSION = $releaseVersion
+          bun build cli/src/main.ts --compile '--env=PROZEN_BUILD_*' --target=${{ matrix.target }} --outfile release-out/prozen.exe
+          Remove-Item Env:PROZEN_BUILD_VERSION -ErrorAction SilentlyContinue
           if ("${{ matrix.smoke }}" -eq "true") {
-            .\release-out\prozen.exe --version
+            $actualVersion = (& .\release-out\prozen.exe --version).Trim()
+            Write-Output $actualVersion
+            if ($releaseVersion -match '^[0-9]+\.[0-9]+\.[0-9]+' -and $actualVersion -ne "prozen $releaseVersion") {
+              throw "Expected 'prozen $releaseVersion', got '$actualVersion'"
+            }
             .\release-out\prozen.exe --help | Out-Null
           }
           Compress-Archive -Path release-out/prozen.exe -DestinationPath "${{ matrix.artifact }}.zip" -Force

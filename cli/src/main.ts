@@ -80,7 +80,16 @@ import {
 } from "./completion.ts";
 import rootPackage from "../../package.json" with { type: "json" };
 
-const VERSION = rootPackage.version;
+const SEMVER_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function resolveCliVersion(buildVersion: string | undefined, fallback: string): string {
+  const trimmed = buildVersion?.trim();
+  if (!trimmed) return fallback;
+  const normalized = trimmed.startsWith("v") ? trimmed.slice(1) : trimmed;
+  return SEMVER_VERSION_RE.test(normalized) ? normalized : fallback;
+}
+
+const VERSION = resolveCliVersion(process.env.PROZEN_BUILD_VERSION, rootPackage.version);
 const DEFAULT_PORT = 4343;
 
 export type ProjectModeOption = "auto" | "project" | "single";
